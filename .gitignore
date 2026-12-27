@@ -1,0 +1,32 @@
+# Rust
+rust/target/
+**/target/
+*.rs.bk
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Generated native artifacts & UniFFI bindings (rebuilt by scripts/build-rust-android.sh)
+android/app/src/main/jniLibs/
+android/app/src/main/java/dev/drift/torrent/core/
+android/app/src/main/java/uniffi/
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.vscode/
+
+# Test scratch
+*.tmp

@@ -1,0 +1,11 @@
+# UniFFI + JNA keep rules
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { public *; }
+-keep interface com.sun.jna.** { *; }
+-keep class dev.drift.torrent.core.** { *; }
+-keepclassmembers class dev.drift.torrent.core.** { *; }
+-keep class uniffi.** { *; }
+-keepclassmembers class uniffi.** { *; }
+-dontwarn com.sun.jna.**
+-dontwarn java.awt.**
+-dontwarn javax.naming.**

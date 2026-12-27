@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["drift-core", "drift-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+opt-level = "z"
+codegen-units = 1
+strip = "symbols"
+# IMPORTANT: Keep panic = "unwind" so UniFFI can catch panics across the FFI boundary
+# instead of terminating the Android process with SIGABRT.
+panic = "unwind"

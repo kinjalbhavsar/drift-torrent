@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Drift</string>
+    <string name="notification_channel_transfers">Active Transfers</string>
+    <string name="notification_channel_transfers_desc">Progress and controls for active torrent transfers</string>
+    <string name="notification_channel_alerts">Alerts &amp; Automation</string>
+    <string name="notification_channel_alerts_desc">Completed downloads, RSS matches, and VPN alerts</string>
+</resources>
