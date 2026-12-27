@@ -1,0 +1,58 @@
+Drift Licensing & Copyright Notice
+===================================
+
+Copyright (c) 2026 Kinjal Bhavsar
+
+This repository uses a split open-source license to protect the Android
+application from closed-source, ad-wrapped clones while keeping the Rust
+BitTorrent engine reusable across iOS, macOS, Windows, Linux, Android, and
+other platforms.
+
+Component License Map
+---------------------
+
+1. Rust Core, FFI Bindings, Scripts, and CI (`rust/`, `scripts/`, `.github/`)
+   License: Mozilla Public License, Version 2.0 (SPDX: `MPL-2.0`)
+   Full text: `rust/LICENSE`
+
+   This Covered Software is **Secondary-License compatible** under Section 3.3
+   of the MPL-2.0. The Exhibit B ("Incompatible With Secondary Licenses") notice
+   does **not** apply to this repository. You may combine these crates with
+   `GPL-3.0-or-later` applications (including the Drift Android app) or embed
+   them in proprietary, commercial, or platform-store applications (including
+   iOS, macOS, and desktop apps), provided that modifications to covered MPL-2.0
+   source files remain available under the MPL-2.0.
+
+2. Android & Android TV Application (`android/`) and Combined Android Builds
+   License: GNU General Public License, Version 3.0 or later
+   (SPDX: `GPL-3.0-or-later`)
+   Full text: `android/LICENSE` (also mirrored at repository root `LICENSE`)
+
+   Distributed binaries combining `android/` with `rust/` are governed as a
+   whole by `GPL-3.0-or-later`.
+
+3. Trademarks, Brand Assets, and Official Identifiers
+   Status: **All rights reserved** — NOT licensed under GPL-3.0 or MPL-2.0.
+   Policy: `TRADEMARK.md`
+
+   The "Drift" and "Drift Torrent" names, app icons, adaptive launcher artwork,
+   TV banners, visual identity, and official identifiers (`dev.drift.torrent`,
+   `dev.drift.torrent.foss`, and future `dev.drift.torrent.*` bundle IDs) are
+   reserved trademarks excluded from both GPL-3.0 (Section 7(e)) and MPL-2.0
+   (Section 2.4).
+
+Ownership & Commercial Licensing
+--------------------------------
+
+Kinjal Bhavsar retains sole copyright ownership of original Drift code and
+trademarks, and may offer official paid, supporter, cross-platform, or
+commercially licensed editions (including dual-licensed commercial grants for
+`drift-core` and/or brand licenses) alongside the open-source releases.
+
+Third-Party Components
+----------------------
+
+Drift incorporates open-source third-party dependencies (including Rust crates
+such as `tokio`, `rustls`, `ring`, `uniffi`, and `webpki-roots`, and Android
+libraries such as AndroidX, Jetpack Compose, Media3, ZXing, and JNA). Each
+third-party component remains governed by its own respective license.

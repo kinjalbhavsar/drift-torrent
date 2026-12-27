@@ -515,7 +515,12 @@ fun SettingsScreen(
         SettingsSection("About Drift", initiallyExpanded = false) {
             Text("Drift v${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR})", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Memory-safe Rust BitTorrent core · 16 KB page aligned · Jetpack Compose Material 3 · Zero ads · Zero analytics · MIT License.",
+                "Memory-safe Rust BitTorrent core (MPL-2.0) · Android app (GPL-3.0-or-later) · 16 KB page aligned · Jetpack Compose Material 3 · Zero ads · Zero analytics.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                "© 2026 Kinjal Bhavsar. Drift name and icon are reserved trademarks.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

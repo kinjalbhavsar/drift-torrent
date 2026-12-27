@@ -2,7 +2,7 @@
 
 A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, foldables, tablets) and **Android TV**, powered by a **memory-safe BitTorrent core written from scratch in Rust** and an adaptive **Jetpack Compose Material 3 Expressive** UI.
 
-> Zero ads · Zero analytics · Zero telemetry · MIT License
+> Zero ads · Zero analytics · Zero telemetry · MPL-2.0 Rust Core · GPL-3.0-or-later Android App
 
 ---
 
@@ -111,6 +111,12 @@ cd android
 
 ---
 
-## License
+## License & Trademark
 
-MIT License — see [LICENSE](LICENSE).
+Drift uses a split open-source license:
+
+- **Rust core, FFI, and scripts (`rust/`, `scripts/`, `.github/`):** [MPL-2.0](rust/LICENSE) — Secondary-License compatible (without Exhibit B), so it works seamlessly inside the GPL-3.0-or-later Android app and can be reused in iOS, macOS, Windows, Linux, and commercial applications.
+- **Android & Android TV app (`android/`) and combined Android builds:** [GPL-3.0-or-later](android/LICENSE) (also mirrored at the repository root [LICENSE](LICENSE)).
+- **Copyright & component map:** [NOTICE](NOTICE) (`© 2026 Kinjal Bhavsar`).
+- **Brand & trademark policy:** [TRADEMARK.md](TRADEMARK.md) — the **Drift** / **Drift Torrent** names, icons, banners, and `dev.drift.torrent*` identifiers are reserved trademarks.
+- **Contributions:** [CONTRIBUTING.md](CONTRIBUTING.md).

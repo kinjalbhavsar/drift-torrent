@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Kinjal Bhavsar
+
 use drift_core::{
     create_torrent, hash_password, CreateTorrentOptions, DriftError, EncryptionMode, EventLogEntry,
     FilePriority, MagnetLink, PeerInfo, ProxyConfig, ProxyKind, Session, SessionConfig,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Kinjal Bhavsar
+
 package dev.drift.torrent
 
 import android.app.Application
