@@ -2,7 +2,10 @@ use crate::metainfo::{FilePriority, TorrentMeta};
 use crate::wire::BLOCK_SIZE;
 use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::time::Instant;
+
+const DEFAULT_MAX_ACTIVE_PIECES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockReq {
@@ -11,22 +14,31 @@ pub struct BlockReq {
     pub length: u32,
 }
 
+pub type CompletedPiece = (Vec<u8>, HashSet<std::net::IpAddr>);
+pub type RecordBlockOutcome = (bool, Option<CompletedPiece>, Vec<BlockReq>);
+
 #[derive(Debug)]
 struct ActivePiece {
     data: Vec<u8>,
     received: Vec<bool>,
     requested: Vec<Option<Instant>>,
+    /// Duplicate requests issued during endgame so Cancel frames can be emitted on completion.
+    dup_requested: HashSet<usize>,
+    /// Distinct peer IPs that supplied accepted blocks for this piece.
+    contributors: HashSet<std::net::IpAddr>,
     block_count: usize,
     piece_size: u32,
 }
 
 impl ActivePiece {
     fn new(piece_size: u32) -> Self {
-        let block_count = ((piece_size as usize) + BLOCK_SIZE as usize - 1) / BLOCK_SIZE as usize;
+        let block_count = (piece_size as usize).div_ceil(BLOCK_SIZE as usize);
         Self {
             data: vec![0u8; piece_size as usize],
             received: vec![false; block_count],
             requested: vec![None; block_count],
+            dup_requested: HashSet::new(),
+            contributors: HashSet::new(),
             block_count,
             piece_size,
         }
@@ -52,26 +64,37 @@ impl ActivePiece {
     }
 }
 
-/// Piece & 16 KiB block picker with rarest-first, sequential, first/last piece priority,
-/// dynamic streaming seek cursor, endgame mode, and per-file priorities.
+/// Piece & 16 KiB block picker with rarest-first (true random tie-break), sequential,
+/// first/last edge priority, dynamic streaming seek cursor, RAM-capped active pieces,
+/// endgame Cancel tracking, BEP 47 padding exclusion, and BEP 16 super-seeding.
 pub struct PiecePicker {
     pub piece_count: usize,
     pub piece_length: u64,
     pub total_length: u64,
+    /// Explicit per-piece lengths (populated for pure BEP 52 v2 where each file's last piece may be shorter).
+    per_piece_sizes: Option<Vec<u32>>,
     have: Vec<bool>,
-    /// Derived maximum priority across all files touching each piece.
     piece_priority: Vec<FilePriority>,
-    /// Pieces at start/end of selected files for instant media metadata/header probing.
     edge_pieces: HashSet<usize>,
-    /// Active partially downloaded pieces.
     active: HashMap<u32, ActivePiece>,
-    /// Peer availability counts across connected swarm.
+    /// Pieces currently undergoing async hash verification / disk write so they are not re-downloaded.
+    verifying: HashSet<usize>,
     availability: Vec<u32>,
+    /// Shuffled index permutation used for unbiased tie-breaking without re-shuffling per block.
+    tie_order: Vec<usize>,
     pub sequential: bool,
     pub first_last_priority: bool,
-    /// Dynamic streaming cursor `(start_piece, end_piece_exclusive)`.
+    pub max_active_pieces: usize,
+    pub super_seed: bool,
+    /// BEP 16: piece currently offered to each peer `(peer -> (piece, offered_at))` + offer count.
+    super_seed_offered: HashMap<SocketAddr, (u32, Instant)>,
+    super_seed_counts: HashMap<u32, u32>,
     stream_window: Option<(usize, usize)>,
-    meta_files: Vec<(u64, u64)>, // (offset, length)
+    /// Bounded RAM-only Direct Play window (`Some(max_pieces)` for ephemeral RAM torrents).
+    pub ram_window_pieces: Option<usize>,
+    /// Last active streaming cursor floor (kept on clear so ephemeral RAM never re-downloads piece 0).
+    stream_floor: usize,
+    meta_files: Vec<(u64, u64, bool)>, // (offset, length, is_padding)
 }
 
 impl PiecePicker {
@@ -81,19 +104,55 @@ impl PiecePicker {
         if h.len() != piece_count {
             h = vec![false; piece_count];
         }
-        let meta_files = meta.files.iter().map(|f| (f.offset, f.length)).collect();
+        let per_piece_sizes = if meta.version == crate::metainfo::TorrentVersion::V2 {
+            let mut sizes = Vec::with_capacity(piece_count);
+            for f in &meta.files {
+                if f.is_padding || f.length == 0 {
+                    continue;
+                }
+                let mut rem = f.length;
+                while rem > 0 {
+                    let take = rem.min(meta.piece_length) as u32;
+                    sizes.push(take);
+                    rem -= take as u64;
+                }
+            }
+            if sizes.len() == piece_count {
+                Some(sizes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut tie_order: Vec<usize> = (0..piece_count).collect();
+        tie_order.shuffle(&mut rand::thread_rng());
+        let meta_files = meta
+            .files
+            .iter()
+            .map(|f| (f.offset, f.length, f.is_padding))
+            .collect();
         let mut picker = Self {
             piece_count,
             piece_length: meta.piece_length,
             total_length: meta.total_length,
+            per_piece_sizes,
             have: h,
             piece_priority: vec![FilePriority::Normal; piece_count],
             edge_pieces: HashSet::new(),
             active: HashMap::new(),
+            verifying: HashSet::new(),
             availability: vec![0; piece_count],
+            tie_order,
             sequential: false,
             first_last_priority: true,
+            max_active_pieces: DEFAULT_MAX_ACTIVE_PIECES,
+            super_seed: false,
+            super_seed_offered: HashMap::new(),
+            super_seed_counts: HashMap::new(),
             stream_window: None,
+            ram_window_pieces: None,
+            stream_floor: 0,
             meta_files,
         };
         picker.recompute_priorities(priorities);
@@ -106,20 +165,19 @@ impl PiecePicker {
         if self.piece_count == 0 {
             return;
         }
-        for (idx, &(offset, length)) in self.meta_files.iter().enumerate() {
+        for (idx, &(offset, length, is_padding)) in self.meta_files.iter().enumerate() {
             let prio = file_priorities.get(idx).copied().unwrap_or(FilePriority::Normal);
-            if prio == FilePriority::Skip || length == 0 {
+            if is_padding || prio == FilePriority::Skip || length == 0 {
                 continue;
             }
             let start = (offset / self.piece_length) as usize;
             let end = ((offset + length - 1) / self.piece_length) as usize;
             let end = end.min(self.piece_count - 1);
-            for p in start..=end {
-                if prio > self.piece_priority[p] {
-                    self.piece_priority[p] = prio;
+            for slot in &mut self.piece_priority[start..=end] {
+                if prio > *slot {
+                    *slot = prio;
                 }
             }
-            // Mark first 2 and last 2 pieces for fast container header/moov/index reads.
             self.edge_pieces.insert(start);
             self.edge_pieces.insert((start + 1).min(end));
             self.edge_pieces.insert(end);
@@ -128,15 +186,93 @@ impl PiecePicker {
     }
 
     pub fn set_stream_window(&mut self, start_piece: usize, window_len: usize) {
-        let end = (start_piece + window_len).min(self.piece_count);
-        self.stream_window = Some((start_piece.min(self.piece_count), end));
+        let clamped_start = start_piece.min(self.piece_count);
+        let end = (clamped_start + window_len).min(self.piece_count);
+        self.stream_floor = clamped_start;
+        self.stream_window = Some((clamped_start, end));
     }
 
     pub fn clear_stream_window(&mut self) {
         self.stream_window = None;
     }
 
+    fn active_ram_range(&self) -> Option<(usize, usize)> {
+        let max_ram = self.ram_window_pieces?;
+        let start = self
+            .stream_window
+            .map(|(s, _)| s)
+            .unwrap_or(self.stream_floor)
+            .min(self.piece_count);
+        let cap = max_ram.saturating_sub(2).max(1);
+        let end = start.saturating_add(cap).min(self.piece_count);
+        Some((start, end))
+    }
+
+    pub fn set_super_seed(&mut self, enabled: bool) {
+        self.super_seed = enabled;
+        if !enabled {
+            self.super_seed_offered.clear();
+            self.super_seed_counts.clear();
+        }
+    }
+
+    /// BEP 16: pick the least-distributed piece we have that `peer` lacks.
+    /// Wait until a *different* peer advertises the previously offered piece (or 30s timeout)
+    /// before offering another piece to `peer`.
+    pub fn pick_super_seed_piece(
+        &mut self,
+        peer: SocketAddr,
+        peer_bits: &[bool],
+        other_peer_has_fn: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        if !self.super_seed {
+            return None;
+        }
+        let prev_piece = self.super_seed_offered.get(&peer).map(|&(p, _)| p);
+        if let Some(&(prev, offered_at)) = self.super_seed_offered.get(&peer) {
+            if !other_peer_has_fn(prev as usize) && offered_at.elapsed() < std::time::Duration::from_secs(30) {
+                return None;
+            }
+        }
+        let mut best: Option<(u32, u32, usize)> = None;
+        for &p in &self.tie_order {
+            if !self.have[p]
+                || peer_bits.get(p).copied().unwrap_or(false)
+                || prev_piece == Some(p as u32)
+            {
+                continue;
+            }
+            let offered = self.super_seed_counts.get(&(p as u32)).copied().unwrap_or(0);
+            let avail = self.availability[p];
+            let cand = (offered, avail, p);
+            if best.map(|b| (cand.0, cand.1) < (b.0, b.1)).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, p)) = best {
+            let pid = p as u32;
+            self.super_seed_offered.insert(peer, (pid, Instant::now()));
+            *self.super_seed_counts.entry(pid).or_insert(0) += 1;
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    pub fn super_seed_offered_piece(&self, peer: &SocketAddr) -> Option<u32> {
+        self.super_seed_offered.get(peer).map(|&(p, _)| p)
+    }
+
+    pub fn on_super_seed_peer_left(&mut self, peer: &SocketAddr) {
+        self.super_seed_offered.remove(peer);
+    }
+
     pub fn piece_size(&self, index: usize) -> u32 {
+        if let Some(ref sizes) = self.per_piece_sizes {
+            if let Some(&sz) = sizes.get(index) {
+                return sz;
+            }
+        }
         if index + 1 < self.piece_count {
             self.piece_length as u32
         } else {
@@ -162,10 +298,20 @@ impl PiecePicker {
             *slot = true;
         }
         self.active.remove(&(index as u32));
+        self.verifying.remove(&index);
+    }
+
+    pub fn clear_piece(&mut self, index: usize) {
+        if let Some(slot) = self.have.get_mut(index) {
+            *slot = false;
+        }
+        self.active.remove(&(index as u32));
+        self.verifying.remove(&index);
     }
 
     pub fn mark_corrupt(&mut self, index: usize) {
         self.active.remove(&(index as u32));
+        self.verifying.remove(&index);
     }
 
     pub fn add_peer_bitfield(&mut self, bits: &[bool]) {
@@ -262,7 +408,6 @@ impl PiecePicker {
         missing > 0 && self.active.values().all(|a| !a.has_missing_unrequested())
     }
 
-    /// Expire timed-out block requests so slow/dead peers never stall completion.
     pub fn expire_stale_requests(&mut self, max_age_secs: u64) {
         let now = Instant::now();
         for piece in self.active.values_mut() {
@@ -278,7 +423,6 @@ impl PiecePicker {
         }
     }
 
-    /// Pick up to `max_requests` next block requests available on `peer_bits`.
     pub fn next_requests(
         &mut self,
         peer_bits: &[bool],
@@ -288,7 +432,7 @@ impl PiecePicker {
         let mut out = Vec::new();
         let now = Instant::now();
 
-        // 1. Prioritize streaming cursor pieces first so seeks respond instantly.
+        // 1. Prioritize streaming cursor pieces (bypasses active cap so seeks never stall).
         if let Some((sw_start, sw_end)) = self.stream_window {
             for p in sw_start..sw_end {
                 if out.len() >= max_requests {
@@ -300,7 +444,7 @@ impl PiecePicker {
             }
         }
 
-        // 2. Continue already active pieces to finish them rapidly.
+        // 2. Continue already active pieces first (avoids scanning/sorting on every block).
         let mut active_ids: Vec<u32> = self.active.keys().copied().collect();
         active_ids.sort_unstable();
         for pid in active_ids {
@@ -312,50 +456,65 @@ impl PiecePicker {
             }
         }
 
-        // 3. Choose new candidate pieces ordered by priority tier -> edge -> sequential/rarest-first.
-        let mut candidates: Vec<usize> = (0..self.piece_count)
-            .filter(|&p| self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32)))
-            .collect();
-
-        if !self.sequential {
-            let mut rng = rand::thread_rng();
-            candidates.shuffle(&mut rng);
-        }
-
-        candidates.sort_by_key(|&p| {
-            let prio_rank = match self.piece_priority[p] {
-                FilePriority::High => 0,
-                FilePriority::Normal => 1,
-                FilePriority::Low => 2,
-                FilePriority::Skip => 3,
-            };
-            let stream_rank = match self.stream_window {
-                Some((s, e)) if p >= s && p < e => 0,
-                _ => 1,
-            };
-            let edge_rank = if self.first_last_priority && self.edge_pieces.contains(&p) {
-                0
+        // 3. Open new pieces only up to max_active_pieces to cap RAM on mobile devices.
+        if self.active.len() < self.max_active_pieces {
+            let ram_range = self.active_ram_range();
+            let mut candidates: Vec<usize> = if let Some((rs, re)) = ram_range {
+                (rs..re)
+                    .filter(|&p| self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32)))
+                    .collect()
+            } else if self.sequential {
+                (0..self.piece_count)
+                    .filter(|&p| self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32)))
+                    .collect()
             } else {
-                1
+                // Iterate in pre-shuffled order so equal availability/priority stays truly random.
+                self.tie_order
+                    .iter()
+                    .copied()
+                    .filter(|&p| self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32)))
+                    .collect()
             };
-            let order_rank = if self.sequential {
-                p as u32
-            } else {
-                self.availability[p]
-            };
-            (stream_rank, prio_rank, edge_rank, order_rank, p)
-        });
 
-        for p in candidates {
-            if out.len() >= max_requests {
-                break;
+            // Stable sort preserves `tie_order` random permutation on ties!
+            candidates.sort_by_key(|&p| {
+                let prio_rank = match self.piece_priority[p] {
+                    FilePriority::High => 0u8,
+                    FilePriority::Normal => 1,
+                    FilePriority::Low => 2,
+                    FilePriority::Skip => 3,
+                };
+                let stream_rank = match self.stream_window {
+                    Some((s, e)) if p >= s && p < e => 0u8,
+                    _ => 1,
+                };
+                let edge_rank = if ram_range.is_none()
+                    && self.first_last_priority
+                    && self.edge_pieces.contains(&p)
+                {
+                    0u8
+                } else {
+                    1
+                };
+                let order_rank = if self.sequential || ram_range.is_some() {
+                    p as u32
+                } else {
+                    self.availability[p]
+                };
+                (stream_rank, prio_rank, edge_rank, order_rank)
+            });
+
+            for p in candidates {
+                if out.len() >= max_requests || self.active.len() >= self.max_active_pieces {
+                    break;
+                }
+                self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out);
             }
-            self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out);
         }
 
-        // 4. Endgame mode: allow duplicate requests on remaining in-flight blocks.
+        // 4. Endgame mode: allow duplicate requests and record them so Cancel frames are sent.
         if out.is_empty() && self.in_endgame() {
-            for (&pid, ap) in &self.active {
+            for (&pid, ap) in &mut self.active {
                 if !peer_bits.get(pid as usize).copied().unwrap_or(false) {
                     continue;
                 }
@@ -368,6 +527,7 @@ impl PiecePicker {
                             length,
                         };
                         if !already_requested.contains(&req) {
+                            ap.dup_requested.insert(bi);
                             out.push(req);
                             if out.len() >= max_requests {
                                 return out;
@@ -384,6 +544,7 @@ impl PiecePicker {
     fn can_pick(&self, p: usize, peer_bits: &[bool]) -> bool {
         p < self.piece_count
             && !self.have[p]
+            && !self.verifying.contains(&p)
             && self.piece_priority[p] != FilePriority::Skip
             && peer_bits.get(p).copied().unwrap_or(false)
     }
@@ -425,28 +586,90 @@ impl PiecePicker {
         }
     }
 
-    /// Record an incoming block. Returns `Some(full_piece_bytes)` when the piece completes.
-    pub fn record_block(&mut self, piece: u32, begin: u32, block: &[u8]) -> Option<Vec<u8>> {
-        if self.has_piece(piece as usize) {
-            return None;
+    pub fn next_wanted_piece(&self) -> Option<usize> {
+        if let Some((rs, re)) = self.active_ram_range() {
+            return (rs..re).find(|&i| {
+                !self.have[i]
+                    && !self.verifying.contains(&i)
+                    && self.piece_priority[i] != FilePriority::Skip
+            });
         }
-        let ap = self.active.get_mut(&piece)?;
+        if let Some((s, e)) = self.stream_window {
+            if let Some(p) = (s..e.min(self.piece_count)).find(|&i| {
+                !self.have[i]
+                    && !self.verifying.contains(&i)
+                    && self.piece_priority[i] != FilePriority::Skip
+            }) {
+                return Some(p);
+            }
+        }
+        (0..self.piece_count).find(|&i| {
+            !self.have[i]
+                && !self.verifying.contains(&i)
+                && self.piece_priority[i] != FilePriority::Skip
+        })
+    }
+
+    /// Record an incoming block with optional peer attribution, returning
+    /// `(accepted, Some((completed_piece_bytes, contributors)), endgame_cancel_list)`.
+    pub fn record_block_from_peer(
+        &mut self,
+        piece: u32,
+        begin: u32,
+        block: &[u8],
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> RecordBlockOutcome {
+        if self.has_piece(piece as usize) || self.verifying.contains(&(piece as usize)) {
+            return (false, None, Vec::new());
+        }
+        let Some(ap) = self.active.get_mut(&piece) else {
+            return (false, None, Vec::new());
+        };
         let bi = (begin / BLOCK_SIZE) as usize;
         if bi >= ap.block_count || ap.received[bi] {
-            return None;
+            return (false, None, Vec::new());
         }
         let (expected_begin, expected_len) = ap.block_bounds(bi);
         if begin != expected_begin || block.len() != expected_len as usize {
-            return None;
+            return (false, None, Vec::new());
         }
         let start = begin as usize;
         ap.data[start..start + block.len()].copy_from_slice(block);
         ap.received[bi] = true;
-        if ap.is_complete() {
-            let completed = self.active.remove(&piece)?;
-            return Some(completed.data);
+        if let Some(ip) = peer_ip {
+            ap.contributors.insert(ip);
         }
-        None
+        let cancels = if ap.dup_requested.remove(&bi) {
+            vec![BlockReq {
+                piece,
+                begin,
+                length: expected_len,
+            }]
+        } else {
+            Vec::new()
+        };
+        if ap.is_complete() {
+            if let Some(completed) = self.active.remove(&piece) {
+                self.verifying.insert(piece as usize);
+                return (true, Some((completed.data, completed.contributors)), cancels);
+            }
+        }
+        (true, None, cancels)
+    }
+
+    /// Record an incoming block, returning `(accepted, completed_piece_bytes, endgame_cancel_list)`.
+    pub fn record_block_with_cancels(
+        &mut self,
+        piece: u32,
+        begin: u32,
+        block: &[u8],
+    ) -> (bool, Option<Vec<u8>>, Vec<BlockReq>) {
+        let (acc, done, cancels) = self.record_block_from_peer(piece, begin, block, None);
+        (acc, done.map(|(data, _)| data), cancels)
+    }
+
+    pub fn record_block(&mut self, piece: u32, begin: u32, block: &[u8]) -> Option<Vec<u8>> {
+        self.record_block_with_cancels(piece, begin, block).1
     }
 }
 
@@ -468,14 +691,15 @@ impl RateLimiter {
 
     pub fn set_limit(&mut self, limit_bps: u64) {
         self.limit_bps = limit_bps;
-        self.tokens = (limit_bps as f64).min(self.tokens.max(limit_bps as f64));
+        if limit_bps > 0 {
+            self.tokens = self.tokens.min(limit_bps as f64);
+        }
     }
 
     pub fn limit(&self) -> u64 {
         self.limit_bps
     }
 
-    /// Returns wait duration before `bytes` may pass (0 if allowed immediately).
     pub fn consume(&mut self, bytes: u64) -> std::time::Duration {
         if self.limit_bps == 0 {
             return std::time::Duration::ZERO;
@@ -494,5 +718,81 @@ impl RateLimiter {
             self.tokens -= need;
             std::time::Duration::from_secs_f64((deficit / self.limit_bps as f64).min(2.0))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metainfo::{create_torrent, CreateTorrentOptions, TorrentVersion};
+
+    #[test]
+    fn picker_caps_active_pieces_and_supports_super_seed_and_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fp = tmp.path().join("data.bin");
+        std::fs::write(&fp, vec![0x42u8; 16_384 * 12]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &fp,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                version: TorrentVersion::V1,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let mut pk = PiecePicker::new(&meta, vec![false; 12], &[FilePriority::Normal]);
+        pk.max_active_pieces = 2;
+        pk.first_last_priority = false;
+        let bits = vec![true; 12];
+        let reqs = pk.next_requests(&bits, 8, &HashSet::new());
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(pk.downloading_piece_indices().len(), 2);
+
+        // Verify clear_piece & super-seed
+        pk.mark_verified(0);
+        assert!(pk.has_piece(0));
+        pk.clear_piece(0);
+        assert!(!pk.has_piece(0));
+        pk.mark_verified(0);
+        pk.set_super_seed(true);
+        let p1: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        assert_eq!(pk.pick_super_seed_piece(p1, &[false; 12], |_| false), Some(0));
+        assert_eq!(pk.pick_super_seed_piece(p1, &[false; 12], |_| false), None);
+        assert_eq!(pk.pick_super_seed_piece(p1, &[false; 12], |_| true), None); // no other unoffered piece
+    }
+
+    #[test]
+    fn ephemeral_ram_window_prevents_piece_zero_thrash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fp = tmp.path().join("movie.bin");
+        std::fs::write(&fp, vec![0x55u8; 16_384 * 30]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &fp,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                version: TorrentVersion::V1,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let mut pk = PiecePicker::new(&meta, vec![false; 30], &[FilePriority::Normal]);
+        pk.sequential = true;
+        pk.ram_window_pieces = Some(8);
+        pk.set_stream_window(10, 4);
+        pk.clear_piece(0);
+
+        let reqs = pk.next_requests(&[true; 30], 10, &HashSet::new());
+        assert!(!reqs.is_empty());
+        assert!(reqs.iter().all(|r| r.piece >= 10 && r.piece < 16));
+        assert_eq!(pk.next_wanted_piece(), Some(10));
+
+        // Seeking backward to 0 re-allows piece 0.
+        pk.set_stream_window(0, 4);
+        let reqs_back = pk.next_requests(&[true; 30], 4, &HashSet::new());
+        assert!(reqs_back.iter().any(|r| r.piece == 0));
     }
 }

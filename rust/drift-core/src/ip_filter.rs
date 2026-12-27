@@ -1,6 +1,9 @@
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Fast O(log N) IP range blocklist supporting PeerGuardian `.p2p` and eMule `.dat` formats.
+/// Fast O(log N) IP range blocklist supporting PeerGuardian `.p2p`, eMule `.dat`
+/// (respecting access levels `< 128`), CIDR notation, and gzip-compressed `.gz` lists.
 #[derive(Debug, Clone, Default)]
 pub struct IpFilter {
     v4_ranges: Vec<(u32, u32)>,
@@ -12,6 +15,32 @@ impl IpFilter {
         Self::default()
     }
 
+    /// Auto-detect gzip magic (`0x1f 0x8b`) and parse rules (capped at 64 MiB decompressed).
+    pub fn from_rules_bytes(bytes: &[u8]) -> Self {
+        Self::from_rules_bytes_checked(bytes).unwrap_or_else(|_| Self::empty())
+    }
+
+    /// Strict variant that fails closed on corrupt gzip or decompressed payloads exceeding 64 MiB.
+    pub fn from_rules_bytes_checked(bytes: &[u8]) -> crate::error::Result<Self> {
+        if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+            const MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+            let mut dec = GzDecoder::new(bytes).take(MAX_DECOMPRESSED + 1);
+            let mut raw = Vec::new();
+            dec.read_to_end(&mut raw).map_err(|e| {
+                crate::error::DriftError::InvalidArgument(format!("corrupt gzip IP filter: {e}"))
+            })?;
+            if raw.len() as u64 > MAX_DECOMPRESSED {
+                return Err(crate::error::DriftError::InvalidArgument(
+                    "decompressed IP filter exceeds 64 MiB limit".into(),
+                ));
+            }
+            let text = String::from_utf8_lossy(&raw);
+            return Ok(Self::from_rules_text(&text));
+        }
+        let text = String::from_utf8_lossy(bytes);
+        Ok(Self::from_rules_text(&text))
+    }
+
     pub fn from_rules_text(text: &str) -> Self {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
@@ -21,36 +50,42 @@ impl IpFilter {
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            // PeerGuardian .p2p: "Description:start-end" (take substring after last ':')
-            // eMule .dat: "start - end , level , description"
-            let range_part = if let Some((left, _rest)) = line.split_once(',') {
-                left.trim()
-            } else if let Some((_, right)) = line.rsplit_once(':') {
-                // Watch out for IPv6 addresses containing ':' — if splitting produces only hex/port, check '-'
-                if right.contains('-') {
-                    right.trim()
-                } else {
-                    line
+
+            // 1. PeerGuardian `.p2p`: "Description (may contain commas/colons):start-end"
+            // Scan ':' delimiters so IPv6 addresses containing colons parse cleanly.
+            let mut matched_p2p = false;
+            for (idx, _) in line.match_indices(':') {
+                let candidate = line[idx + 1..].trim();
+                if parse_range_into(candidate, &mut v4, &mut v6) {
+                    matched_p2p = true;
+                    break;
                 }
-            } else {
-                line
-            };
-
-            let Some((start_s, end_s)) = range_part.split_once('-') else {
-                continue;
-            };
-            let start_s = start_s.trim();
-            let end_s = end_s.trim();
-
-            if let (Ok(a), Ok(b)) = (start_s.parse::<Ipv4Addr>(), end_s.parse::<Ipv4Addr>()) {
-                let lo = u32::from(a).min(u32::from(b));
-                let hi = u32::from(a).max(u32::from(b));
-                v4.push((lo, hi));
-            } else if let (Ok(a), Ok(b)) = (start_s.parse::<Ipv6Addr>(), end_s.parse::<Ipv6Addr>()) {
-                let lo = u128::from(a).min(u128::from(b));
-                let hi = u128::from(a).max(u128::from(b));
-                v6.push((lo, hi));
             }
+            if matched_p2p {
+                continue;
+            }
+
+            // 2. eMule `.dat`: "start - end , level , description" (block only level < 128)
+            if let Some((left, rest)) = line.split_once(',') {
+                let level_ok = rest
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map(|lvl| lvl < 128)
+                    .unwrap_or(true);
+                if !level_ok {
+                    continue;
+                }
+                if parse_range_into(left.trim(), &mut v4, &mut v6) {
+                    continue;
+                }
+            }
+
+            // 3. Bare range or CIDR ("start-end" or "192.0.2.0/24" or "2001:db8::/32").
+            if parse_range_into(line, &mut v4, &mut v6) {
+                continue;
+            }
+            parse_cidr_into(line, &mut v4, &mut v6);
         }
 
         Self {
@@ -61,18 +96,14 @@ impl IpFilter {
 
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(v4) => {
-                let val = u32::from(v4);
-                contains_u32(&self.v4_ranges, val)
-            }
+            IpAddr::V4(v4) => contains_u32(&self.v4_ranges, u32::from(v4)),
             IpAddr::V6(v6) => {
                 if let Some(mapped) = v6.to_ipv4_mapped() {
                     if contains_u32(&self.v4_ranges, u32::from(mapped)) {
                         return true;
                     }
                 }
-                let val = u128::from(v6);
-                contains_u128(&self.v6_ranges, val)
+                contains_u128(&self.v6_ranges, u128::from(v6))
             }
         }
     }
@@ -80,6 +111,55 @@ impl IpFilter {
     pub fn rule_count(&self) -> usize {
         self.v4_ranges.len() + self.v6_ranges.len()
     }
+}
+
+fn parse_range_into(range_part: &str, v4: &mut Vec<(u32, u32)>, v6: &mut Vec<(u128, u128)>) -> bool {
+    let Some((start_s, end_s)) = range_part.split_once('-') else {
+        return false;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if let (Ok(a), Ok(b)) = (start_s.parse::<Ipv4Addr>(), end_s.parse::<Ipv4Addr>()) {
+        v4.push((u32::from(a).min(u32::from(b)), u32::from(a).max(u32::from(b))));
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (start_s.parse::<Ipv6Addr>(), end_s.parse::<Ipv6Addr>()) {
+        v6.push((u128::from(a).min(u128::from(b)), u128::from(a).max(u128::from(b))));
+        return true;
+    }
+    false
+}
+
+fn parse_cidr_into(s: &str, v4: &mut Vec<(u32, u32)>, v6: &mut Vec<(u128, u128)>) -> bool {
+    let Some((ip_s, prefix_s)) = s.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_s.trim().parse::<u32>() else {
+        return false;
+    };
+    if let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>() {
+        if prefix > 32 {
+            return false;
+        }
+        let val = u32::from(ip);
+        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let lo = val & mask;
+        let hi = lo | !mask;
+        v4.push((lo, hi));
+        return true;
+    }
+    if let Ok(ip) = ip_s.trim().parse::<Ipv6Addr>() {
+        if prefix > 128 {
+            return false;
+        }
+        let val = u128::from(ip);
+        let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+        let lo = val & mask;
+        let hi = lo | !mask;
+        v6.push((lo, hi));
+        return true;
+    }
+    false
 }
 
 fn merge_u32(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -133,23 +213,43 @@ fn contains_u128(ranges: &[(u128, u128)], val: u128) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
 
     #[test]
-    fn parses_and_merges_p2p_and_emule() {
+    fn parses_p2p_commas_emule_levels_cidr_and_gzip() {
         let rules = r#"
 # comment
-BadPeers:192.0.2.1-192.0.2.10
+BadCorp, LLC:192.0.2.1-192.0.2.10
 Overlap:192.0.2.5-192.0.2.20
 198.51.100.0 - 198.51.100.255 , 000 , Bogon range
-2001:db8::1-2001:db8::ff
+203.0.113.0 - 203.0.113.255 , 200 , Allowed high level
+10.20.30.0/24
+2001:db8::/120
 "#;
         let filter = IpFilter::from_rules_text(rules);
-        assert_eq!(filter.rule_count(), 3);
+        assert_eq!(filter.rule_count(), 4);
         assert!(filter.is_blocked("192.0.2.15".parse().unwrap()));
         assert!(!filter.is_blocked("192.0.2.21".parse().unwrap()));
         assert!(filter.is_blocked("198.51.100.42".parse().unwrap()));
         assert!(filter.is_blocked("::ffff:198.51.100.42".parse().unwrap()));
+        assert!(!filter.is_blocked("203.0.113.5".parse().unwrap()));
+        assert!(filter.is_blocked("10.20.30.99".parse().unwrap()));
         assert!(filter.is_blocked("2001:db8::10".parse().unwrap()));
         assert!(!filter.is_blocked("2001:db8::100".parse().unwrap()));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(rules.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let filter_gz = IpFilter::from_rules_bytes(&gz);
+        assert_eq!(filter_gz.rule_count(), 4);
+        assert!(filter_gz.is_blocked("192.0.2.7".parse().unwrap()));
+
+        let v6_p2p = "IPv6Test:2001:db8::1-2001:db8::10\n";
+        let f6 = IpFilter::from_rules_text(v6_p2p);
+        assert!(f6.is_blocked("2001:db8::5".parse().unwrap()));
+        assert!(!f6.is_blocked("2001:db8::11".parse().unwrap()));
+
+        assert!(IpFilter::from_rules_bytes_checked(&[0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad]).is_err());
     }
 }

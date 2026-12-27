@@ -1,6 +1,7 @@
 package dev.drift.torrent.data.db
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -20,7 +21,18 @@ data class RssFeedEntity(
 
 @Entity(
     tableName = "rss_items",
-    indices = [Index(value = ["guid"], unique = true)]
+    foreignKeys = [
+        ForeignKey(
+            entity = RssFeedEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["feedId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["feedId", "guid"], unique = true),
+        Index(value = ["feedId"])
+    ]
 )
 data class RssItemEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -49,6 +61,23 @@ data class WatchedFolderEntity(
 )
 
 @Entity(
+    tableName = "watched_imported",
+    primaryKeys = ["folderId", "fingerprint"]
+)
+data class WatchedImportedEntity(
+    val folderId: Long,
+    val fingerprint: String,
+    val importedAtEpochMs: Long
+)
+
+@Entity(tableName = "exported_torrents")
+data class ExportedTorrentEntity(
+    @PrimaryKey val infoHash: String,
+    val exportedAtEpochMs: Long,
+    val treeUri: String
+)
+
+@Entity(
     tableName = "torrent_tags",
     primaryKeys = ["infoHash", "tag"]
 )
@@ -64,4 +93,28 @@ data class TransferLogEntity(
     val level: String,
     val message: String,
     val infoHash: String? = null
+)
+
+@Entity(
+    tableName = "search_indexers",
+    indices = [Index(value = ["baseUrl"], unique = true)]
+)
+data class SearchIndexerEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val baseUrl: String,
+    val kind: String = "TORZNAB", // TORZNAB or OPENSEARCH
+    val apiKeyEnc: String = "",
+    val enabled: Boolean = true
+)
+
+@Entity(tableName = "remote_profiles")
+data class RemoteProfileEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val baseUrl: String,
+    val username: String,
+    val passwordEnc: String = "",
+    val apiFlavor: String = "DRIFT", // DRIFT or QBT_V2
+    val pinnedCertSha256: String = ""
 )

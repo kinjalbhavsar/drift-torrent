@@ -1,5 +1,12 @@
 package dev.drift.torrent.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +31,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -34,8 +44,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.drift.torrent.platform.StorageHelper
+import dev.drift.torrent.ui.theme.LocalDriftSemanticColors
 import kotlin.math.max
 
 @Composable
@@ -54,10 +70,11 @@ fun SpeedSparklineCard(
 ) {
     val dlColor = MaterialTheme.colorScheme.primary
     val ulColor = MaterialTheme.colorScheme.secondary
+    val semantic = LocalDriftSemanticColors.current
     val vpnColor = when {
         vpnBlocked -> MaterialTheme.colorScheme.error
-        vpnActive -> Color(0xFF4ADE80)
-        vpnOnlyMode -> MaterialTheme.colorScheme.tertiary
+        vpnActive -> semantic.success
+        vpnOnlyMode -> semantic.warning
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val vpnLabel = when {
@@ -66,6 +83,13 @@ fun SpeedSparklineCard(
         vpnOnlyMode -> "Waiting VPN"
         else -> "Direct"
     }
+    val peakBps = remember(downloadHistory, uploadHistory, downloadSpeedBps, uploadSpeedBps) {
+        max(
+            max(downloadSpeedBps, uploadSpeedBps),
+            max(downloadHistory.maxOrNull() ?: 0L, uploadHistory.maxOrNull() ?: 0L)
+        )
+    }
+    val hasTraffic = peakBps > 0L
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -80,21 +104,24 @@ fun SpeedSparklineCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
+                    onClick = onVpnPillClick,
                     shape = RoundedCornerShape(50),
                     color = vpnColor.copy(alpha = 0.14f),
-                    modifier = Modifier.clickable(onClick = onVpnPillClick)
+                    modifier = Modifier.semantics {
+                        contentDescription = "Network protection status: $vpnLabel. Tap for settings."
+                    }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = if (vpnBlocked) Icons.Rounded.WarningAmber else Icons.Rounded.Shield,
                             contentDescription = null,
                             tint = vpnColor,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = vpnLabel,
                             style = MaterialTheme.typography.labelMedium,
@@ -102,23 +129,17 @@ fun SpeedSparklineCard(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilledTonalIconButton(
-                        onClick = onResumeAll,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume all", modifier = Modifier.size(18.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FilledTonalIconButton(onClick = onResumeAll) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume all")
                     }
-                    FilledTonalIconButton(
-                        onClick = onPauseAll,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(Icons.Rounded.Pause, contentDescription = "Pause all", modifier = Modifier.size(18.dp))
+                    FilledTonalIconButton(onClick = onPauseAll) {
+                        Icon(Icons.Rounded.Pause, contentDescription = "Pause all")
                     }
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -150,18 +171,39 @@ fun SpeedSparklineCard(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
-            DualSparklineCanvas(
-                downloadHistory = downloadHistory,
-                uploadHistory = uploadHistory,
-                dlColor = dlColor,
-                ulColor = ulColor,
-                gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp)
-            )
+            AnimatedVisibility(
+                visible = hasTraffic,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = "Peak ${StorageHelper.formatSpeed(peakBps)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    DualSparklineCanvas(
+                        downloadHistory = downloadHistory,
+                        uploadHistory = uploadHistory,
+                        dlColor = dlColor,
+                        ulColor = ulColor,
+                        gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(64.dp)
+                            .semantics {
+                                contentDescription = "Speed history chart. Current download ${StorageHelper.formatSpeed(downloadSpeedBps)}, upload ${StorageHelper.formatSpeed(uploadSpeedBps)}, peak ${StorageHelper.formatSpeed(peakBps)}."
+                            }
+                    )
+                }
+            }
         }
     }
 }
@@ -175,25 +217,40 @@ fun DualSparklineCanvas(
     gridColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val density = LocalDensity.current
+    val strokeW = with(density) { 2.dp.toPx() }
+    val strokePath = remember { Path() }
+    val fillPath = remember { Path() }
+    val lineStroke = remember(strokeW) {
+        Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val dlFillBrush = remember(dlColor) {
+        Brush.verticalGradient(listOf(dlColor.copy(alpha = 0.25f), Color.Transparent))
+    }
+    val rawMax = max(
+        1024L,
+        max(downloadHistory.maxOrNull() ?: 0L, uploadHistory.maxOrNull() ?: 0L)
+    ).toFloat()
+    val animatedMax by animateFloatAsState(
+        targetValue = rawMax,
+        animationSpec = tween(durationMillis = 400),
+        label = "sparkline_max"
+    )
+
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
+        val maxVal = animatedMax.coerceAtLeast(1024f)
 
-        // Subtle baseline & midpoint guides.
         drawLine(gridColor, Offset(0f, h * 0.5f), Offset(w, h * 0.5f), strokeWidth = 1f)
         drawLine(gridColor, Offset(0f, h - 1f), Offset(w, h - 1f), strokeWidth = 1f)
-
-        val maxVal = max(
-            1024L,
-            max(downloadHistory.maxOrNull() ?: 0L, uploadHistory.maxOrNull() ?: 0L)
-        ).toFloat()
 
         fun drawSeries(data: List<Long>, color: Color, fill: Boolean) {
             if (data.size < 2) return
             val step = w / (data.size - 1).coerceAtLeast(1)
-            val strokePath = Path()
-            val fillPath = Path()
+            strokePath.reset()
+            fillPath.reset()
             data.forEachIndexed { i, v ->
                 val x = i * step
                 val y = h - 3f - ((v.toFloat() / maxVal).coerceIn(0f, 1f) * (h - 8f))
@@ -212,16 +269,9 @@ fun DualSparklineCanvas(
             if (fill) {
                 fillPath.lineTo(w, h)
                 fillPath.close()
-                drawPath(
-                    fillPath,
-                    brush = Brush.verticalGradient(listOf(color.copy(alpha = 0.25f), Color.Transparent))
-                )
+                drawPath(fillPath, brush = dlFillBrush)
             }
-            drawPath(
-                strokePath,
-                color = color,
-                style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
+            drawPath(strokePath, color = color, style = lineStroke)
         }
 
         drawSeries(uploadHistory, ulColor.copy(alpha = 0.85f), fill = false)

@@ -1,23 +1,18 @@
 use crate::bencode::{self, BValue};
 use crate::error::{DriftError, Result};
+use crate::http_client::{http_get, HttpGetOptions};
 use crate::metainfo::{percent_encode_raw, InfoHash};
-use crate::proxy::{connect_tracker_tcp, NetworkGate};
+use crate::proxy::NetworkGate;
 use crate::wire::{decode_compact_v4, decode_compact_v6};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use rustls::ClientConfig;
-use rustls_pki_types::ServerName;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio_rustls::TlsConnector;
 use url::Url;
 
 const UDP_MAGIC_PROTOCOL_ID: u64 = 0x41727101980;
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_REDIRECTS: usize = 5;
 const MAX_TRACKER_BODY: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,28 +51,10 @@ pub struct AnnounceParams {
 #[derive(Debug, Clone)]
 pub struct AnnounceResponse {
     pub interval: Duration,
+    pub min_interval: Duration,
     pub seeders: u32,
     pub leechers: u32,
     pub peers: Vec<SocketAddr>,
-}
-
-static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-
-fn tls_client_config() -> Arc<ClientConfig> {
-    TLS_CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("valid TLS protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            Arc::new(config)
-        })
-        .clone()
 }
 
 pub async fn announce(
@@ -104,10 +81,13 @@ pub async fn announce(
                     "blocked UDP tracker (HTTPS-only enabled)".into(),
                 ));
             }
-            // Enforce strict proxy mode: skip unproxied UDP trackers when tracker proxy is active.
-            if gate.proxy_config().is_active_for_trackers() {
+            if gate.proxy_config().is_active_for_trackers()
+                || gate.proxy_config().is_misconfigured_kill_switch()
+                || (gate.proxy_config().proxy_kill_switch
+                    && gate.proxy_config().kind != crate::proxy::ProxyKind::None)
+            {
                 return Err(DriftError::Tracker(
-                    "skipped UDP tracker while tracker proxy is active (leak protection)".into(),
+                    "skipped UDP tracker while proxy is active (leak protection)".into(),
                 ));
             }
             announce_udp(&url, params, gate).await
@@ -119,174 +99,57 @@ pub async fn announce(
 }
 
 async fn announce_http(
-    mut url: Url,
+    url: Url,
     params: &AnnounceParams,
     gate: &NetworkGate,
 ) -> Result<AnnounceResponse> {
-    for _ in 0..=MAX_REDIRECTS {
-        let is_https = url.scheme() == "https";
-        if params.https_only && !is_https {
-            return Err(DriftError::Tracker(
-                "blocked redirect to non-HTTPS tracker".into(),
-            ));
-        }
-        let host = url
-            .host_str()
-            .ok_or_else(|| DriftError::Tracker("tracker URL missing host".into()))?
-            .to_string();
-        let port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
-
-        let mut query = String::new();
-        if let Some(existing) = url.query() {
-            if !existing.is_empty() {
-                query.push_str(existing);
-                query.push('&');
-            }
-        }
-        query.push_str(&format!(
-            "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
-            percent_encode_raw(&params.info_hash),
-            percent_encode_raw(&params.peer_id),
-            params.port,
-            params.uploaded,
-            params.downloaded,
-            params.left,
-            params.num_want,
-        ));
-        if let Some(ev) = params.event.as_str() {
-            query.push_str(&format!("&event={ev}"));
-        }
-
-        let path_and_query = format!("{}?{query}", url.path());
-        let host_hdr = if url.port().is_some() {
-            format!("{host}:{port}")
-        } else {
-            host.clone()
-        };
-        let ua = if params.anonymous { "" } else { "User-Agent: Drift/0.1.0\r\n" };
-        let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}Connection: close\r\nAccept-Encoding: identity\r\n\r\n"
-        );
-
-        let tcp = connect_tracker_tcp(gate, &host, port, TRACKER_TIMEOUT).await?;
-        let raw_resp = if is_https {
-            let connector = TlsConnector::from(tls_client_config());
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| DriftError::Tracker("invalid TLS hostname".into()))?;
-            let mut tls = tokio::time::timeout(TRACKER_TIMEOUT, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| DriftError::Tracker("TLS handshake timed out".into()))?
-                .map_err(|e| DriftError::Tracker(format!("TLS handshake failed: {e}")))?;
-            http_roundtrip(&mut tls, req.as_bytes()).await?
-        } else {
-            let mut tcp = tcp;
-            http_roundtrip(&mut tcp, req.as_bytes()).await?
-        };
-
-        let (status, location, body) = parse_http_response(&raw_resp)?;
-        if (301..=308).contains(&status) {
-            let loc = location
-                .ok_or_else(|| DriftError::Tracker("redirect missing Location header".into()))?;
-            url = url
-                .join(&loc)
-                .map_err(|e| DriftError::Tracker(format!("invalid redirect URL: {e}")))?;
-            continue;
-        }
-        if status != 200 {
-            return Err(DriftError::Tracker(format!("HTTP tracker status {status}")));
-        }
-        return parse_bencode_tracker_body(&body);
-    }
-    Err(DriftError::Tracker("too many tracker redirects".into()))
-}
-
-async fn http_roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    req: &[u8],
-) -> Result<Vec<u8>> {
-    stream.write_all(req).await?;
-    stream.flush().await?;
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = tokio::time::timeout(TRACKER_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .map_err(|_| DriftError::Tracker("tracker read timed out".into()))??;
-        if n == 0 {
-            break;
-        }
-        if buf.len() + n > MAX_TRACKER_BODY {
-            return Err(DriftError::Tracker("tracker response too large".into()));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(buf)
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Option<String>, Vec<u8>)> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| DriftError::Tracker("malformed HTTP response".into()))?;
-    let headers_str = std::str::from_utf8(&raw[..split])
-        .map_err(|_| DriftError::Tracker("non-UTF8 HTTP headers".into()))?;
-    let mut lines = headers_str.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| DriftError::Tracker("invalid HTTP status line".into()))?;
-    let mut location = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("location") {
-                location = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
+    let mut query = String::new();
+    if let Some(existing) = url.query() {
+        if !existing.is_empty() {
+            query.push_str(existing);
+            query.push('&');
         }
     }
-    let body_raw = &raw[split + 4..];
-    let body = if is_chunked {
-        decode_chunked(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-    Ok((status, location, body))
-}
-
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = std::str::from_utf8(&data[..pos])
-            .map_err(|_| DriftError::Tracker("invalid chunk size".into()))?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| DriftError::Tracker("invalid hex chunk size".into()))?;
-        data = &data[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return Err(DriftError::Tracker("truncated chunked body".into()));
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
+    query.push_str(&format!(
+        "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
+        percent_encode_raw(&params.info_hash),
+        percent_encode_raw(&params.peer_id),
+        params.port,
+        params.uploaded,
+        params.downloaded,
+        params.left,
+        params.num_want,
+    ));
+    if let Some(ev) = params.event.as_str() {
+        query.push_str(&format!("&event={ev}"));
     }
-    Ok(out)
+    let mut full = url.clone();
+    full.set_query(Some(&query));
+
+    let resp = http_get(
+        full.as_str(),
+        gate,
+        HttpGetOptions {
+            max_bytes: MAX_TRACKER_BODY,
+            timeout: TRACKER_TIMEOUT,
+            anonymous: params.anonymous,
+            https_only: params.https_only,
+            block_private_ips: false,
+            range_header: None,
+            accept_gzip: true,
+            follow_redirects: true,
+        },
+    )
+    .await
+    .map_err(|e| DriftError::Tracker(e.to_string()))?;
+
+    if resp.status != 200 {
+        return Err(DriftError::Tracker(format!(
+            "HTTP tracker status {}",
+            resp.status
+        )));
+    }
+    parse_bencode_tracker_body(&resp.body)
 }
 
 pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
@@ -295,8 +158,12 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
         return Err(DriftError::Tracker(reason.to_string()));
     }
     let interval_secs = val.dict_get_int(b"interval").unwrap_or(1800).clamp(30, 7200) as u64;
-    let seeders = val.dict_get_int(b"complete").unwrap_or(0).max(0) as u32;
-    let leechers = val.dict_get_int(b"incomplete").unwrap_or(0).max(0) as u32;
+    let min_interval_secs = val
+        .dict_get_int(b"min interval")
+        .unwrap_or(interval_secs as i64)
+        .clamp(30, interval_secs as i64) as u64;
+    let seeders = u32::try_from(val.dict_get_int(b"complete").unwrap_or(0).max(0)).unwrap_or(u32::MAX);
+    let leechers = u32::try_from(val.dict_get_int(b"incomplete").unwrap_or(0).max(0)).unwrap_or(u32::MAX);
 
     let mut peers = Vec::new();
     match val.dict_get(b"peers") {
@@ -322,6 +189,7 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
 
     Ok(AnnounceResponse {
         interval: Duration::from_secs(interval_secs),
+        min_interval: Duration::from_secs(min_interval_secs),
         seeders,
         leechers,
         peers,
@@ -336,7 +204,9 @@ async fn announce_udp(
 ) -> Result<AnnounceResponse> {
     let host = url
         .host_str()
-        .ok_or_else(|| DriftError::Tracker("UDP tracker missing host".into()))?;
+        .ok_or_else(|| DriftError::Tracker("UDP tracker missing host".into()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let port = url.port().unwrap_or(80);
     let addr = tokio::time::timeout(TRACKER_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
@@ -389,6 +259,7 @@ async fn announce_udp(
     req[88..92].copy_from_slice(&key.to_be_bytes());
     req[92..96].copy_from_slice(&(params.num_want as i32).to_be_bytes());
     req[96..98].copy_from_slice(&params.port.to_be_bytes());
+    gate.check_vpn()?;
     socket.send(&req).await?;
 
     let mut resp = vec![0u8; 2048];
@@ -421,6 +292,7 @@ async fn announce_udp(
 
     Ok(AnnounceResponse {
         interval: Duration::from_secs(interval),
+        min_interval: Duration::from_secs(interval),
         seeders,
         leechers,
         peers,

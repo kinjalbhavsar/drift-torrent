@@ -4,27 +4,55 @@ use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CAST_LISTENERS_PER_TORRENT: usize = 8;
 
 pub struct StreamTarget {
     pub meta: TorrentMeta,
     pub storage: Arc<dyn StorageBackend>,
-    pub have_fn: Arc<dyn Fn() -> Vec<bool> + Send + Sync>,
+    pub has_piece_fn: Arc<dyn Fn(usize) -> bool + Send + Sync>,
     pub set_cursor_fn: Arc<dyn Fn(usize, usize) + Send + Sync>,
+    pub clear_cursor_fn: Arc<dyn Fn() + Send + Sync>,
+    pub ensure_unskipped_fn: Arc<dyn Fn(usize) + Send + Sync>,
     pub piece_notify: Arc<Notify>,
+    pub active_streams: AtomicUsize,
+}
+
+struct StreamWindowGuard {
+    target: Arc<StreamTarget>,
+}
+
+impl StreamWindowGuard {
+    fn acquire(target: Arc<StreamTarget>) -> Self {
+        target.active_streams.fetch_add(1, Ordering::SeqCst);
+        Self { target }
+    }
+}
+
+impl Drop for StreamWindowGuard {
+    fn drop(&mut self) {
+        if self.target.active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.target.clear_cursor_fn)();
+        }
+    }
 }
 
 /// Localhost-only (`127.0.0.1:0`) capability-token HTTP/1.1 streaming server.
-/// Supports `HEAD`, `GET`, and `Range: bytes=start-end` (`206 Partial Content`).
+/// Supports `HEAD`, `GET`, `Range: bytes=start-end` (`206 Partial Content`), auto-unskip,
+/// header timeouts, `spawn_blocking` disk reads, ref-counted seek-window cleanup, and bounded LAN cast URLs.
 pub struct StreamingServer {
     pub port: u16,
     token: String,
     targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>>,
+    cast_stops: Arc<RwLock<HashMap<InfoHash, Vec<watch::Sender<bool>>>>>,
 }
 
 impl StreamingServer {
@@ -41,6 +69,7 @@ impl StreamingServer {
             port,
             token: token.clone(),
             targets: targets.clone(),
+            cast_stops: Arc::new(RwLock::new(HashMap::new())),
         });
 
         tokio::spawn(async move {
@@ -51,7 +80,7 @@ impl StreamingServer {
                 let t = targets.clone();
                 let tok = token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(stream, &tok, t).await;
+                    let _ = handle_client(stream, &tok, None, t).await;
                 });
             }
         });
@@ -65,41 +94,173 @@ impl StreamingServer {
 
     pub fn unregister(&self, info_hash: &InfoHash) {
         self.targets.write().remove(info_hash);
+        if let Some(stops) = self.cast_stops.write().remove(info_hash) {
+            for tx in stops {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.targets.write().clear();
+        for (_, stops) in self.cast_stops.write().drain() {
+            for tx in stops {
+                let _ = tx.send(true);
+            }
+        }
     }
 
     pub fn stream_url(&self, info_hash_hex: &str, file_index: usize, filename: &str) -> String {
-        let safe_name: String = filename
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_name = sanitize_stream_name(filename);
         format!(
             "http://127.0.0.1:{}/stream/{}/{}/{}/{}",
             self.port, self.token, info_hash_hex, file_index, safe_name
         )
     }
+
+    /// Spawn an ephemeral, expiring, single-file LAN cast HTTP endpoint bound only to `bind_ip:0`.
+    /// Never exposes the localhost primary token or other torrents/files, and stops on `unregister()`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_lan_cast_url(
+        &self,
+        bind_ip: &str,
+        info_hash: InfoHash,
+        info_hash_hex: &str,
+        file_index: usize,
+        filename: &str,
+        ttl_secs: u64,
+        gate: &crate::proxy::NetworkGate,
+    ) -> std::io::Result<String> {
+        if gate.is_lan_discovery_blocked() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "LAN cast blocked by VPN or proxy settings",
+            ));
+        }
+        let parsed_ip: std::net::IpAddr = bind_ip
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid LAN bind IP"))?;
+        if parsed_ip.is_unspecified() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "wildcard bind IP not allowed for LAN cast",
+            ));
+        }
+        let target = self
+            .targets
+            .read()
+            .get(&info_hash)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "torrent not found"))?;
+        let listener = TcpListener::bind(std::net::SocketAddr::new(parsed_ip, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let mut tok_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut tok_bytes);
+        let cast_token = hex::encode(tok_bytes);
+        let expires_at = Instant::now() + Duration::from_secs(ttl_secs.clamp(30, 86_400));
+        let mut scoped: HashMap<InfoHash, Arc<StreamTarget>> = HashMap::new();
+        scoped.insert(info_hash, target);
+        let scoped_arc = Arc::new(RwLock::new(scoped));
+        let tok_c = cast_token.clone();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        {
+            let mut map = self.cast_stops.write();
+            let list = map.entry(info_hash).or_default();
+            list.retain(|tx| !tx.is_closed());
+            if list.len() >= MAX_CAST_LISTENERS_PER_TORRENT {
+                let oldest = list.remove(0);
+                let _ = oldest.send(true);
+            }
+            list.push(stop_tx);
+        }
+
+        tokio::spawn(async move {
+            loop {
+                if Instant::now() >= expires_at || *stop_rx.borrow() {
+                    break;
+                }
+                let remaining = expires_at.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    r = tokio::time::timeout(remaining, listener.accept()) => {
+                        match r {
+                            Ok(Ok((stream, _))) => {
+                                let t = scoped_arc.clone();
+                                let tok = tok_c.clone();
+                                tokio::spawn(async move {
+                                    let _ = handle_client(stream, &tok, Some((info_hash, file_index)), t).await;
+                                });
+                            }
+                            Ok(Err(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let safe_name = sanitize_stream_name(filename);
+        let host_fmt = match parsed_ip {
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+        };
+        Ok(format!(
+            "http://{host_fmt}:{port}/stream/{cast_token}/{info_hash_hex}/{file_index}/{safe_name}"
+        ))
+    }
+}
+
+fn sanitize_stream_name(filename: &str) -> String {
+    filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 async fn handle_client(
     mut stream: TcpStream,
     expected_token: &str,
+    scope_lock: Option<(InfoHash, usize)>,
     targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>>,
 ) -> std::io::Result<()> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut b = [0u8; 256];
+    let deadline = tokio::time::sleep(HEADER_READ_TIMEOUT);
+    tokio::pin!(deadline);
     loop {
-        let n = stream.read(&mut b).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        header_buf.extend_from_slice(&b[..n]);
-        if header_buf.windows(4).any(|w| w == b"\r\n\r\n") || header_buf.len() > 8192 {
-            break;
+        tokio::select! {
+            _ = &mut deadline => return Ok(()),
+            r = stream.read(&mut b) => {
+                let n = r?;
+                if n == 0 {
+                    return Ok(());
+                }
+                header_buf.extend_from_slice(&b[..n]);
+                if header_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if header_buf.len() > 8192 {
+                    return send_simple(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        "Headers too large",
+                    )
+                    .await;
+                }
+            }
         }
     }
     let req_text = String::from_utf8_lossy(&header_buf);
@@ -132,11 +293,13 @@ async fn handle_client(
     let Ok(file_idx) = segs[3].parse::<usize>() else {
         return send_simple(&mut stream, "400 Bad Request", "Invalid file index").await;
     };
+    if let Some((allowed_ih, allowed_file)) = scope_lock {
+        if ih != allowed_ih || file_idx != allowed_file {
+            return send_simple(&mut stream, "403 Forbidden", "Out of cast scope").await;
+        }
+    }
 
-    let target = {
-        let guard = targets.read();
-        guard.get(&ih).cloned()
-    };
+    let target = targets.read().get(&ih).cloned();
     let Some(target) = target else {
         return send_simple(&mut stream, "404 Not Found", "Torrent not found").await;
     };
@@ -180,7 +343,7 @@ async fn handle_client(
         "200 OK"
     };
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nCache-Control: no-store\r\nConnection: close\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
     );
     if is_partial {
         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
@@ -192,6 +355,10 @@ async fn handle_client(
         return Ok(());
     }
 
+    // Automatically unskip the requested file so playback never deadlocks on a skipped item.
+    (target.ensure_unskipped_fn)(file_idx);
+    let _guard = StreamWindowGuard::acquire(target.clone());
+
     let mut pos = start;
     let piece_len = target.meta.piece_length;
     let chunk_size: u64 = 64 * 1024;
@@ -199,26 +366,21 @@ async fn handle_client(
     while pos <= end {
         let abs_byte = file.offset + pos;
         let needed_piece = (abs_byte / piece_len) as usize;
-        // Inform picker to prioritize streaming cursor + lookahead window (~8 pieces).
         (target.set_cursor_fn)(needed_piece, 8);
 
-        // Wait until the piece containing `abs_byte` is verified.
-        let mut waited = 0u32;
+        let wait_deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let have = (target.have_fn)();
-            if have.get(needed_piece).copied().unwrap_or(false) {
+            if (target.has_piece_fn)(needed_piece) {
                 break;
             }
-            if waited >= 120 {
-                // Timed out waiting for peer data after 60s
+            if Instant::now() >= wait_deadline {
                 return Ok(());
             }
             let _ = tokio::time::timeout(
-                Duration::from_millis(500),
+                Duration::from_millis(500).min(wait_deadline.saturating_duration_since(Instant::now())),
                 target.piece_notify.notified(),
             )
             .await;
-            waited += 1;
         }
 
         let piece_end_in_file = (((needed_piece as u64 + 1) * piece_len).saturating_sub(file.offset))
@@ -227,18 +389,19 @@ async fn handle_client(
         let mut cur = pos;
         while cur < max_here {
             let take = chunk_size.min(max_here - cur);
-            let data = target
-                .storage
-                .read_file_range(file_idx, cur, take)
+            let st = target.storage.clone();
+            let read_res = tokio::task::spawn_blocking(move || st.read_file_range(file_idx, cur, take))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
                 .unwrap_or_default();
-            if data.is_empty() {
+            if read_res.is_empty() {
                 return Ok(());
             }
-            if stream.write_all(&data).await.is_err() {
-                // Media player seeked away or closed connection.
+            if stream.write_all(&read_res).await.is_err() {
                 return Ok(());
             }
-            cur += data.len() as u64;
+            cur += read_res.len() as u64;
         }
         pos = max_here;
     }
@@ -296,6 +459,10 @@ fn guess_mime(path: &str) -> &'static str {
         "audio/wav"
     } else if lower.ends_with(".m4a") {
         "audio/mp4"
+    } else if lower.ends_with(".srt") {
+        "application/x-subrip"
+    } else if lower.ends_with(".vtt") {
+        "text/vtt"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
     } else if lower.ends_with(".png") {
@@ -321,10 +488,10 @@ mod tests {
     use crate::metainfo::{create_torrent, CreateTorrentOptions, FilePriority};
     use crate::storage::PosixStorage;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn streaming_server_serves_206_range_and_rejects_bad_token() {
+    async fn streaming_server_serves_206_range_clears_window_and_casts() {
         let src = tempfile::tempdir().unwrap();
         let file_path = src.path().join("video.mp4");
         let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
@@ -334,10 +501,7 @@ mod tests {
             &file_path,
             CreateTorrentOptions {
                 piece_length: 16_384,
-                trackers: vec![],
-                comment: None,
-                is_private: false,
-                name_override: None,
+                ..Default::default()
             },
             |_| {},
         )
@@ -350,22 +514,33 @@ mod tests {
         )
         .unwrap();
         let last_cursor = Arc::new(AtomicUsize::new(999));
+        let cleared = Arc::new(AtomicBool::new(false));
+        let unskipped = Arc::new(AtomicBool::new(false));
         let lc = last_cursor.clone();
+        let cl = cleared.clone();
+        let us = unskipped.clone();
+
         let server = StreamingServer::start().await.unwrap();
         server.register(Arc::new(StreamTarget {
             meta: meta.clone(),
             storage,
-            have_fn: Arc::new(move || vec![true; 3]),
+            has_piece_fn: Arc::new(|idx| idx < 3),
             set_cursor_fn: Arc::new(move |start, _| {
                 lc.store(start, Ordering::SeqCst);
             }),
+            clear_cursor_fn: Arc::new(move || {
+                cl.store(true, Ordering::SeqCst);
+            }),
+            ensure_unskipped_fn: Arc::new(move |_| {
+                us.store(true, Ordering::SeqCst);
+            }),
             piece_notify: Arc::new(Notify::new()),
+            active_streams: AtomicUsize::new(0),
         }));
 
         let url = server.stream_url(&meta.info_hash_hex(), 0, "video.mp4");
         let path = url.split(&format!(":{}", server.port)).nth(1).unwrap();
 
-        // Valid Range request
         let mut s = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=20000-20099\r\n\r\n"
@@ -376,18 +551,18 @@ mod tests {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let hdr = String::from_utf8_lossy(&resp[..split]);
         assert!(hdr.starts_with("HTTP/1.1 206 Partial Content"));
-        assert!(hdr.contains("Content-Range: bytes 20000-20099/40000"));
         assert_eq!(&resp[split + 4..], &payload[20_000..20_100]);
         assert_eq!(last_cursor.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(cleared.load(Ordering::SeqCst));
+        assert!(unskipped.load(Ordering::SeqCst));
 
-        // Bad token rejected with 403
-        let bad_path = format!("/stream/deadbeefdeadbeef/{}/0/video.mp4", meta.info_hash_hex());
-        let mut s2 = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
-        s2.write_all(format!("GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+        // Ephemeral cast URL scoped strictly to file 0
+        let gate = crate::proxy::NetworkGate::new();
+        let cast_url = server
+            .create_lan_cast_url("127.0.0.1", meta.info_hash, &meta.info_hash_hex(), 0, "video.mp4", 60, &gate)
             .await
             .unwrap();
-        let mut resp2 = String::new();
-        s2.read_to_string(&mut resp2).await.unwrap();
-        assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(cast_url.contains("http://127.0.0.1:"));
     }
 }

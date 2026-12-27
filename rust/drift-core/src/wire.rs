@@ -11,8 +11,9 @@ pub const PROTOCOL_STR: &[u8; 19] = b"BitTorrent protocol";
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 pub const MAX_MESSAGE_LEN: u32 = 4 * 1024 * 1024;
 
-// Reserved extension bytes (BEP 3, BEP 5, BEP 6, BEP 10).
+// Reserved extension bytes (BEP 3, BEP 5, BEP 6, BEP 10, BEP 52).
 pub const EXT_BIT_BEP10: u8 = 0x10; // byte 5
+pub const EXT_BIT_BEP52: u8 = 0x10; // byte 7
 pub const EXT_BIT_BEP6_FAST: u8 = 0x04; // byte 7
 pub const EXT_BIT_BEP5_DHT: u8 = 0x01; // byte 7
 
@@ -45,7 +46,7 @@ impl Handshake {
     pub fn new(info_hash: InfoHash, peer_id: [u8; 20], enable_dht: bool) -> Self {
         let mut reserved = [0u8; 8];
         reserved[5] |= EXT_BIT_BEP10;
-        reserved[7] |= EXT_BIT_BEP6_FAST;
+        reserved[7] |= EXT_BIT_BEP6_FAST | EXT_BIT_BEP52;
         if enable_dht {
             reserved[7] |= EXT_BIT_BEP5_DHT;
         }
@@ -62,6 +63,10 @@ impl Handshake {
 
     pub fn supports_fast(&self) -> bool {
         (self.reserved[7] & EXT_BIT_BEP6_FAST) != 0
+    }
+
+    pub fn supports_v2(&self) -> bool {
+        (self.reserved[7] & EXT_BIT_BEP52) != 0
     }
 
     pub fn encode(&self) -> [u8; 68] {
@@ -123,6 +128,29 @@ pub enum PeerMessage {
     RejectRequest { index: u32, begin: u32, length: u32 },
     AllowedFast(u32),
     Extended { ext_id: u8, payload: Vec<u8> },
+    // BEP 52 BitTorrent v2 Merkle hash exchange
+    HashRequest {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    Hashes {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<[u8; 32]>,
+    },
+    HashReject {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
 }
 
 impl PeerMessage {
@@ -199,8 +227,54 @@ impl PeerMessage {
                 v.extend_from_slice(payload);
                 v
             }
+            PeerMessage::HashRequest {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => encode_bep52_header(21, pieces_root, *base_layer, *index, *length, *proof_layers, &[]),
+            PeerMessage::Hashes {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+                hashes,
+            } => encode_bep52_header(22, pieces_root, *base_layer, *index, *length, *proof_layers, hashes),
+            PeerMessage::HashReject {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => encode_bep52_header(23, pieces_root, *base_layer, *index, *length, *proof_layers, &[]),
         }
     }
+}
+
+fn encode_bep52_header(
+    id: u8,
+    pieces_root: &[u8; 32],
+    base_layer: u32,
+    index: u32,
+    length: u32,
+    proof_layers: u32,
+    hashes: &[[u8; 32]],
+) -> Vec<u8> {
+    let body_len = 1 + 32 + 16 + hashes.len() * 32;
+    let mut v = Vec::with_capacity(4 + body_len);
+    v.extend_from_slice(&(body_len as u32).to_be_bytes());
+    v.push(id);
+    v.extend_from_slice(pieces_root);
+    v.extend_from_slice(&base_layer.to_be_bytes());
+    v.extend_from_slice(&index.to_be_bytes());
+    v.extend_from_slice(&length.to_be_bytes());
+    v.extend_from_slice(&proof_layers.to_be_bytes());
+    for h in hashes {
+        v.extend_from_slice(h);
+    }
+    v
 }
 
 fn encode_triple(id: u8, index: u32, begin: u32, length: u32) -> Vec<u8> {
@@ -218,23 +292,65 @@ pub async fn write_message<S: AsyncWrite + Unpin>(
     msg: &PeerMessage,
 ) -> Result<()> {
     stream.write_all(&msg.encode()).await?;
+    stream.flush().await?;
     Ok(())
 }
 
-pub async fn read_message<S: AsyncRead + Unpin>(stream: &mut S) -> Result<PeerMessage> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf);
-    if len == 0 {
+/// Cancel-safe framed BitTorrent wire reader for use inside `tokio::select!`.
+/// Preserves partial header/body bytes across dropped futures so sibling select
+/// branches (`have_rx`, keep-alive, PEX) NEVER corrupt wire framing or RC4 state.
+pub struct FramedPeerReader {
+    buf: bytes::BytesMut,
+}
+
+impl Default for FramedPeerReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramedPeerReader {
+    pub fn new() -> Self {
+        Self {
+            buf: bytes::BytesMut::with_capacity(32 * 1024),
+        }
+    }
+
+    pub async fn read_next<S: AsyncRead + Unpin>(&mut self, stream: &mut S) -> Result<PeerMessage> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                if len == 0 {
+                    bytes::Buf::advance(&mut self.buf, 4);
+                    return Ok(PeerMessage::KeepAlive);
+                }
+                if len > MAX_MESSAGE_LEN {
+                    return Err(DriftError::Network(format!(
+                        "peer message exceeds max length: {len}"
+                    )));
+                }
+                let frame_len = 4usize + len as usize;
+                if self.buf.len() >= frame_len {
+                    bytes::Buf::advance(&mut self.buf, 4);
+                    let body = self.buf.split_to(len as usize);
+                    return decode_message_body(&body);
+                }
+                if self.buf.capacity() < frame_len {
+                    self.buf.reserve(frame_len - self.buf.len());
+                }
+            }
+            let n = stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                return Err(DriftError::Network("peer closed connection".into()));
+            }
+        }
+    }
+}
+
+fn decode_message_body(body: &[u8]) -> Result<PeerMessage> {
+    if body.is_empty() {
         return Ok(PeerMessage::KeepAlive);
     }
-    if len > MAX_MESSAGE_LEN {
-        return Err(DriftError::Network(format!(
-            "peer message exceeds max length: {len}"
-        )));
-    }
-    let mut body = vec![0u8; len as usize];
-    stream.read_exact(&mut body).await?;
     let id = body[0];
     let p = &body[1..];
     match id {
@@ -277,11 +393,55 @@ pub async fn read_message<S: AsyncRead + Unpin>(stream: &mut S) -> Result<PeerMe
             ext_id: p[0],
             payload: p[1..].to_vec(),
         }),
+        21 if p.len() == 48 => {
+            let (root, base, idx, len, pl) = decode_bep52_hdr(p);
+            Ok(PeerMessage::HashRequest {
+                pieces_root: root,
+                base_layer: base,
+                index: idx,
+                length: len,
+                proof_layers: pl,
+            })
+        }
+        22 if p.len() >= 48 && (p.len() - 48).is_multiple_of(32) => {
+            let (root, base, idx, len, pl) = decode_bep52_hdr(p);
+            let hashes = p[48..].as_chunks::<32>().0.to_vec();
+            Ok(PeerMessage::Hashes {
+                pieces_root: root,
+                base_layer: base,
+                index: idx,
+                length: len,
+                proof_layers: pl,
+                hashes,
+            })
+        }
+        23 if p.len() == 48 => {
+            let (root, base, idx, len, pl) = decode_bep52_hdr(p);
+            Ok(PeerMessage::HashReject {
+                pieces_root: root,
+                base_layer: base,
+                index: idx,
+                length: len,
+                proof_layers: pl,
+            })
+        }
         other => Err(DriftError::Network(format!(
             "malformed peer message id={other} len={}",
             p.len()
         ))),
     }
+}
+
+fn decode_bep52_hdr(p: &[u8]) -> ([u8; 32], u32, u32, u32, u32) {
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&p[0..32]);
+    (
+        root,
+        u32::from_be_bytes(p[32..36].try_into().unwrap()),
+        u32::from_be_bytes(p[36..40].try_into().unwrap()),
+        u32::from_be_bytes(p[40..44].try_into().unwrap()),
+        u32::from_be_bytes(p[44..48].try_into().unwrap()),
+    )
 }
 
 /// Decoded BEP 10 extended handshake metadata.
@@ -479,7 +639,9 @@ pub fn encode_compact_peers(addrs: &[SocketAddr]) -> (Vec<u8>, Vec<u8>) {
 
 pub fn decode_compact_v4(bytes: &[u8]) -> Vec<SocketAddr> {
     bytes
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| {
             let ip = Ipv4Addr::new(c[0], c[1], c[2], c[3]);
             let port = u16::from_be_bytes([c[4], c[5]]);
@@ -491,7 +653,9 @@ pub fn decode_compact_v4(bytes: &[u8]) -> Vec<SocketAddr> {
 
 pub fn decode_compact_v6(bytes: &[u8]) -> Vec<SocketAddr> {
     bytes
-        .chunks_exact(18)
+        .as_chunks::<18>()
+        .0
+        .iter()
         .map(|c| {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&c[..16]);
@@ -505,7 +669,7 @@ pub fn decode_compact_v6(bytes: &[u8]) -> Vec<SocketAddr> {
 
 /// Helper to pack/unpack BEP 3 bitfields.
 pub fn bitfield_to_bytes(bits: &[bool]) -> Vec<u8> {
-    let mut out = vec![0u8; (bits.len() + 7) / 8];
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
     for (i, &set) in bits.iter().enumerate() {
         if set {
             out[i / 8] |= 1 << (7 - (i % 8));

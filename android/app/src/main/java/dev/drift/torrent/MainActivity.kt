@@ -3,144 +3,314 @@ package dev.drift.torrent
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.collectAsState
+import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.drift.torrent.data.prefs.AppSettings
+import dev.drift.torrent.data.prefs.ThemeMode
 import dev.drift.torrent.platform.BiometricLockHelper
+import dev.drift.torrent.platform.StorageHelper
 import dev.drift.torrent.ui.screens.DriftApp
 import dev.drift.torrent.ui.theme.DriftTheme
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-/**
- * Primary phone / foldable / tablet activity.
- * Extends [FragmentActivity] as required by AndroidX [BiometricPrompt].
- */
-class MainActivity : FragmentActivity() {
-    private lateinit var viewModel: DriftViewModel
-    private var isLocked by mutableStateOf(false)
-    private var incomingMagnet by mutableStateOf<String?>(null)
-    private var incomingTorrentBytes by mutableStateOf<ByteArray?>(null)
+class MainActivity : AppCompatActivity() {
+    private val app by lazy { application as DriftApplication }
+    private val viewModel: DriftViewModel by viewModels { app.viewModelFactory() }
+
+    private var lockStateLoaded by mutableStateOf(false)
+    private var lockedState by mutableStateOf(false)
+    private var unlocked by mutableStateOf(false)
+    private var lockError by mutableStateOf<String?>(null)
+    private var promptInFlight = false
+    private var pendingIntent: Intent? = null
+    private var isFreshLaunch = false
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Transfer notifications stay best-effort if denied. */ }
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
         super.onCreate(savedInstanceState)
+        app.engineRepo.ensureStarted()
 
-        val app = application as DriftApplication
-        viewModel = app.createViewModel()
+        // Fail-closed: hold any incoming intent until lock status is verified & unlocked.
+        // Only enqueue on fresh launch so rotation/locale recreation never re-opens a consumed sheet.
+        isFreshLaunch = savedInstanceState == null
+        if (isFreshLaunch) {
+            pendingIntent = intent
+        }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        lifecycleScope.launch {
+            val s = app.settingsRepo.settings.first()
+            applyLocale(s.appLanguageTag)
+            applySecureFlag(s.secureScreen)
+            if (s.biometricLock && !app.isUnlocked.value) {
+                lockedState = true
+                unlocked = false
+                lockStateLoaded = true
+                promptUnlock()
+            } else {
+                app.markUnlocked()
+                lockedState = false
+                unlocked = true
+                lockStateLoaded = true
+                consumePendingIntent()
             }
         }
 
         lifecycleScope.launch {
-            app.settingsRepo.settings.collect { settings ->
-                if (settings.secureScreen) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            app.isUnlocked.collect { isOpen ->
+                if (!isOpen && app.settingsRepo.current().biometricLock) {
+                    lockedState = true
+                    unlocked = false
+                } else if (isOpen) {
+                    lockedState = false
+                    unlocked = true
                 }
             }
         }
 
         lifecycleScope.launch {
-            val initial = app.settingsRepo.settings.first()
-            if (initial.biometricLock && BiometricLockHelper.canAuthenticate(this@MainActivity)) {
-                isLocked = true
-                promptUnlock()
+            app.settingsRepo.settings.collect { s ->
+                applySecureFlag(s.secureScreen)
             }
         }
 
-        handleIntent(intent)
-
         setContent {
-            val state by viewModel.uiState.collectAsState()
-            val settings: AppSettings = state.settings
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val settings = uiState.settings
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (settings.themeMode) {
+                ThemeMode.SYSTEM -> systemDark
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+            }
+            var notifRequested by rememberSaveable { mutableStateOf(false) }
+            val hasTorrents = uiState.snapshot.torrents.isNotEmpty()
+
+            DisposableEffect(darkTheme) {
+                val barStyle = if (darkTheme) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    )
+                }
+                enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+                onDispose { }
+            }
+
+            LaunchedEffect(unlocked, lockedState) {
+                if (unlocked && !lockedState && lockStateLoaded) consumePendingIntent()
+            }
+
+            LaunchedEffect(hasTorrents, unlocked, lockedState, lockStateLoaded) {
+                if (!notifRequested && lockStateLoaded && !lockedState && unlocked && hasTorrents &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notifRequested = true
+                    app.suppressRelockForExternalPicker()
+                    runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                }
+            }
+
             DriftTheme(
                 themeMode = settings.themeMode,
                 dynamicColor = settings.dynamicColor,
                 amoledBlack = settings.amoledBlack
             ) {
-                DriftApp(
-                    viewModel = viewModel,
-                    isLocked = isLocked,
-                    onRequestUnlock = { promptUnlock() },
-                    incomingMagnet = incomingMagnet,
-                    incomingTorrentBytes = incomingTorrentBytes,
-                    onClearIncoming = {
-                        incomingMagnet = null
-                        incomingTorrentBytes = null
+                when {
+                    !lockStateLoaded -> {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.background
+                        ) { }
                     }
-                )
+                    lockedState -> {
+                        Surface(Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    stringResource(R.string.biometric_locked_message),
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                lockError?.let { err ->
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(err, color = MaterialTheme.colorScheme.error)
+                                }
+                                Spacer(Modifier.height(16.dp))
+                                Button(onClick = { promptUnlock() }) {
+                                    Text(stringResource(R.string.biometric_unlock_button))
+                                }
+                            }
+                        }
+                    }
+                    else -> DriftApp(viewModel = viewModel)
+                }
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (lockStateLoaded && lockedState) {
+            promptUnlock()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        setIntent(intent)
+        pendingIntent = intent
+        if (unlocked && !lockedState && lockStateLoaded) {
+            consumePendingIntent()
+        }
     }
 
-    override fun onStart() {
-        super.onStart()
-        (application as DriftApplication).engineRepo.setForeground(true)
+    private fun applySecureFlag(secure: Boolean) {
+        if (secure) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
-    override fun onStop() {
-        (application as DriftApplication).engineRepo.setForeground(false)
-        super.onStop()
+    private fun applyLocale(tag: String) {
+        val target = if (tag.isBlank()) {
+            LocaleListCompat.getEmptyLocaleList()
+        } else {
+            LocaleListCompat.forLanguageTags(tag)
+        }
+        val current = AppCompatDelegate.getApplicationLocales()
+        if (current.toLanguageTags() != target.toLanguageTags()) {
+            AppCompatDelegate.setApplicationLocales(target)
+        }
     }
 
     private fun promptUnlock() {
-        if (!BiometricLockHelper.canAuthenticate(this)) {
-            isLocked = false
-            return
-        }
+        if (promptInFlight) return
+        promptInFlight = true
+        lockError = null
         BiometricLockHelper.authenticate(
             activity = this,
-            onSuccess = { isLocked = false },
-            onError = { /* Stay locked until user retries or authenticates. */ }
+            onSuccess = {
+                promptInFlight = false
+                app.markUnlocked()
+                lockedState = false
+                unlocked = true
+                consumePendingIntent()
+            },
+            onError = { err ->
+                promptInFlight = false
+                lockError = err
+            }
         )
     }
 
-    private fun handleIntent(intent: Intent?) {
-        intent ?: return
-        when (intent.action) {
+    private fun consumePendingIntent() {
+        val intent = pendingIntent ?: return
+        pendingIntent = null
+        val action = intent.action ?: return
+        when (action) {
             Intent.ACTION_VIEW -> {
-                val data = intent.data ?: return
-                if (data.scheme == "magnet") {
-                    incomingMagnet = data.toString()
+                val uri: Uri = intent.data ?: return
+                if (uri.scheme.equals("magnet", ignoreCase = true)) {
+                    viewModel.inspectMagnet(uri.toString())
                 } else {
-                    runCatching {
-                        contentResolver.openInputStream(data)?.use { it.readBytes() }
-                    }.getOrNull()?.let { incomingTorrentBytes = it }
+                    // Read .torrent URI off main thread with strict 16 MB cap.
+                    lifecycleScope.launch {
+                        val bytes = withContext(Dispatchers.IO) {
+                            runCatching {
+                                contentResolver.openInputStream(uri)?.use {
+                                    StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                }
+                            }.getOrNull()
+                        }
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            viewModel.inspectTorrentBytes(bytes)
+                        } else {
+                            viewModel.showMessage("Could not read .torrent file")
+                        }
+                    }
                 }
             }
             Intent.ACTION_SEND -> {
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-                val magnetLine = text.lines().firstOrNull { it.trim().startsWith("magnet:") }?.trim()
-                if (!magnetLine.isNullOrBlank()) {
-                    incomingMagnet = magnetLine
+                val txt = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                val match = Regex("""magnet:\?[^\s]+""", RegexOption.IGNORE_CASE).find(txt)?.value
+                if (match != null) {
+                    viewModel.inspectMagnet(match)
+                } else {
+                    viewModel.showMessage(getString(R.string.no_magnet_found_in_shared_text))
                 }
             }
         }

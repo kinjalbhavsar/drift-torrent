@@ -1,17 +1,19 @@
 use crate::bencode::{self, BValue};
 use crate::metainfo::InfoHash;
 use crate::proxy::NetworkGate;
-use crate::wire::{decode_compact_v4, encode_compact_peers};
+use crate::wire::{decode_compact_v4, decode_compact_v6, encode_compact_peers};
 use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
     "router.bittorrent.com:6881",
@@ -22,7 +24,10 @@ pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
 const K_BUCKET_SIZE: usize = 8;
 const MAX_STORED_HASHES: usize = 256;
 const MAX_PEERS_PER_HASH: usize = 64;
-const MAX_PACKETS_PER_SEC_GLOBAL: usize = 60;
+const PEER_TTL_SECS: u64 = 1800; // 30 minutes
+const MAX_PACKETS_PER_SEC_GLOBAL: usize = 80;
+const ALPHA: usize = 3;
+const MAX_LOOKUP_ROUNDS: usize = 6;
 
 /// Compute a BEP 42-compliant DHT node ID for an IPv4 address (defends against Sybil attacks).
 pub fn bep42_node_id(ip: Ipv4Addr, rand_byte: u8) -> [u8; 20] {
@@ -82,16 +87,36 @@ impl RoutingTable {
         }
     }
 
-    pub fn insert(&mut self, id: [u8; 20], addr: SocketAddr) {
+    pub fn rekey(&mut self, new_id: [u8; 20]) {
+        if self.self_id == new_id {
+            return;
+        }
+        let entries: Vec<DhtNodeEntry> = self.buckets.drain(..).flatten().collect();
+        self.self_id = new_id;
+        self.buckets = (0..160).map(|_| Vec::new()).collect();
+        for e in entries {
+            self.insert(e.id, e.addr, true);
+        }
+    }
+
+    pub fn insert(&mut self, id: [u8; 20], addr: SocketAddr, verified: bool) {
         if id == self.self_id || addr.port() == 0 {
             return;
         }
         let idx = bucket_index(&self.self_id, &id).min(159);
         let bucket = &mut self.buckets[idx];
         if let Some(pos) = bucket.iter().position(|n| n.id == id || n.addr == addr) {
+            if !verified
+                && bucket[pos].addr != addr
+                && bucket[pos].last_seen.elapsed() <= Duration::from_secs(900)
+            {
+                return;
+            }
             bucket[pos].id = id;
             bucket[pos].addr = addr;
-            bucket[pos].last_seen = Instant::now();
+            if verified {
+                bucket[pos].last_seen = Instant::now();
+            }
             return;
         }
         if bucket.len() < K_BUCKET_SIZE {
@@ -100,17 +125,19 @@ impl RoutingTable {
                 addr,
                 last_seen: Instant::now(),
             });
-        } else if let Some((oldest_i, _)) = bucket
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, e)| e.last_seen)
-        {
-            if bucket[oldest_i].last_seen.elapsed() > Duration::from_secs(900) {
-                bucket[oldest_i] = DhtNodeEntry {
-                    id,
-                    addr,
-                    last_seen: Instant::now(),
-                };
+        } else if verified {
+            if let Some((oldest_i, _)) = bucket
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_seen)
+            {
+                if bucket[oldest_i].last_seen.elapsed() > Duration::from_secs(900) {
+                    bucket[oldest_i] = DhtNodeEntry {
+                        id,
+                        addr,
+                        last_seen: Instant::now(),
+                    };
+                }
             }
         }
     }
@@ -129,17 +156,36 @@ impl RoutingTable {
     pub fn len(&self) -> usize {
         self.buckets.iter().map(|b| b.len()).sum()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.buckets.iter().all(|b| b.is_empty())
+    }
+}
+
+type NodesBatchTx = mpsc::UnboundedSender<Vec<([u8; 20], SocketAddr)>>;
+
+struct PendingLookup {
+    info_hash: InfoHash,
+    should_announce: bool,
+    expected_addr: SocketAddr,
+    created_at: Instant,
+    nodes_tx: Option<NodesBatchTx>,
 }
 
 struct DhtInner {
+    self_id: [u8; 20],
     table: RoutingTable,
-    peers_store: HashMap<InfoHash, Vec<SocketAddr>>,
+    peers_store: HashMap<InfoHash, Vec<(SocketAddr, Instant)>>,
     token_secret: [u8; 32],
     prev_secret: [u8; 32],
     secret_rotated: Instant,
-    tx_counter: u16,
-    pending_tx: HashMap<Vec<u8>, (InfoHash, bool)>, // (info_hash, should_announce)
+    pending_tx: HashMap<Vec<u8>, PendingLookup>,
     out_window: VecDeque<Instant>,
+    reply_window: VecDeque<Instant>,
+    reply_per_ip: HashMap<IpAddr, (u32, Instant)>,
+    /// Votes from distinct responder IPs reporting our external IPv4 (BEP 42 `"ip"` field).
+    ext_ip_votes: HashMap<Ipv4Addr, HashSet<IpAddr>>,
+    ext_ip_applied: bool,
 }
 
 impl DhtInner {
@@ -149,14 +195,36 @@ impl DhtInner {
         OsRng.fill_bytes(&mut s1);
         OsRng.fill_bytes(&mut s2);
         Self {
+            self_id,
             table: RoutingTable::new(self_id),
             peers_store: HashMap::new(),
             token_secret: s1,
             prev_secret: s2,
             secret_rotated: Instant::now(),
-            tx_counter: 0,
             pending_tx: HashMap::new(),
             out_window: VecDeque::new(),
+            reply_window: VecDeque::new(),
+            reply_per_ip: HashMap::new(),
+            ext_ip_votes: HashMap::new(),
+            ext_ip_applied: false,
+        }
+    }
+
+    fn record_external_ip_vote(&mut self, ip: Ipv4Addr, voter_ip: IpAddr) {
+        if self.ext_ip_applied || crate::http_client::is_non_public_ip(IpAddr::V4(ip)) {
+            return;
+        }
+        if self.ext_ip_votes.len() >= 64 && !self.ext_ip_votes.contains_key(&ip) {
+            return;
+        }
+        let voters = self.ext_ip_votes.entry(ip).or_default();
+        voters.insert(voter_ip);
+        if voters.len() >= 2 {
+            let new_id = bep42_node_id(ip, OsRng.next_u32() as u8);
+            self.self_id = new_id;
+            self.table.rekey(new_id);
+            self.ext_ip_applied = true;
+            self.ext_ip_votes.clear();
         }
     }
 
@@ -170,12 +238,15 @@ impl DhtInner {
     }
 
     fn verify_token(&self, ip: IpAddr, tok: &[u8]) -> bool {
-        tok == token_for(&self.token_secret, ip) || tok == token_for(&self.prev_secret, ip)
+        let a = token_for(&self.token_secret, ip);
+        let b = token_for(&self.prev_secret, ip);
+        bool::from(tok.ct_eq(&a)) || bool::from(tok.ct_eq(&b))
     }
 
     fn next_tx(&mut self) -> Vec<u8> {
-        self.tx_counter = self.tx_counter.wrapping_add(1);
-        self.tx_counter.to_be_bytes().to_vec()
+        let mut b = [0u8; 4];
+        OsRng.fill_bytes(&mut b);
+        b.to_vec()
     }
 
     fn allow_send(&mut self) -> bool {
@@ -193,6 +264,62 @@ impl DhtInner {
         self.out_window.push_back(now);
         true
     }
+
+    fn allow_reply(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        while let Some(&front) = self.reply_window.front() {
+            if now.duration_since(front) > Duration::from_secs(1) {
+                self.reply_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.reply_window.len() >= 40 {
+            return false;
+        }
+        if self.reply_per_ip.len() >= 2048 && !self.reply_per_ip.contains_key(&ip) {
+            self.reply_per_ip.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(1));
+            if self.reply_per_ip.len() >= 2048 {
+                return false;
+            }
+        }
+        let entry = self.reply_per_ip.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) > Duration::from_secs(1) {
+            *entry = (0, now);
+        }
+        if entry.0 >= 5 {
+            return false;
+        }
+        entry.0 += 1;
+        self.reply_window.push_back(now);
+        true
+    }
+
+    fn prune_expired(&mut self) {
+        let ttl = Duration::from_secs(PEER_TTL_SECS);
+        let now = Instant::now();
+        self.peers_store.retain(|_, list| {
+            list.retain(|(_, ts)| now.duration_since(*ts) < ttl);
+            !list.is_empty()
+        });
+        let tx_ttl = Duration::from_secs(15);
+        self.pending_tx.retain(|_, p| now.duration_since(p.created_at) < tx_ttl);
+    }
+}
+
+fn is_allowed_dht_node_ip(ip: IpAddr, responder_is_loopback: bool) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let IpAddr::V4(v4) = ip {
+        if v4.is_broadcast() {
+            return false;
+        }
+    }
+    if responder_is_loopback && ip.is_loopback() {
+        return true;
+    }
+    !crate::http_client::is_non_public_ip(ip)
 }
 
 fn token_for(secret: &[u8; 32], ip: IpAddr) -> [u8; 8] {
@@ -215,14 +342,17 @@ pub struct DhtPeersFound {
     pub peers: Vec<SocketAddr>,
 }
 
-/// Handle to the running Mainline DHT node.
+/// Handle to the running Mainline DHT node (BEP 5 / BEP 32 IPv6 / BEP 42).
 #[derive(Clone)]
 pub struct DhtHandle {
     pub self_id: [u8; 20],
     pub local_port: u16,
+    is_ipv4: bool,
+    announce_port: Arc<AtomicU16>,
     socket: Arc<UdpSocket>,
     inner: Arc<Mutex<DhtInner>>,
     gate: Arc<NetworkGate>,
+    stop_tx: Arc<watch::Sender<bool>>,
 }
 
 impl DhtHandle {
@@ -230,26 +360,63 @@ impl DhtHandle {
         bind_addr: SocketAddr,
         gate: Arc<NetworkGate>,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<DhtPeersFound>)> {
+        Self::start_with_announce_port(bind_addr, gate, 0).await
+    }
+
+    pub async fn start_with_announce_port(
+        bind_addr: SocketAddr,
+        gate: Arc<NetworkGate>,
+        announce_port: u16,
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<DhtPeersFound>)> {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
-        let local_port = socket.local_addr()?.port();
-        let ip = match bind_addr.ip() {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        let local_addr = socket.local_addr()?;
+        let local_port = local_addr.port();
+        let is_ipv4 = local_addr.is_ipv4();
+        let initial_id = match bind_addr.ip() {
+            IpAddr::V4(v4) if !v4.is_unspecified() => bep42_node_id(v4, OsRng.next_u32() as u8),
+            _ => {
+                let mut id = [0u8; 20];
+                OsRng.fill_bytes(&mut id);
+                id
+            }
         };
-        let self_id = bep42_node_id(ip, OsRng.next_u32() as u8);
-        let inner = Arc::new(Mutex::new(DhtInner::new(self_id)));
+        let inner = Arc::new(Mutex::new(DhtInner::new(initial_id)));
         let (tx, rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
 
         let handle = Self {
-            self_id,
+            self_id: initial_id,
             local_port,
+            is_ipv4,
+            announce_port: Arc::new(AtomicU16::new(announce_port)),
             socket: socket.clone(),
             inner: inner.clone(),
             gate: gate.clone(),
+            stop_tx: Arc::new(stop_tx),
         };
 
-        tokio::spawn(run_recv_loop(socket, self_id, inner, gate, tx));
+        tokio::spawn(run_recv_loop(
+            socket,
+            is_ipv4,
+            inner,
+            gate,
+            tx,
+            handle.announce_port.clone(),
+            stop_rx,
+        ));
         Ok((handle, rx))
+    }
+
+    pub fn set_announce_port(&self, port: u16) {
+        self.announce_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub fn current_node_id(&self) -> [u8; 20] {
+        self.inner.lock().self_id
     }
 
     pub fn node_count(&self) -> usize {
@@ -260,58 +427,183 @@ impl DhtHandle {
         if self.gate.is_vpn_blocked() || self.gate.proxy_config().is_active_for_trackers() {
             return;
         }
+        let target = self.current_node_id();
+        let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel();
+        let mut queried = HashSet::new();
         for entry in nodes {
             if let Ok(addrs) = tokio::net::lookup_host(entry.as_str()).await {
-                for addr in addrs.take(2) {
-                    if addr.is_ipv4() && !self.gate.is_ip_blocked(addr.ip()) {
-                        self.send_find_node(addr, self.self_id).await;
+                for addr in addrs.filter(|a| a.is_ipv4() == self.is_ipv4).take(2) {
+                    if !self.gate.is_ip_blocked(addr.ip()) && queried.insert(addr) {
+                        self.send_find_node(addr, target, Some(nodes_tx.clone())).await;
                     }
                 }
+            }
+        }
+        drop(nodes_tx);
+        // Perform up to 2 iterative rounds to populate routing buckets around self_id.
+        let mut rounds = 0;
+        while rounds < 2 {
+            match tokio::time::timeout(Duration::from_millis(900), nodes_rx.recv()).await {
+                Ok(Some(batch)) => {
+                    rounds += 1;
+                    let target = self.current_node_id();
+                    for (_, addr) in batch.into_iter().take(ALPHA) {
+                        if addr.is_ipv4() == self.is_ipv4
+                            && !self.gate.is_ip_blocked(addr.ip())
+                            && queried.insert(addr)
+                        {
+                            self.send_find_node(addr, target, None).await;
+                        }
+                    }
+                }
+                _ => break,
             }
         }
     }
 
     pub async fn add_node(&self, id: [u8; 20], addr: SocketAddr) {
-        self.inner.lock().table.insert(id, addr);
+        if addr.is_ipv4() == self.is_ipv4 {
+            self.inner.lock().table.insert(id, addr, true);
+        }
     }
 
+    /// Iterative Kademlia `get_peers` lookup (alpha = 3, up to `MAX_LOOKUP_ROUNDS`).
     pub async fn get_peers(&self, info_hash: InfoHash, announce_after: bool) {
         if self.gate.is_vpn_blocked() || self.gate.proxy_config().is_active_for_trackers() {
             return;
         }
-        let targets = self.inner.lock().table.closest(&info_hash, 8);
-        for node in targets {
-            let tx = {
-                let mut guard = self.inner.lock();
-                if !guard.allow_send() {
-                    break;
+        let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel();
+        let mut queried: HashSet<SocketAddr> = HashSet::new();
+        let mut frontier: Vec<([u8; 20], SocketAddr)> = self
+            .inner
+            .lock()
+            .table
+            .closest(&info_hash, 8)
+            .into_iter()
+            .filter(|n| n.addr.is_ipv4() == self.is_ipv4)
+            .map(|n| (n.id, n.addr))
+            .collect();
+
+        for _round in 0..MAX_LOOKUP_ROUNDS {
+            if *self.stop_tx.borrow()
+                || self.gate.is_vpn_blocked()
+                || self.gate.proxy_config().is_active_for_trackers()
+            {
+                break;
+            }
+            frontier.sort_by_key(|(id, _)| xor_distance(id, &info_hash));
+            let mut sent = 0usize;
+            let mut remaining = Vec::new();
+            for (id, addr) in frontier.drain(..) {
+                if sent < ALPHA
+                    && addr.is_ipv4() == self.is_ipv4
+                    && !self.gate.is_ip_blocked(addr.ip())
+                    && queried.insert(addr)
+                {
+                    self.send_get_peers(addr, info_hash, announce_after, Some(nodes_tx.clone()))
+                        .await;
+                    sent += 1;
+                } else if !queried.contains(&addr) {
+                    remaining.push((id, addr));
                 }
-                let tx = guard.next_tx();
-                guard.pending_tx.insert(tx.clone(), (info_hash, announce_after));
-                if guard.pending_tx.len() > 2048 {
-                    guard.pending_tx.clear();
+            }
+            frontier = remaining;
+            if sent == 0 {
+                break;
+            }
+            // Wait briefly for closer node referrals.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+            while tokio::time::Instant::now() < deadline {
+                let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(wait, nodes_rx.recv()).await {
+                    Ok(Some(batch)) => {
+                        for item in batch {
+                            if !queried.contains(&item.1) && frontier.len() < 48 {
+                                frontier.push(item);
+                            }
+                        }
+                    }
+                    _ => break,
                 }
-                tx
-            };
-            let mut a = BTreeMap::new();
-            a.insert(b"id".to_vec(), BValue::Bytes(self.self_id.to_vec()));
-            a.insert(b"info_hash".to_vec(), BValue::Bytes(info_hash.to_vec()));
-            let msg = krpc_query(tx, b"get_peers", a);
-            let _ = self.socket.send_to(&msg, node.addr).await;
+            }
         }
     }
 
-    async fn send_find_node(&self, addr: SocketAddr, target: [u8; 20]) {
-        let tx = {
+    async fn send_get_peers(
+        &self,
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        announce_after: bool,
+        nodes_tx: Option<NodesBatchTx>,
+    ) {
+        let (tx, self_id) = {
             let mut guard = self.inner.lock();
             if !guard.allow_send() {
                 return;
             }
-            guard.next_tx()
+            let tx = guard.next_tx();
+            if guard.pending_tx.len() > 2048 {
+                guard.prune_expired();
+            }
+            guard.pending_tx.insert(
+                tx.clone(),
+                PendingLookup {
+                    info_hash,
+                    should_announce: announce_after,
+                    expected_addr: addr,
+                    created_at: Instant::now(),
+                    nodes_tx,
+                },
+            );
+            (tx, guard.self_id)
         };
         let mut a = BTreeMap::new();
-        a.insert(b"id".to_vec(), BValue::Bytes(self.self_id.to_vec()));
+        a.insert(b"id".to_vec(), BValue::Bytes(self_id.to_vec()));
+        a.insert(b"info_hash".to_vec(), BValue::Bytes(info_hash.to_vec()));
+        let want_tag: &[u8] = if self.is_ipv4 { b"n4" } else { b"n6" };
+        a.insert(
+            b"want".to_vec(),
+            BValue::List(vec![BValue::Bytes(want_tag.to_vec())]),
+        );
+        let msg = krpc_query(tx, b"get_peers", a);
+        let _ = self.socket.send_to(&msg, addr).await;
+    }
+
+    async fn send_find_node(
+        &self,
+        addr: SocketAddr,
+        target: [u8; 20],
+        nodes_tx: Option<NodesBatchTx>,
+    ) {
+        let (tx, self_id) = {
+            let mut guard = self.inner.lock();
+            if !guard.allow_send() {
+                return;
+            }
+            let tx = guard.next_tx();
+            if guard.pending_tx.len() > 2048 {
+                guard.prune_expired();
+            }
+            guard.pending_tx.insert(
+                tx.clone(),
+                PendingLookup {
+                    info_hash: target,
+                    should_announce: false,
+                    expected_addr: addr,
+                    created_at: Instant::now(),
+                    nodes_tx,
+                },
+            );
+            (tx, guard.self_id)
+        };
+        let mut a = BTreeMap::new();
+        a.insert(b"id".to_vec(), BValue::Bytes(self_id.to_vec()));
         a.insert(b"target".to_vec(), BValue::Bytes(target.to_vec()));
+        let want_tag: &[u8] = if self.is_ipv4 { b"n4" } else { b"n6" };
+        a.insert(
+            b"want".to_vec(),
+            BValue::List(vec![BValue::Bytes(want_tag.to_vec())]),
+        );
         let msg = krpc_query(tx, b"find_node", a);
         let _ = self.socket.send_to(&msg, addr).await;
     }
@@ -346,9 +638,23 @@ fn encode_compact_nodes(nodes: &[DhtNodeEntry]) -> Vec<u8> {
     out
 }
 
+fn encode_compact_nodes6(nodes: &[DhtNodeEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nodes.len() * 38);
+    for n in nodes {
+        if let SocketAddr::V6(v6) = n.addr {
+            out.extend_from_slice(&n.id);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    out
+}
+
 fn decode_compact_nodes(bytes: &[u8]) -> Vec<([u8; 20], SocketAddr)> {
     bytes
-        .chunks_exact(26)
+        .as_chunks::<26>()
+        .0
+        .iter()
         .filter_map(|c| {
             let mut id = [0u8; 20];
             id.copy_from_slice(&c[..20]);
@@ -363,105 +669,198 @@ fn decode_compact_nodes(bytes: &[u8]) -> Vec<([u8; 20], SocketAddr)> {
         .collect()
 }
 
+fn decode_compact_nodes6(bytes: &[u8]) -> Vec<([u8; 20], SocketAddr)> {
+    bytes
+        .as_chunks::<38>()
+        .0
+        .iter()
+        .filter_map(|c| {
+            let mut id = [0u8; 20];
+            id.copy_from_slice(&c[..20]);
+            let mut ip_b = [0u8; 16];
+            ip_b.copy_from_slice(&c[20..36]);
+            let ip = std::net::Ipv6Addr::from(ip_b);
+            let port = u16::from_be_bytes([c[36], c[37]]);
+            if port == 0 {
+                None
+            } else {
+                Some((id, SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0))))
+            }
+        })
+        .collect()
+}
+
 async fn run_recv_loop(
     socket: Arc<UdpSocket>,
-    self_id: [u8; 20],
+    is_ipv4: bool,
     inner: Arc<Mutex<DhtInner>>,
     gate: Arc<NetworkGate>,
     peers_tx: mpsc::UnboundedSender<DhtPeersFound>,
+    announce_port: Arc<AtomicU16>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut buf = [0u8; 2048];
+    let mut prune_tick = tokio::time::interval(Duration::from_secs(60));
+    prune_tick.tick().await;
     loop {
-        let Ok((n, src)) = socket.recv_from(&mut buf).await else {
-            continue;
-        };
-        if gate.is_vpn_blocked()
-            || gate.is_ip_blocked(src.ip())
-            || gate.proxy_config().is_active_for_trackers()
-        {
-            continue;
-        }
-        let Ok(msg) = bencode::decode_relaxed(&buf[..n]) else {
-            continue;
-        };
-        let Some(tx) = msg.dict_get(b"t").and_then(|v| v.as_bytes()) else {
-            continue;
-        };
-        match msg.dict_get(b"y").and_then(|v| v.as_bytes()) {
-            Some(b"q") => {
-                let Some(q) = msg.dict_get(b"q").and_then(|v| v.as_bytes()) else {
-                    continue;
-                };
-                let Some(a) = msg.dict_get(b"a") else {
-                    continue;
-                };
-                if let Some(id_b) = a.dict_get(b"id").and_then(|v| v.as_bytes()) {
-                    if id_b.len() == 20 {
-                        let mut id = [0u8; 20];
-                        id.copy_from_slice(id_b);
-                        inner.lock().table.insert(id, src);
-                    }
-                }
-                let reply = handle_query(q, a, tx, src, self_id, &inner);
-                if let Some(pkt) = reply {
-                    if inner.lock().allow_send() {
-                        let _ = socket.send_to(&pkt, src).await;
-                    }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
                 }
             }
-            Some(b"r") => {
-                let Some(r) = msg.dict_get(b"r") else {
+            _ = prune_tick.tick() => {
+                inner.lock().prune_expired();
+            }
+            res = socket.recv_from(&mut buf) => {
+                let Ok((n, src)) = res else {
                     continue;
                 };
-                if let Some(id_b) = r.dict_get(b"id").and_then(|v| v.as_bytes()) {
-                    if id_b.len() == 20 {
-                        let mut id = [0u8; 20];
-                        id.copy_from_slice(id_b);
-                        inner.lock().table.insert(id, src);
-                    }
+                if gate.is_vpn_blocked()
+                    || gate.is_ip_blocked(src.ip())
+                    || gate.proxy_config().is_active_for_trackers()
+                {
+                    continue;
                 }
-                if let Some(nodes_b) = r.dict_get(b"nodes").and_then(|v| v.as_bytes()) {
-                    let mut guard = inner.lock();
-                    for (id, addr) in decode_compact_nodes(nodes_b) {
-                        if !gate.is_ip_blocked(addr.ip()) {
-                            guard.table.insert(id, addr);
-                        }
-                    }
-                }
-                let pending = inner.lock().pending_tx.remove(tx);
-                if let Some((info_hash, should_announce)) = pending {
-                    if let Some(BValue::List(values)) = r.dict_get(b"values") {
-                        let mut found = Vec::new();
-                        for v in values {
-                            if let Some(raw) = v.as_bytes() {
-                                found.extend(decode_compact_v4(raw));
+                let Ok(msg) = bencode::decode_relaxed(&buf[..n]) else {
+                    continue;
+                };
+                let Some(tx) = msg.dict_get(b"t").and_then(|v| v.as_bytes()) else {
+                    continue;
+                };
+                match msg.dict_get(b"y").and_then(|v| v.as_bytes()) {
+                    Some(b"q") => {
+                        let Some(q) = msg.dict_get(b"q").and_then(|v| v.as_bytes()) else {
+                            continue;
+                        };
+                        let Some(a) = msg.dict_get(b"a") else {
+                            continue;
+                        };
+                        if let Some(id_b) = a.dict_get(b"id").and_then(|v| v.as_bytes()) {
+                            if id_b.len() == 20 && src.is_ipv4() == is_ipv4 {
+                                let mut id = [0u8; 20];
+                                id.copy_from_slice(id_b);
+                                inner.lock().table.insert(id, src, false);
                             }
                         }
-                        if !found.is_empty() {
-                            let _ = peers_tx.send(DhtPeersFound {
-                                info_hash,
-                                peers: found,
-                            });
-                        }
-                    }
-                    if should_announce {
-                        if let Some(tok) = r.dict_get(b"token").and_then(|v| v.as_bytes()) {
-                            if inner.lock().allow_send() {
-                                let atx = inner.lock().next_tx();
-                                let mut a = BTreeMap::new();
-                                a.insert(b"id".to_vec(), BValue::Bytes(self_id.to_vec()));
-                                a.insert(b"implied_port".to_vec(), BValue::Int(1));
-                                a.insert(b"info_hash".to_vec(), BValue::Bytes(info_hash.to_vec()));
-                                a.insert(b"port".to_vec(), BValue::Int(0));
-                                a.insert(b"token".to_vec(), BValue::Bytes(tok.to_vec()));
-                                let pkt = krpc_query(atx, b"announce_peer", a);
+                        let reply = handle_query(q, a, tx, src, &inner);
+                        if let Some(pkt) = reply {
+                            if inner.lock().allow_reply(src.ip()) {
                                 let _ = socket.send_to(&pkt, src).await;
                             }
                         }
                     }
+                    Some(b"r") => {
+                        let Some(r) = msg.dict_get(b"r") else {
+                            continue;
+                        };
+                        // Verify matching transaction ID AND responder source before mutating ANY state.
+                        let pending = {
+                            let mut guard = inner.lock();
+                            if guard
+                                .pending_tx
+                                .get(tx)
+                                .map(|p| p.expected_addr == src)
+                                .unwrap_or(false)
+                            {
+                                guard.pending_tx.remove(tx)
+                            } else {
+                                None
+                            }
+                        };
+                        let Some(pl) = pending else {
+                            continue;
+                        };
+                        // BEP 42: learn our external IPv4 from distinct verified responders' `"ip"` field.
+                        if let Some(ip_b) = r.dict_get(b"ip").and_then(|v| v.as_bytes()) {
+                            if ip_b.len() == 6 {
+                                let ext = Ipv4Addr::new(ip_b[0], ip_b[1], ip_b[2], ip_b[3]);
+                                inner.lock().record_external_ip_vote(ext, src.ip());
+                            }
+                        }
+                        if let Some(id_b) = r.dict_get(b"id").and_then(|v| v.as_bytes()) {
+                            if id_b.len() == 20 && src.is_ipv4() == is_ipv4 {
+                                let mut id = [0u8; 20];
+                                id.copy_from_slice(id_b);
+                                inner.lock().table.insert(id, src, true);
+                            }
+                        }
+                        let responder_loopback = src.ip().is_loopback();
+                        let mut referred = Vec::new();
+                        if is_ipv4 {
+                            if let Some(nodes_b) = r.dict_get(b"nodes").and_then(|v| v.as_bytes()) {
+                                let mut guard = inner.lock();
+                                for (id, addr) in decode_compact_nodes(nodes_b) {
+                                    if is_allowed_dht_node_ip(addr.ip(), responder_loopback)
+                                        && !gate.is_ip_blocked(addr.ip())
+                                    {
+                                        guard.table.insert(id, addr, false);
+                                        referred.push((id, addr));
+                                    }
+                                }
+                            }
+                        } else if let Some(nodes6_b) = r.dict_get(b"nodes6").and_then(|v| v.as_bytes()) {
+                            let mut guard = inner.lock();
+                            for (id, addr) in decode_compact_nodes6(nodes6_b) {
+                                if is_allowed_dht_node_ip(addr.ip(), responder_loopback)
+                                    && !gate.is_ip_blocked(addr.ip())
+                                {
+                                    guard.table.insert(id, addr, false);
+                                    referred.push((id, addr));
+                                }
+                            }
+                        }
+                        if !referred.is_empty() {
+                            if let Some(ntx) = pl.nodes_tx {
+                                let _ = ntx.send(referred);
+                            }
+                        }
+                        if let Some(BValue::List(values)) = r.dict_get(b"values") {
+                            let mut found = Vec::new();
+                            for v in values {
+                                if let Some(raw) = v.as_bytes() {
+                                    if raw.len() == 6 {
+                                        found.extend(decode_compact_v4(raw));
+                                    } else if raw.len() == 18 {
+                                        found.extend(decode_compact_v6(raw));
+                                    }
+                                }
+                            }
+                            if !found.is_empty() {
+                                let _ = peers_tx.send(DhtPeersFound {
+                                    info_hash: pl.info_hash,
+                                    peers: found,
+                                });
+                            }
+                        }
+                        if pl.should_announce {
+                            if let Some(tok) = r.dict_get(b"token").and_then(|v| v.as_bytes()) {
+                                let port = announce_port.load(Ordering::Relaxed);
+                                let (allowed, atx, self_id) = {
+                                    let mut guard = inner.lock();
+                                    (guard.allow_send(), guard.next_tx(), guard.self_id)
+                                };
+                                if allowed {
+                                    let mut a = BTreeMap::new();
+                                    a.insert(b"id".to_vec(), BValue::Bytes(self_id.to_vec()));
+                                    if port > 0 {
+                                        a.insert(b"implied_port".to_vec(), BValue::Int(0));
+                                        a.insert(b"port".to_vec(), BValue::Int(port as i64));
+                                    } else {
+                                        a.insert(b"implied_port".to_vec(), BValue::Int(1));
+                                        a.insert(b"port".to_vec(), BValue::Int(0));
+                                    }
+                                    a.insert(b"info_hash".to_vec(), BValue::Bytes(pl.info_hash.to_vec()));
+                                    a.insert(b"token".to_vec(), BValue::Bytes(tok.to_vec()));
+                                    let pkt = krpc_query(atx, b"announce_peer", a);
+                                    let _ = socket.send_to(&pkt, src).await;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
 }
@@ -471,10 +870,10 @@ fn handle_query(
     a: &BValue,
     tx: &[u8],
     src: SocketAddr,
-    self_id: [u8; 20],
     inner: &Arc<Mutex<DhtInner>>,
 ) -> Option<Vec<u8>> {
     let mut r = BTreeMap::new();
+    let self_id = inner.lock().self_id;
     r.insert(b"id".to_vec(), BValue::Bytes(self_id.to_vec()));
     match q {
         b"ping" => Some(krpc_response(tx, r)),
@@ -486,7 +885,14 @@ fn handle_query(
             let mut target = [0u8; 20];
             target.copy_from_slice(target_b);
             let nodes = inner.lock().table.closest(&target, 8);
-            r.insert(b"nodes".to_vec(), BValue::Bytes(encode_compact_nodes(&nodes)));
+            let n4 = encode_compact_nodes(&nodes);
+            if !n4.is_empty() {
+                r.insert(b"nodes".to_vec(), BValue::Bytes(n4));
+            }
+            let n6 = encode_compact_nodes6(&nodes);
+            if !n6.is_empty() {
+                r.insert(b"nodes6".to_vec(), BValue::Bytes(n6));
+            }
             Some(krpc_response(tx, r))
         }
         b"get_peers" => {
@@ -499,20 +905,39 @@ fn handle_query(
             let (token, values, nodes) = {
                 let mut guard = inner.lock();
                 let tok = guard.make_token(src.ip());
-                let vals = guard.peers_store.get(&ih).cloned().unwrap_or_default();
+                let vals: Vec<SocketAddr> = guard
+                    .peers_store
+                    .get(&ih)
+                    .map(|v| v.iter().map(|(a, _)| *a).collect())
+                    .unwrap_or_default();
                 let closest = guard.table.closest(&ih, 8);
                 (tok, vals, closest)
             };
             r.insert(b"token".to_vec(), BValue::Bytes(token.to_vec()));
             if !values.is_empty() {
-                let (v4, _) = encode_compact_peers(&values);
-                let items: Vec<BValue> = v4
-                    .chunks_exact(6)
+                let (v4, v6) = encode_compact_peers(&values);
+                let mut items: Vec<BValue> = v4
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
                     .map(|c| BValue::Bytes(c.to_vec()))
                     .collect();
+                items.extend(
+                    v6.as_chunks::<18>()
+                        .0
+                        .iter()
+                        .map(|c| BValue::Bytes(c.to_vec())),
+                );
                 r.insert(b"values".to_vec(), BValue::List(items));
             } else {
-                r.insert(b"nodes".to_vec(), BValue::Bytes(encode_compact_nodes(&nodes)));
+                let n4 = encode_compact_nodes(&nodes);
+                if !n4.is_empty() {
+                    r.insert(b"nodes".to_vec(), BValue::Bytes(n4));
+                }
+                let n6 = encode_compact_nodes6(&nodes);
+                if !n6.is_empty() {
+                    r.insert(b"nodes6".to_vec(), BValue::Bytes(n6));
+                }
             }
             Some(krpc_response(tx, r))
         }
@@ -543,11 +968,14 @@ fn handle_query(
             }
             let list = guard.peers_store.entry(ih).or_default();
             let peer_addr = SocketAddr::new(src.ip(), port);
-            if !list.contains(&peer_addr) {
+            let now = Instant::now();
+            if let Some(existing) = list.iter_mut().find(|(a, _)| *a == peer_addr) {
+                existing.1 = now;
+            } else {
                 if list.len() >= MAX_PEERS_PER_HASH {
                     list.remove(0);
                 }
-                list.push(peer_addr);
+                list.push((peer_addr, now));
             }
             Some(krpc_response(tx, r))
         }
@@ -560,32 +988,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn dht_loopback_get_peers_and_announce() {
+    async fn dht_iterative_get_peers_and_announce_tcp_port() {
         let gate = NetworkGate::new();
-        let (n1, _rx1) = DhtHandle::start("127.0.0.1:0".parse().unwrap(), gate.clone())
-            .await
-            .unwrap();
+        let (n1, _rx1) = DhtHandle::start_with_announce_port(
+            "127.0.0.1:0".parse().unwrap(),
+            gate.clone(),
+            51413,
+        )
+        .await
+        .unwrap();
         let (n2, _rx2) = DhtHandle::start("127.0.0.1:0".parse().unwrap(), gate.clone())
             .await
             .unwrap();
-        let (n3, mut rx3) = DhtHandle::start("127.0.0.1:0".parse().unwrap(), gate.clone())
+        let (n3, _rx3) = DhtHandle::start("127.0.0.1:0".parse().unwrap(), gate.clone())
+            .await
+            .unwrap();
+        let (n4, mut rx4) = DhtHandle::start("127.0.0.1:0".parse().unwrap(), gate.clone())
             .await
             .unwrap();
 
-        n1.add_node(n2.self_id, format!("127.0.0.1:{}", n2.local_port).parse().unwrap()).await;
-        n3.add_node(n2.self_id, format!("127.0.0.1:{}", n2.local_port).parse().unwrap()).await;
+        // n4 only knows n3; n3 knows n2; n1 announced TCP port 51413 to n2.
+        n1.add_node(n2.current_node_id(), format!("127.0.0.1:{}", n2.local_port).parse().unwrap()).await;
+        n3.add_node(n2.current_node_id(), format!("127.0.0.1:{}", n2.local_port).parse().unwrap()).await;
+        n4.add_node(n3.current_node_id(), format!("127.0.0.1:{}", n3.local_port).parse().unwrap()).await;
 
         let ih = [0x99u8; 20];
-        // n1 announces itself to n2 for ih
         n1.get_peers(ih, true).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        // n3 queries n2 for ih and discovers n1
-        n3.get_peers(ih, false).await;
-        let found = tokio::time::timeout(Duration::from_secs(2), rx3.recv())
+        n4.get_peers(ih, false).await;
+
+        let found = tokio::time::timeout(Duration::from_secs(4), rx4.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(found.info_hash, ih);
-        assert!(found.peers.iter().any(|p| p.port() == n1.local_port));
+        assert!(
+            found.peers.iter().any(|p| p.port() == 51413),
+            "expected announced TCP port 51413, got {:?}",
+            found.peers
+        );
+
+        n1.stop();
+        n2.stop();
+        n3.stop();
+        n4.stop();
     }
 }

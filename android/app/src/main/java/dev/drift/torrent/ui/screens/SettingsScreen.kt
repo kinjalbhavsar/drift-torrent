@@ -5,7 +5,15 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,94 +21,209 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.drift.torrent.BuildConfig
+import dev.drift.torrent.DriftApplication
+import dev.drift.torrent.R
 import dev.drift.torrent.data.prefs.EncryptionOption
 import dev.drift.torrent.data.prefs.ProxyOption
 import dev.drift.torrent.data.prefs.ThemeMode
+import dev.drift.torrent.platform.BiometricLockHelper
 import dev.drift.torrent.platform.NetworkGuard
 import dev.drift.torrent.platform.StorageHelper
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val LANGUAGE_OPTIONS = listOf(
+    "" to "System",
+    "en" to "English",
+    "es" to "Español",
+    "de" to "Deutsch",
+    "fr" to "Français",
+    "hi" to "हिन्दी"
+)
+
+private val DAY_ITEMS = listOf(
+    "M" to "Monday",
+    "T" to "Tuesday",
+    "W" to "Wednesday",
+    "T" to "Thursday",
+    "F" to "Friday",
+    "S" to "Saturday",
+    "S" to "Sunday"
+)
 
 @Composable
-fun SettingsScreen(viewModel: DriftViewModel) {
+fun SettingsScreen(
+    viewModel: DriftViewModel,
+    onOpenEventLog: () -> Unit = {}
+) {
     val context = LocalContext.current
-    val state by viewModel.uiState.collectAsState()
+    val noPickerMsg = stringResource(R.string.no_file_picker_available)
+    val scope = rememberCoroutineScope()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val s = state.settings
+    val systemDark = isSystemInDarkTheme()
+    val isDarkActive = when (s.themeMode) {
+        ThemeMode.SYSTEM -> systemDark
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+    }
+
+    var pendingBackupUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRestoreBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showBackupPassDialog by rememberSaveable { mutableStateOf(false) }
+    var showRestorePassDialog by remember { mutableStateOf(false) }
+
+    // Tap-to-edit dialogs replace 5 manual inline Save buttons.
+    var showProxyDialog by remember { mutableStateOf(false) }
+    var showSaveDirDialog by remember { mutableStateOf(false) }
+    var showNetworkLimitsDialog by remember { mutableStateOf(false) }
+    var showSchedulerDialog by remember { mutableStateOf(false) }
+    var showSeedingDefaultsDialog by remember { mutableStateOf(false) }
 
     val blocklistPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            val label = uri.lastPathSegment?.substringAfterLast('/') ?: "blocklist"
-            viewModel.importIpBlocklist(label, text)
-        }.onFailure { viewModel.notifyMessage("Failed to load blocklist: ${it.message}") }
+        scope.launch {
+            val label = withContext(Dispatchers.IO) {
+                StorageHelper.queryDisplayName(context, uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "blocklist"
+            }
+            viewModel.importIpBlocklistFromUri(context, uri, label)
+        }
     }
 
     val safExportPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
+        val granted = runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+        }.isSuccess
+        if (!granted) {
+            viewModel.notifyMessage("Could not persist SAF folder permission")
+            return@rememberLauncherForActivityResult
         }
         viewModel.updateSettings { it.copy(safExportTreeUri = uri.toString()) }
         viewModel.notifyMessage("SAF export folder updated")
     }
 
-    var dlCapKb by remember(s.downloadLimitBps) { mutableStateOf(if (s.downloadLimitBps > 0) (s.downloadLimitBps / 1024).toString() else "") }
-    var ulCapKb by remember(s.uploadLimitBps) { mutableStateOf(if (s.uploadLimitBps > 0) (s.uploadLimitBps / 1024).toString() else "") }
-    var proxyHost by remember(s.proxyHost) { mutableStateOf(s.proxyHost) }
-    var proxyPort by remember(s.proxyPort) { mutableStateOf(s.proxyPort.toString()) }
-    var proxyUser by remember(s.proxyUsername) { mutableStateOf(s.proxyUsername) }
-    var proxyPass by remember(s.proxyPassword) { mutableStateOf(s.proxyPassword) }
+    val createBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pendingBackupUri = uri.toString()
+        showBackupPassDialog = true
+    }
+
+    val openBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use {
+                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                    } ?: error("Cannot read backup file")
+                }
+            }.onSuccess { bytes ->
+                pendingRestoreBytes = bytes
+                showRestorePassDialog = true
+            }.onFailure { viewModel.notifyMessage(it.message ?: "Backup read failed") }
+        }
+    }
+
+    val storageSummary by produceState(initialValue = Pair("", -1L), key1 = s.customSaveDir) {
+        value = withContext(Dispatchers.IO) {
+            val dir = s.customSaveDir.ifBlank { StorageHelper.defaultDownloadDir(context).absolutePath }
+            dir to StorageHelper.availableBytes(dir)
+        }
+    }
+    val activeSaveDir = storageSummary.first
+    val freeSpace = storageSummary.second
+
+    val dlCapSummary = if (s.downloadLimitBps > 0) "${s.downloadLimitBps / 1024} KB/s" else "∞"
+    val ulCapSummary = if (s.uploadLimitBps > 0) "${s.uploadLimitBps / 1024} KB/s" else "∞"
+    val portSummary = if (s.listenPort > 0) s.listenPort.toString() else "Auto"
+    val ratioSummary = if (s.defaultMaxRatio > 0.0) s.defaultMaxRatio.toString() else "∞"
+    val seedMinSummary = if (s.defaultMaxSeedMinutes > 0L) "${s.defaultMaxSeedMinutes}m" else "∞"
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Spacer(Modifier.height(8.dp))
         Text("Settings", style = MaterialTheme.typography.headlineMedium)
 
-        SettingsSection("Privacy & Security") {
+        SettingsSection("Privacy & Security", initiallyExpanded = true) {
             SwitchRow(
                 title = "VPN-only kill switch",
                 subtitle = "Immediately cut peer traffic when no VPN tunnel is active",
@@ -142,9 +265,15 @@ fun SettingsScreen(viewModel: DriftViewModel) {
             )
             SwitchRow(
                 title = "Biometric app lock",
-                subtitle = "Require fingerprint/face or PIN on launch",
+                subtitle = "Require fingerprint/face or PIN on launch & resume",
                 checked = s.biometricLock,
-                onCheckedChange = { v -> viewModel.updateSettings { it.copy(biometricLock = v) } }
+                onCheckedChange = { v ->
+                    if (v && !BiometricLockHelper.canAuthenticate(context)) {
+                        viewModel.notifyMessage("Set up a device PIN, pattern, or biometric first")
+                    } else {
+                        viewModel.updateSettings { it.copy(biometricLock = v) }
+                    }
+                }
             )
             SwitchRow(
                 title = "Block screenshots (FLAG_SECURE)",
@@ -153,16 +282,28 @@ fun SettingsScreen(viewModel: DriftViewModel) {
                 onCheckedChange = { v -> viewModel.updateSettings { it.copy(secureScreen = v) } }
             )
             OutlinedButton(
-                onClick = { blocklistPicker.launch(arrayOf("text/plain", "*/*")) },
+                onClick = {
+                    (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
+                    runCatching {
+                        blocklistPicker.launch(arrayOf("text/plain", "application/gzip", "*/*"))
+                    }.onFailure {
+                        viewModel.notifyMessage(noPickerMsg)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Rounded.Block, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text(if (s.ipBlocklistName.isBlank()) "Import IP Blocklist (.p2p / .dat)" else "Blocklist: ${s.ipBlocklistName}")
+                Text(if (s.ipBlocklistName.isBlank()) "Import IP Blocklist (.p2p / .dat / .gz)" else "Blocklist: ${s.ipBlocklistName}")
+            }
+            OutlinedButton(onClick = onOpenEventLog, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.History, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("View Session Event Log")
             }
         }
 
-        SettingsSection("Proxy (SOCKS5 / HTTP)") {
+        SettingsSection("Proxy (SOCKS5 / HTTP)", initiallyExpanded = false) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ProxyOption.entries.forEach { kind ->
                     FilterChip(
@@ -173,51 +314,58 @@ fun SettingsScreen(viewModel: DriftViewModel) {
                 }
             }
             if (s.proxyKind != ProxyOption.NONE) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = proxyHost, onValueChange = { proxyHost = it }, label = { Text("Host") }, singleLine = true, modifier = Modifier.weight(2f))
-                    OutlinedTextField(value = proxyPort, onValueChange = { proxyPort = it.filter { c -> c.isDigit() } }, label = { Text("Port") }, singleLine = true, modifier = Modifier.weight(1f))
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = proxyUser, onValueChange = { proxyUser = it }, label = { Text("User") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = proxyPass, onValueChange = { proxyPass = it }, label = { Text("Pass") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.weight(1f))
-                }
+                EditSummaryRow(
+                    title = "Proxy endpoint & credentials",
+                    summary = if (s.proxyHost.isBlank()) "Not configured — tap to set host & port" else "${s.proxyHost}:${s.proxyPort}${if (s.proxyUsername.isNotBlank()) " (${s.proxyUsername})" else ""}",
+                    onClick = { showProxyDialog = true }
+                )
                 SwitchRow("Tunnel peer connections", "Route TCP peers via proxy", s.proxyPeers) { v -> viewModel.updateSettings { it.copy(proxyPeers = v) } }
-                SwitchRow("Tunnel trackers & DNS", "Prevents DNS leaks; pauses unproxied UDP", s.proxyTrackers) { v -> viewModel.updateSettings { it.copy(proxyTrackers = v) } }
-                Button(onClick = {
-                    viewModel.updateSettings {
-                        it.copy(
-                            proxyHost = proxyHost.trim(),
-                            proxyPort = proxyPort.toIntOrNull() ?: 1080,
-                            proxyUsername = proxyUser.trim(),
-                            proxyPassword = proxyPass
-                        )
-                    }
-                    viewModel.notifyMessage("Proxy settings saved (Keystore-encrypted)")
-                }) { Text("Apply Proxy") }
+                SwitchRow("Tunnel trackers & HTTP", "Route announces and URL fetches via proxy", s.proxyTrackers) { v -> viewModel.updateSettings { it.copy(proxyTrackers = v) } }
+                SwitchRow("Proxy hostnames (remote DNS)", "Prevent local DNS leaks on proxy connections", s.proxyHostnames) { v -> viewModel.updateSettings { it.copy(proxyHostnames = v) } }
+                SwitchRow("Strict proxy kill switch", "Block direct fallback if proxy is misconfigured or unreachable", s.proxyKillSwitch) { v -> viewModel.updateSettings { it.copy(proxyKillSwitch = v) } }
             }
         }
 
-        SettingsSection("Storage") {
+        SettingsSection("Storage", initiallyExpanded = false) {
             Text(
                 if (BuildConfig.IS_FOSS) "Flavor: FOSS / Sideload (optional All Files Access enabled)"
                 else "Flavor: Google Play (Scoped Storage + MediaStore + SAF)",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary
             )
-            Text(
-                "Working dir: ${StorageHelper.defaultDownloadDir(context).absolutePath}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            EditSummaryRow(
+                title = "Download location",
+                summary = if (freeSpace >= 0) "$activeSaveDir (${StorageHelper.formatBytes(freeSpace)} free)" else activeSaveDir,
+                onClick = {
+                    if (BuildConfig.IS_FOSS) {
+                        showSaveDirDialog = true
+                    } else {
+                        viewModel.notifyMessage("App-owned storage is required on Google Play; use SAF export below for external folders.")
+                    }
+                }
             )
-            OutlinedButton(onClick = { safExportPicker.launch(null) }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.Folder, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(if (s.safExportTreeUri.isBlank()) "Pick SAF Export Folder" else "Change SAF Export Folder")
+            if (!BuildConfig.IS_FOSS) {
+                OutlinedButton(
+                    onClick = {
+                        (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
+                        runCatching {
+                            safExportPicker.launch(null)
+                        }.onFailure {
+                            viewModel.notifyMessage(noPickerMsg)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Folder, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (s.safExportTreeUri.isBlank()) "Pick SAF Export Folder" else "Change SAF Export Folder")
+                }
             }
             if (BuildConfig.IS_FOSS) {
                 OutlinedButton(
                     onClick = {
                         runCatching {
+                            (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
                             val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                                 data = Uri.parse("package:${context.packageName}")
                             }
@@ -231,28 +379,106 @@ fun SettingsScreen(viewModel: DriftViewModel) {
             }
         }
 
-        SettingsSection("Network & Speed Limits") {
-            SwitchRow("Enable DHT (BEP 5/42)", "Disabled automatically on private torrents", s.enableDht) { v -> viewModel.updateSettings { it.copy(enableDht = v) } }
+        SettingsSection("Network, Protocols & Queue", initiallyExpanded = false) {
+            SwitchRow("Enable DHT (BEP 5/32/42)", "IPv4/IPv6 Kademlia; off for private torrents", s.enableDht) { v -> viewModel.updateSettings { it.copy(enableDht = v) } }
             SwitchRow("Enable PEX (BEP 11)", "Disabled automatically on private torrents", s.enablePex) { v -> viewModel.updateSettings { it.copy(enablePex = v) } }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = dlCapKb, onValueChange = { dlCapKb = it.filter { c -> c.isDigit() } }, label = { Text("DL KB/s (0=∞)") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(value = ulCapKb, onValueChange = { ulCapKb = it.filter { c -> c.isDigit() } }, label = { Text("UL KB/s (0=∞)") }, singleLine = true, modifier = Modifier.weight(1f))
-            }
-            Button(onClick = {
-                val dl = (dlCapKb.toLongOrNull() ?: 0L) * 1024L
-                val ul = (ulCapKb.toLongOrNull() ?: 0L) * 1024L
-                viewModel.updateSettings { it.copy(downloadLimitBps = dl, uploadLimitBps = ul) }
-                viewModel.notifyMessage("Speed limits updated")
-            }) { Text("Save Speed Limits") }
+            SwitchRow("Enable µTP (BEP 29)", "UDP transport with LEDBAT congestion control", s.enableUtp) { v -> viewModel.updateSettings { it.copy(enableUtp = v) } }
+            SwitchRow("Enable UPnP / NAT-PMP / PCP", "Automatic router port forwarding (off on VPN/proxy)", s.enableUpnp) { v -> viewModel.updateSettings { it.copy(enableUpnp = v) } }
+            SwitchRow("Enable Local Service Discovery (BEP 14)", "Find peers on local LAN (off on private/VPN/proxy)", s.enableLsd) { v -> viewModel.updateSettings { it.copy(enableLsd = v) } }
+            SwitchRow("Enable Web Seeds (BEP 19)", "Download verified pieces from HTTP/HTTPS URL seeds", s.enableWebSeeds) { v -> viewModel.updateSettings { it.copy(enableWebSeeds = v) } }
+            HorizontalDivider()
+            EditSummaryRow(
+                title = "Speed caps, port & queue",
+                summary = "DL $dlCapSummary · UL $ulCapSummary · Port $portSummary · RAM ${s.directPlayRamMb} MB · Queue ${s.maxActiveDownloads}/${s.maxActiveSeeds}",
+                onClick = { showNetworkLimitsDialog = true }
+            )
         }
 
-        SettingsSection("Power & Constraints") {
+        SettingsSection("Bandwidth Scheduler", initiallyExpanded = false) {
+            SwitchRow("Enable alternate speed schedule", "Apply alternate DL/UL caps during chosen hours/days", s.schedulerEnabled) { v ->
+                viewModel.updateSettings { it.copy(schedulerEnabled = v) }
+            }
+            if (s.schedulerEnabled) {
+                EditSummaryRow(
+                    title = "Schedule hours & alternate caps",
+                    summary = "${s.schedulerStartHour}:00–${s.schedulerEndHour}:00 · ↓ ${s.schedulerAltDlKbps} KB/s · ↑ ${s.schedulerAltUlKbps} KB/s",
+                    onClick = { showSchedulerDialog = true }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    DAY_ITEMS.forEachIndexed { idx, (label, fullName) ->
+                        val bit = 1 shl idx
+                        val selected = (s.schedulerDaysMask and bit) != 0
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                val nextMask = if (selected) s.schedulerDaysMask and bit.inv() else s.schedulerDaysMask or bit
+                                viewModel.updateSettings { it.copy(schedulerDaysMask = nextMask) }
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "$fullName, ${if (selected) "enabled" else "disabled"}"
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        SettingsSection("Power, Boot & Seeding Defaults", initiallyExpanded = false) {
             SwitchRow("Wi-Fi / unmetered only", "Pause active transfers on metered cellular", s.wifiOnly) { v -> viewModel.updateSettings { it.copy(wifiOnly = v) } }
             SwitchRow("Charging only", "Run transfers only while connected to power", s.chargingOnly) { v -> viewModel.updateSettings { it.copy(chargingOnly = v) } }
             SwitchRow("Pause on low battery", "Pause below 15% when not charging", s.pauseOnLowBattery) { v -> viewModel.updateSettings { it.copy(pauseOnLowBattery = v) } }
+            SwitchRow("Start on boot", "Resume background engine after device reboot", s.startOnBoot) { v -> viewModel.updateSettings { it.copy(startOnBoot = v) } }
+            SwitchRow("Auto-shutdown when done", "Stop foreground service once all active downloads finish", s.autoShutdownWhenDone) { v -> viewModel.updateSettings { it.copy(autoShutdownWhenDone = v) } }
+            HorizontalDivider()
+            EditSummaryRow(
+                title = "Default seeding rules",
+                summary = "Max ratio $ratioSummary · Max time $seedMinSummary",
+                onClick = { showSeedingDefaultsDialog = true }
+            )
         }
 
-        SettingsSection("Appearance") {
+        SettingsSection("Encrypted Backup & Restore", initiallyExpanded = false) {
+            Text(
+                "Exports settings, magnets, tags, RSS feeds, watched folders, and indexers encrypted with PBKDF2-HMAC-SHA256 + AES-256-GCM.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
+                        (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
+                        runCatching {
+                            createBackupLauncher.launch("drift-backup.drfb")
+                        }.onFailure {
+                            viewModel.notifyMessage(noPickerMsg)
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Backup, contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Export")
+                }
+                OutlinedButton(
+                    onClick = {
+                        (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
+                        runCatching {
+                            openBackupLauncher.launch(arrayOf("*/*"))
+                        }.onFailure {
+                            viewModel.notifyMessage(noPickerMsg)
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Restore, contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Restore")
+                }
+            }
+        }
+
+        SettingsSection("Appearance & Language", initiallyExpanded = false) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ThemeMode.entries.forEach { mode ->
                     FilterChip(
@@ -263,13 +489,33 @@ fun SettingsScreen(viewModel: DriftViewModel) {
                 }
             }
             SwitchRow("Dynamic Color (Material You)", "Adapt palette to Android wallpaper", s.dynamicColor) { v -> viewModel.updateSettings { it.copy(dynamicColor = v) } }
-            SwitchRow("AMOLED pure black", "True #000000 background in dark mode", s.amoledBlack) { v -> viewModel.updateSettings { it.copy(amoledBlack = v) } }
+            SwitchRow(
+                title = "AMOLED pure black",
+                subtitle = if (isDarkActive) "True #000000 background in dark mode" else "Available in Dark Mode",
+                checked = s.amoledBlack && isDarkActive,
+                enabled = isDarkActive,
+                onCheckedChange = { v -> viewModel.updateSettings { it.copy(amoledBlack = v) } }
+            )
+            Text("Language", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                LANGUAGE_OPTIONS.forEach { (tag, label) ->
+                    FilterChip(
+                        selected = s.appLanguageTag == tag,
+                        onClick = {
+                            viewModel.updateSettings { it.copy(appLanguageTag = tag) }
+                            val locales = if (tag.isBlank()) LocaleListCompat.getEmptyLocaleList() else LocaleListCompat.forLanguageTags(tag)
+                            AppCompatDelegate.setApplicationLocales(locales)
+                        },
+                        label = { Text(label) }
+                    )
+                }
+            }
         }
 
-        SettingsSection("About Drift") {
+        SettingsSection("About Drift", initiallyExpanded = false) {
             Text("Drift v${BuildConfig.VERSION_NAME} (${BuildConfig.FLAVOR})", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Memory-safe Rust BitTorrent core · 16 KB page aligned · Jetpack Compose Material 3 Expressive · Zero ads · Zero analytics · MIT License.",
+                "Memory-safe Rust BitTorrent core · 16 KB page aligned · Jetpack Compose Material 3 · Zero ads · Zero analytics · MIT License.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -277,32 +523,386 @@ fun SettingsScreen(viewModel: DriftViewModel) {
 
         Spacer(Modifier.height(80.dp))
     }
+
+    if (showProxyDialog) {
+        var host by remember(s.proxyHost) { mutableStateOf(s.proxyHost) }
+        var port by remember(s.proxyPort) { mutableStateOf(s.proxyPort.toString()) }
+        var user by remember(s.proxyUsername) { mutableStateOf(s.proxyUsername) }
+        var pass by remember(s.proxyPassword) { mutableStateOf(s.proxyPassword) }
+        var showPass by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showProxyDialog = false },
+            title = { Text("Proxy Endpoint") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host") }, singleLine = true)
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter { c -> c.isDigit() } },
+                        label = { Text("Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                    OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username (optional)") }, singleLine = true)
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = { Text("Password (optional)") },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Toggle password visibility")
+                            }
+                        },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateSettingsWithMessage("Proxy settings saved (Keystore-encrypted)") {
+                        it.copy(
+                            proxyHost = host.trim(),
+                            proxyPort = (port.toIntOrNull() ?: 1080).coerceIn(1, 65535),
+                            proxyUsername = user.trim(),
+                            proxyPassword = pass
+                        )
+                    }
+                    showProxyDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showProxyDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showSaveDirDialog) {
+        var dir by remember(s.customSaveDir) { mutableStateOf(s.customSaveDir) }
+        AlertDialog(
+            onDismissRequest = { showSaveDirDialog = false },
+            title = { Text("Custom Download Path") },
+            text = {
+                OutlinedTextField(
+                    value = dir,
+                    onValueChange = { dir = it },
+                    label = { Text("Path (blank = app default)") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateSettings { it.copy(customSaveDir = dir.trim()) }
+                    viewModel.notifyMessage("Default save location updated")
+                    showSaveDirDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showSaveDirDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showNetworkLimitsDialog) {
+        var dlCap by remember(s.downloadLimitBps) { mutableStateOf(if (s.downloadLimitBps > 0) (s.downloadLimitBps / 1024).toString() else "") }
+        var ulCap by remember(s.uploadLimitBps) { mutableStateOf(if (s.uploadLimitBps > 0) (s.uploadLimitBps / 1024).toString() else "") }
+        var listenPort by remember(s.listenPort) { mutableStateOf(if (s.listenPort > 0) s.listenPort.toString() else "") }
+        var ramMb by remember(s.directPlayRamMb) { mutableStateOf(s.directPlayRamMb.toString()) }
+        var maxDl by remember(s.maxActiveDownloads) { mutableStateOf(s.maxActiveDownloads.toString()) }
+        var maxSeed by remember(s.maxActiveSeeds) { mutableStateOf(s.maxActiveSeeds.toString()) }
+        AlertDialog(
+            onDismissRequest = { showNetworkLimitsDialog = false },
+            title = { Text("Speed Caps, Port & Queue") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = dlCap, onValueChange = { dlCap = it.filter { c -> c.isDigit() } }, label = { Text("DL KB/s (0=∞)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = ulCap, onValueChange = { ulCap = it.filter { c -> c.isDigit() } }, label = { Text("UL KB/s (0=∞)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = listenPort, onValueChange = { listenPort = it.filter { c -> c.isDigit() } }, label = { Text("Port (0=Auto)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter { c -> c.isDigit() } }, label = { Text("RAM Play MB") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = maxDl, onValueChange = { maxDl = it.filter { c -> c.isDigit() } }, label = { Text("Max Active DL") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = maxSeed, onValueChange = { maxSeed = it.filter { c -> c.isDigit() } }, label = { Text("Max Seed") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateSettings {
+                        it.copy(
+                            downloadLimitBps = (dlCap.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000_000L) * 1024L,
+                            uploadLimitBps = (ulCap.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000_000L) * 1024L,
+                            listenPort = (listenPort.toIntOrNull() ?: 0).coerceIn(0, 65535),
+                            directPlayRamMb = (ramMb.toIntOrNull() ?: 64).coerceIn(16, 512),
+                            maxActiveDownloads = (maxDl.toIntOrNull() ?: 4).coerceIn(1, 50),
+                            maxActiveSeeds = (maxSeed.toIntOrNull() ?: 4).coerceIn(1, 50)
+                        )
+                    }
+                    viewModel.notifyMessage("Network & queue settings saved")
+                    showNetworkLimitsDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showNetworkLimitsDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showSchedulerDialog) {
+        var startHr by remember(s.schedulerStartHour) { mutableStateOf(s.schedulerStartHour.toString()) }
+        var endHr by remember(s.schedulerEndHour) { mutableStateOf(s.schedulerEndHour.toString()) }
+        var dlKb by remember(s.schedulerAltDlKbps) { mutableStateOf(s.schedulerAltDlKbps.toString()) }
+        var ulKb by remember(s.schedulerAltUlKbps) { mutableStateOf(s.schedulerAltUlKbps.toString()) }
+        AlertDialog(
+            onDismissRequest = { showSchedulerDialog = false },
+            title = { Text("Bandwidth Schedule") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = startHr, onValueChange = { startHr = it.filter { c -> c.isDigit() } }, label = { Text("Start hr (0-23)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = endHr, onValueChange = { endHr = it.filter { c -> c.isDigit() } }, label = { Text("End hr (0-23)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = dlKb, onValueChange = { dlKb = it.filter { c -> c.isDigit() } }, label = { Text("Alt DL KB/s") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = ulKb, onValueChange = { ulKb = it.filter { c -> c.isDigit() } }, label = { Text("Alt UL KB/s") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateSettings {
+                        it.copy(
+                            schedulerStartHour = (startHr.toIntOrNull() ?: 23).coerceIn(0, 23),
+                            schedulerEndHour = (endHr.toIntOrNull() ?: 7).coerceIn(0, 23),
+                            schedulerAltDlKbps = (dlKb.toLongOrNull() ?: 512L).coerceIn(0L, 1_000_000_000L),
+                            schedulerAltUlKbps = (ulKb.toLongOrNull() ?: 128L).coerceIn(0L, 1_000_000_000L)
+                        )
+                    }
+                    viewModel.notifyMessage("Scheduler saved")
+                    showSchedulerDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showSchedulerDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showSeedingDefaultsDialog) {
+        var ratio by remember(s.defaultMaxRatio) { mutableStateOf(if (s.defaultMaxRatio > 0) s.defaultMaxRatio.toString() else "") }
+        var mins by remember(s.defaultMaxSeedMinutes) { mutableStateOf(if (s.defaultMaxSeedMinutes > 0) s.defaultMaxSeedMinutes.toString() else "") }
+        AlertDialog(
+            onDismissRequest = { showSeedingDefaultsDialog = false },
+            title = { Text("Default Seeding Rules") },
+            text = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = ratio, onValueChange = { ratio = it }, label = { Text("Ratio (0=∞)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = mins, onValueChange = { mins = it.filter { c -> c.isDigit() } }, label = { Text("Mins (0=∞)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateSettings {
+                        it.copy(
+                            defaultMaxRatio = ratio.toDoubleOrNull()?.takeIf { r -> r.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
+                            defaultMaxSeedMinutes = (mins.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000L)
+                        )
+                    }
+                    viewModel.notifyMessage("Seeding defaults saved")
+                    showSeedingDefaultsDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showSeedingDefaultsDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showBackupPassDialog && pendingBackupUri != null) {
+        var pass by remember { mutableStateOf("") }
+        var confirmPass by remember { mutableStateOf("") }
+        var showPass by remember { mutableStateOf(false) }
+        val mismatch = confirmPass.isNotEmpty() && pass != confirmPass
+        AlertDialog(
+            onDismissRequest = {
+                showBackupPassDialog = false
+                pendingBackupUri = null
+            },
+            title = { Text("Encrypt Backup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = { Text("Passphrase (min 8 chars)") },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Toggle passphrase visibility")
+                            }
+                        },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = confirmPass,
+                        onValueChange = { confirmPass = it },
+                        label = { Text("Confirm passphrase") },
+                        isError = mismatch,
+                        supportingText = if (mismatch) { { Text("Passphrases do not match") } } else null,
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pass.length >= 8 && pass == confirmPass,
+                    onClick = {
+                        val uriStr = pendingBackupUri
+                        pendingBackupUri = null
+                        showBackupPassDialog = false
+                        if (!uriStr.isNullOrBlank()) {
+                            viewModel.exportBackupToUri(context, Uri.parse(uriStr), pass)
+                        }
+                    }
+                ) { Text("Encrypt & Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showBackupPassDialog = false
+                    pendingBackupUri = null
+                }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showRestorePassDialog && pendingRestoreBytes != null) {
+        var pass by remember { mutableStateOf("") }
+        var showPass by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showRestorePassDialog = false; pendingRestoreBytes = null },
+            title = { Text("Decrypt & Restore Backup") },
+            text = {
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    label = { Text("Backup passphrase") },
+                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPass = !showPass }) {
+                            Icon(if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Toggle passphrase visibility")
+                        }
+                    },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = pass.isNotBlank(),
+                    onClick = {
+                        val bytes = pendingRestoreBytes
+                        pendingRestoreBytes = null
+                        showRestorePassDialog = false
+                        if (bytes != null) viewModel.restoreEncryptedBackup(bytes, pass)
+                    }
+                ) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestorePassDialog = false; pendingRestoreBytes = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
-private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+private fun SettingsSection(
+    title: String,
+    initiallyExpanded: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    var expanded by rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
     Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-            content()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                Icon(
+                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    content()
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun EditSummaryRow(
+    title: String,
+    summary: String,
+    onClick: () -> Unit
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) },
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }

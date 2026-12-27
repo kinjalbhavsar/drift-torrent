@@ -1,35 +1,96 @@
 package dev.drift.torrent.platform
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.PersistableBundle
+import android.os.StatFs
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import dev.drift.torrent.BuildConfig
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 
 /**
- * Dual-flavor storage helper:
- * - `play`: Scoped Storage (`getExternalFilesDir/Downloads/Drift`) + MediaStore & SAF tree export.
- * - `foss`: Adds optional `MANAGE_EXTERNAL_STORAGE` direct POSIX folders.
+ * Dual-flavor storage helper with StatFs free-space queries, canonicalPath containment,
+ * DISPLAY_NAME resolution, sensitive clipboard flags, recursive SAF export, and risky-file checks.
  */
 object StorageHelper {
     private val HIGH_RISK_EXTENSIONS = setOf(
         "apk", "apks", "apkm", "xapk", "sh", "dex", "jar", "exe", "bat", "msi", "so"
     )
 
-    fun defaultDownloadDir(context: Context): File {
-        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        return File(base, "Drift").apply { mkdirs() }
-    }
+    fun defaultDownloadDirPath(context: Context): String =
+        (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "Drift") }
+            ?: File(context.filesDir, "downloads/Drift")).absolutePath
+
+    fun defaultDownloadDir(context: Context): File =
+        File(defaultDownloadDirPath(context)).apply { mkdirs() }
+
+    fun engineStateDirPath(context: Context): String =
+        File(context.filesDir, "engine_state").absolutePath
 
     fun engineStateDir(context: Context): File =
-        File(context.filesDir, "engine_state").apply { mkdirs() }
+        File(engineStateDirPath(context)).apply { mkdirs() }
+
+    fun shareCacheDir(context: Context): File =
+        File(context.cacheDir, "share").apply { mkdirs() }
+
+    fun availableBytes(path: String): Long = runCatching {
+        val f = File(path).let { if (it.exists()) it else it.parentFile ?: it }
+        StatFs(f.absolutePath).availableBytes
+    }.getOrDefault(-1L)
+
+    fun isWithinDir(base: File, child: File): Boolean = runCatching {
+        val b = base.canonicalFile.toPath()
+        val c = child.canonicalFile.toPath()
+        c.startsWith(b)
+    }.getOrDefault(false)
+
+    fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+    }.getOrNull()
+
+    fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalArgumentException("Input exceeds maximum allowed size ($maxBytes bytes)")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    fun copySensitiveToClipboard(context: Context, label: String, text: String) {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return
+        val clip = ClipData.newPlainText(label, text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+    }
 
     fun hasAllFilesAccess(): Boolean =
         BuildConfig.IS_FOSS && Environment.isExternalStorageManager()
@@ -41,12 +102,9 @@ object StorageHelper {
 
     fun guessMimeType(filename: String): String {
         val ext = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        return MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 
-    /**
-     * Copy a completed local file to public `Downloads/Drift/` via MediaStore (Play-safe, zero extra permissions).
-     */
     fun exportToPublicDownloads(context: Context, sourceFile: File, relativeSubdir: String = "Drift"): Uri? {
         if (!sourceFile.exists() || !sourceFile.isFile) return null
         val resolver = context.contentResolver
@@ -58,8 +116,9 @@ object StorageHelper {
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         return runCatching {
-            resolver.openOutputStream(uri)?.use { out ->
-                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            val out = resolver.openOutputStream(uri) ?: error("Output stream unavailable")
+            out.use { stream ->
+                sourceFile.inputStream().use { input -> input.copyTo(stream) }
             }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -72,18 +131,50 @@ object StorageHelper {
     }
 
     /**
-     * Copy a completed local file to a user-selected SAF directory tree URI.
+     * Copy a completed file to a SAF directory tree, preserving subdirectory hierarchy
+     * and writing to a temporary file before replacing any existing entry so failures
+     * never destroy previously exported data.
      */
-    fun exportToSafTree(context: Context, treeUri: Uri, sourceFile: File): Boolean {
+    fun exportToSafTree(
+        context: Context,
+        treeUri: Uri,
+        sourceFile: File,
+        relativePath: String = sourceFile.name
+    ): Boolean {
         if (!sourceFile.exists() || !sourceFile.isFile) return false
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return false
-        val target = root.createFile(guessMimeType(sourceFile.name), sourceFile.name) ?: return false
+        val segments = relativePath.split('/').filter { it.isNotBlank() && it != "." && it != ".." }
+        if (segments.isEmpty()) return false
+        var dir = root
+        for (i in 0 until segments.lastIndex) {
+            val seg = segments[i]
+            dir = dir.findFile(seg)?.takeIf { it.isDirectory } ?: dir.createDirectory(seg) ?: return false
+        }
+        val fileName = segments.last()
+        val mime = guessMimeType(fileName)
+        val existing = dir.findFile(fileName)
+        val target = if (existing == null) {
+            dir.createFile(mime, fileName) ?: return false
+        } else {
+            val tmpName = ".drift_tmp_${System.nanoTime()}_$fileName"
+            dir.createFile(mime, tmpName) ?: return false
+        }
         return runCatching {
-            context.contentResolver.openOutputStream(target.uri)?.use { out ->
-                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            val out = context.contentResolver.openOutputStream(target.uri) ?: error("Output stream unavailable")
+            out.use { stream ->
+                sourceFile.inputStream().use { input -> input.copyTo(stream) }
+            }
+            if (existing != null) {
+                val deleted = runCatching { existing.delete() }.getOrDefault(false)
+                if (!deleted) error("Failed to replace existing SAF file")
+                val renamed = runCatching { target.renameTo(fileName) }.getOrDefault(false)
+                if (!renamed) error("Failed to rename temporary SAF file")
             }
             true
-        }.getOrDefault(false)
+        }.getOrElse {
+            runCatching { target.delete() }
+            false
+        }
     }
 
     fun openLocalFile(context: Context, file: File): Boolean {

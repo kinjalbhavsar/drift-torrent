@@ -1,0 +1,895 @@
+use crate::error::{DriftError, Result};
+use crate::proxy::NetworkGate;
+use parking_lot::Mutex;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, watch};
+
+pub const UTP_HEADER_LEN: usize = 20;
+pub const UTP_VERSION: u8 = 1;
+pub const ST_DATA: u8 = 0;
+pub const ST_FIN: u8 = 1;
+pub const ST_STATE: u8 = 2;
+pub const ST_RESET: u8 = 3;
+pub const ST_SYN: u8 = 4;
+
+const MAX_PACKET_PAYLOAD: usize = 1380;
+const LEDBAT_TARGET_US: i64 = 100_000; // 100 ms target queueing delay
+const MIN_CWND: usize = 2 * MAX_PACKET_PAYLOAD;
+const MAX_CWND: usize = 128 * 1024;
+const INITIAL_RTO: Duration = Duration::from_millis(500);
+const RECV_WINDOW_BYTES: u32 = 256 * 1024;
+const MAX_UTP_CONNS: usize = 256;
+const MAX_UTP_CONNS_PER_IP: usize = 8;
+const MAX_REORDER_PACKETS: usize = 128;
+const MAX_RETRIES: u8 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtpPacket {
+    pub packet_type: u8,
+    pub version: u8,
+    pub extension: u8,
+    pub connection_id: u16,
+    pub timestamp_us: u32,
+    pub timestamp_diff_us: u32,
+    pub wnd_size: u32,
+    pub seq_nr: u16,
+    pub ack_nr: u16,
+    pub payload: Vec<u8>,
+}
+
+impl UtpPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(UTP_HEADER_LEN + self.payload.len());
+        out.push((self.packet_type << 4) | (self.version & 0x0f));
+        out.push(self.extension);
+        out.extend_from_slice(&self.connection_id.to_be_bytes());
+        out.extend_from_slice(&self.timestamp_us.to_be_bytes());
+        out.extend_from_slice(&self.timestamp_diff_us.to_be_bytes());
+        out.extend_from_slice(&self.wnd_size.to_be_bytes());
+        out.extend_from_slice(&self.seq_nr.to_be_bytes());
+        out.extend_from_slice(&self.ack_nr.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < UTP_HEADER_LEN {
+            return None;
+        }
+        let type_ver = bytes[0];
+        let version = type_ver & 0x0f;
+        if version != UTP_VERSION {
+            return None;
+        }
+        let packet_type = type_ver >> 4;
+        if packet_type > ST_SYN {
+            return None;
+        }
+        let mut ext = bytes[1];
+        let mut offset = UTP_HEADER_LEN;
+        while ext != 0 {
+            if offset + 2 > bytes.len() {
+                return None;
+            }
+            let next_ext = bytes[offset];
+            let ext_len = bytes[offset + 1] as usize;
+            offset = offset.checked_add(2 + ext_len)?;
+            if offset > bytes.len() {
+                return None;
+            }
+            ext = next_ext;
+        }
+        Some(Self {
+            packet_type,
+            version,
+            extension: 0,
+            connection_id: u16::from_be_bytes(bytes[2..4].try_into().ok()?),
+            timestamp_us: u32::from_be_bytes(bytes[4..8].try_into().ok()?),
+            timestamp_diff_us: u32::from_be_bytes(bytes[8..12].try_into().ok()?),
+            wnd_size: u32::from_be_bytes(bytes[12..16].try_into().ok()?),
+            seq_nr: u16::from_be_bytes(bytes[16..18].try_into().ok()?),
+            ack_nr: u16::from_be_bytes(bytes[18..20].try_into().ok()?),
+            payload: bytes[offset..].to_vec(),
+        })
+    }
+}
+
+/// LEDBAT delay-based congestion controller (BEP 29).
+#[derive(Debug, Clone)]
+pub struct LedbatController {
+    pub cwnd: usize,
+    pub base_delay_us: Option<u32>,
+    delay_buckets: VecDeque<(Instant, u32)>,
+    pub srtt_ms: f64,
+    pub rto: Duration,
+}
+
+impl Default for LedbatController {
+    fn default() -> Self {
+        Self {
+            cwnd: 4 * MAX_PACKET_PAYLOAD,
+            base_delay_us: None,
+            delay_buckets: VecDeque::new(),
+            srtt_ms: 200.0,
+            rto: INITIAL_RTO,
+        }
+    }
+}
+
+impl LedbatController {
+    pub fn on_ack(&mut self, sample_delay_us: u32, rtt: Duration, bytes_acked: usize) {
+        if !(sample_delay_us == 0 && rtt > Duration::from_millis(1)) {
+            let now = Instant::now();
+            while let Some(&(ts, _)) = self.delay_buckets.front() {
+                if now.duration_since(ts) > Duration::from_secs(120) {
+                    self.delay_buckets.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some((last_ts, last_min)) = self.delay_buckets.back_mut() {
+                if now.duration_since(*last_ts) < Duration::from_secs(10) {
+                    *last_min = (*last_min).min(sample_delay_us);
+                } else {
+                    if self.delay_buckets.len() >= 12 {
+                        self.delay_buckets.pop_front();
+                    }
+                    self.delay_buckets.push_back((now, sample_delay_us));
+                }
+            } else {
+                self.delay_buckets.push_back((now, sample_delay_us));
+            }
+            self.base_delay_us = self.delay_buckets.iter().map(|&(_, v)| v).min();
+        }
+        let base = self.base_delay_us.unwrap_or(sample_delay_us);
+        let queueing_delay = sample_delay_us.saturating_sub(base) as i64;
+        let off_target = (LEDBAT_TARGET_US - queueing_delay) as f64 / LEDBAT_TARGET_US as f64;
+        let delta = (off_target * (bytes_acked as f64) * (MAX_PACKET_PAYLOAD as f64))
+            / (self.cwnd.max(MIN_CWND) as f64);
+        let next = (self.cwnd as f64 + delta).clamp(MIN_CWND as f64, MAX_CWND as f64);
+        self.cwnd = next as usize;
+
+        let rtt_ms = rtt.as_secs_f64() * 1000.0;
+        self.srtt_ms = self.srtt_ms * 0.875 + rtt_ms * 0.125;
+        self.rto = Duration::from_millis((self.srtt_ms * 2.5).clamp(150.0, 5000.0) as u64);
+    }
+
+    pub fn on_loss(&mut self) {
+        self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+        self.rto = (self.rto * 2).min(Duration::from_secs(6));
+    }
+}
+
+struct ConnSlot {
+    tx: mpsc::Sender<UtpPacket>,
+    created_at: Instant,
+}
+
+/// Shared UDP µTP endpoint demultiplexing connections by `(remote_addr, recv_conn_id)`.
+pub struct UtpEndpoint {
+    pub local_port: u16,
+    socket: Arc<UdpSocket>,
+    gate: Arc<NetworkGate>,
+    conns: Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>>,
+    accept_rx: Mutex<Option<mpsc::Receiver<UtpConnection>>>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl UtpEndpoint {
+    pub async fn bind(bind_addr: SocketAddr, gate: Arc<NetworkGate>) -> Result<Arc<Self>> {
+        let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let local_port = socket.local_addr()?.port();
+        let conns: Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (accept_tx, accept_rx) = mpsc::channel(64);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let ep = Arc::new(Self {
+            local_port,
+            socket: socket.clone(),
+            gate: gate.clone(),
+            conns: conns.clone(),
+            accept_rx: Mutex::new(Some(accept_rx)),
+            stop_tx,
+        });
+
+        let ep_weak = Arc::downgrade(&ep);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    r = socket.recv_from(&mut buf) => {
+                        let Ok((n, src)) = r else { continue };
+                        if gate.check_ip(src.ip()).is_err() || gate.proxy_config().blocks_direct_peers() {
+                            continue;
+                        }
+                        let Some(pkt) = UtpPacket::decode(&buf[..n]) else {
+                            continue;
+                        };
+                        let existing_tx = conns
+                            .lock()
+                            .get(&(src, pkt.connection_id))
+                            .map(|c| c.tx.clone());
+                        if let Some(tx) = existing_tx {
+                            let _ = tx.try_send(pkt);
+                        } else if pkt.packet_type == ST_SYN {
+                            if let Some(ep_arc) = ep_weak.upgrade() {
+                                let recv_id = pkt.connection_id.wrapping_add(1);
+                                let send_id = pkt.connection_id;
+                                let (tx, rx) = mpsc::channel(256);
+                                {
+                                    let mut map = conns.lock();
+                                    let now = Instant::now();
+                                    map.retain(|_, s| !s.tx.is_closed() && now.duration_since(s.created_at) < Duration::from_secs(600));
+                                    let per_ip = map.keys().filter(|(a, _)| a.ip() == src.ip()).count();
+                                    if map.len() >= MAX_UTP_CONNS
+                                        || per_ip >= MAX_UTP_CONNS_PER_IP
+                                        || map.contains_key(&(src, recv_id))
+                                    {
+                                        continue;
+                                    }
+                                    map.insert((src, recv_id), ConnSlot { tx, created_at: now });
+                                }
+                                let conn = UtpConnection::new(
+                                    ep_arc.clone(),
+                                    src,
+                                    recv_id,
+                                    send_id,
+                                    pkt.seq_nr,
+                                    OsRng.next_u32() as u16,
+                                    rx,
+                                );
+                                // ACK the SYN immediately.
+                                if conn.send_state(pkt.timestamp_us).await.is_ok() {
+                                    if accept_tx.try_send(conn).is_err() {
+                                        conns.lock().remove(&(src, recv_id));
+                                    }
+                                } else {
+                                    conns.lock().remove(&(src, recv_id));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(ep)
+    }
+
+    pub fn take_accept_rx(&self) -> Option<mpsc::Receiver<UtpConnection>> {
+        self.accept_rx.lock().take()
+    }
+
+    pub async fn connect(self: &Arc<Self>, addr: SocketAddr, timeout: Duration) -> Result<UtpConnection> {
+        self.gate.check_ip(addr.ip())?;
+        if self.gate.proxy_config().blocks_direct_peers() {
+            return Err(DriftError::Proxy(
+                "uTP disabled while SOCKS5/HTTP proxy is active".into(),
+            ));
+        }
+        let recv_id = (OsRng.next_u32() & 0xfffe) as u16;
+        let send_id = recv_id.wrapping_add(1);
+        let init_seq = OsRng.next_u32() as u16;
+        let (tx, mut rx) = mpsc::channel(256);
+        {
+            let mut map = self.conns.lock();
+            if map.len() >= MAX_UTP_CONNS {
+                return Err(DriftError::Network("uTP connection table full".into()));
+            }
+            map.insert((addr, recv_id), ConnSlot { tx, created_at: Instant::now() });
+        }
+
+        let syn = UtpPacket {
+            packet_type: ST_SYN,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: recv_id,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: init_seq,
+            ack_nr: 0,
+            payload: Vec::new(),
+        };
+        let encoded = syn.encode();
+        if let Err(e) = self.socket.send_to(&encoded, addr).await {
+            self.conns.lock().remove(&(addr, recv_id));
+            return Err(e.into());
+        }
+
+        let ack = match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(p)) if p.packet_type == ST_STATE && p.ack_nr == init_seq => p,
+            Ok(Some(_)) => {
+                self.conns.lock().remove(&(addr, recv_id));
+                return Err(DriftError::Network("uTP SYN rejected".into()));
+            }
+            _ => {
+                self.conns.lock().remove(&(addr, recv_id));
+                return Err(DriftError::Network("uTP connect timed out".into()));
+            }
+        };
+        Ok(UtpConnection::new(
+            self.clone(),
+            addr,
+            recv_id,
+            send_id,
+            ack.seq_nr.wrapping_sub(1),
+            init_seq.wrapping_add(1),
+            rx,
+        ))
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+        self.conns.lock().clear();
+    }
+}
+
+/// Framed message-oriented µTP connection with ordered reassembly, retransmit, and LEDBAT pacing.
+pub struct UtpConnection {
+    endpoint: Arc<UtpEndpoint>,
+    pub remote_addr: SocketAddr,
+    recv_id: u16,
+    send_id: u16,
+    state: Mutex<ConnState>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<UtpPacket>>,
+}
+
+struct InflightPkt {
+    wire: Vec<u8>,
+    sent_at: Instant,
+    payload_len: usize,
+    retries: u8,
+}
+
+struct ConnState {
+    next_seq: u16,
+    last_ack_sent: u16,
+    last_ack_nr: Option<u16>,
+    dup_ack_count: u8,
+    last_timestamp_diff_us: u32,
+    peer_wnd_size: usize,
+    reorder_buf: BTreeMap<u16, Vec<u8>>,
+    delivered: Vec<u8>,
+    inflight: HashMap<u16, InflightPkt>,
+    cc: LedbatController,
+    closed: bool,
+}
+
+impl UtpConnection {
+    fn new(
+        endpoint: Arc<UtpEndpoint>,
+        remote_addr: SocketAddr,
+        recv_id: u16,
+        send_id: u16,
+        peer_init_seq: u16,
+        our_next_seq: u16,
+        rx: mpsc::Receiver<UtpPacket>,
+    ) -> Self {
+        Self {
+            endpoint,
+            remote_addr,
+            recv_id,
+            send_id,
+            state: Mutex::new(ConnState {
+                next_seq: our_next_seq,
+                last_ack_sent: peer_init_seq,
+                last_ack_nr: None,
+                dup_ack_count: 0,
+                last_timestamp_diff_us: 0,
+                peer_wnd_size: RECV_WINDOW_BYTES as usize,
+                reorder_buf: BTreeMap::new(),
+                delivered: Vec::new(),
+                inflight: HashMap::new(),
+                cc: LedbatController::default(),
+                closed: false,
+            }),
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+
+    fn check_egress_allowed(&self) -> Result<()> {
+        self.endpoint.gate.check_ip(self.remote_addr.ip())?;
+        if self.endpoint.gate.proxy_config().blocks_direct_peers() {
+            return Err(DriftError::Proxy(
+                "uTP egress blocked while proxy is active".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn send_state(&self, peer_ts_us: u32) -> Result<()> {
+        self.check_egress_allowed()?;
+        let now = now_micros();
+        let diff = now.wrapping_sub(peer_ts_us);
+        let (seq, ack) = {
+            let mut st = self.state.lock();
+            st.last_timestamp_diff_us = diff;
+            (st.next_seq, st.last_ack_sent)
+        };
+        let pkt = UtpPacket {
+            packet_type: ST_STATE,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: self.send_id,
+            timestamp_us: now,
+            timestamp_diff_us: diff,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: seq,
+            ack_nr: ack,
+            payload: Vec::new(),
+        };
+        self.endpoint
+            .socket
+            .send_to(&pkt.encode(), self.remote_addr)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_bytes(&self, data: &[u8]) -> Result<()> {
+        self.check_egress_allowed()?;
+        for chunk in data.chunks(MAX_PACKET_PAYLOAD) {
+            // Pace sends against min(LEDBAT cwnd, peer advertised window).
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.check_egress_allowed()?;
+                let (can_send, closed) = {
+                    let st = self.state.lock();
+                    let inflight_bytes: usize = st.inflight.values().map(|p| p.payload_len).sum();
+                    let win = st.cc.cwnd.min(st.peer_wnd_size.max(MAX_PACKET_PAYLOAD));
+                    (inflight_bytes + chunk.len() <= win || inflight_bytes == 0, st.closed)
+                };
+                if closed {
+                    return Err(DriftError::Network("uTP connection closed".into()));
+                }
+                if can_send {
+                    break;
+                }
+                if Instant::now() >= wait_deadline {
+                    return Err(DriftError::Network("uTP send window stalled".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (seq, ack, diff) = {
+                let mut st = self.state.lock();
+                if st.closed {
+                    return Err(DriftError::Network("uTP connection closed".into()));
+                }
+                let s = st.next_seq;
+                st.next_seq = st.next_seq.wrapping_add(1);
+                (s, st.last_ack_sent, st.last_timestamp_diff_us)
+            };
+            let pkt = UtpPacket {
+                packet_type: ST_DATA,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: self.send_id,
+                timestamp_us: now_micros(),
+                timestamp_diff_us: diff,
+                wnd_size: RECV_WINDOW_BYTES,
+                seq_nr: seq,
+                ack_nr: ack,
+                payload: chunk.to_vec(),
+            };
+            let wire = pkt.encode();
+            self.state.lock().inflight.insert(
+                seq,
+                InflightPkt {
+                    wire: wire.clone(),
+                    sent_at: Instant::now(),
+                    payload_len: chunk.len(),
+                    retries: 0,
+                },
+            );
+            self.endpoint
+                .socket
+                .send_to(&wire, self.remote_addr)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn recv_bytes(&self, timeout: Duration) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.check_egress_allowed()?;
+            let next_rto = {
+                let mut st = self.state.lock();
+                if !st.delivered.is_empty() {
+                    return Ok(std::mem::take(&mut st.delivered));
+                }
+                if st.closed {
+                    return Err(DriftError::Network("uTP EOF".into()));
+                }
+                let rto = st.cc.rto;
+                st.inflight.values().map(|p| p.sent_at + rto).min()
+            };
+            let now = Instant::now();
+            if let Some(rto_at) = next_rto {
+                if now >= rto_at {
+                    self.retransmit_expired().await;
+                    if self.state.lock().closed {
+                        return Err(DriftError::Network("uTP max retries exceeded".into()));
+                    }
+                    continue;
+                }
+            }
+            let effective_deadline = match next_rto {
+                Some(rto_at) => deadline.min(rto_at),
+                None => deadline,
+            };
+            let wait = effective_deadline.saturating_duration_since(now);
+            if wait.is_zero() {
+                if next_rto.is_some() {
+                    self.retransmit_expired().await;
+                    if self.state.lock().closed {
+                        return Err(DriftError::Network("uTP max retries exceeded".into()));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(DriftError::Network("uTP read timed out".into()));
+                }
+                continue;
+            }
+            let maybe_pkt = {
+                let mut rx = self.rx.lock().await;
+                tokio::time::timeout(wait, rx.recv()).await
+            };
+            match maybe_pkt {
+                Ok(Some(pkt)) => self.process_incoming(pkt).await?,
+                Ok(None) => {
+                    self.state.lock().closed = true;
+                    return Err(DriftError::Network("uTP channel closed".into()));
+                }
+                Err(_) => {
+                    self.retransmit_expired().await;
+                    if self.state.lock().closed {
+                        return Err(DriftError::Network("uTP max retries exceeded".into()));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(DriftError::Network("uTP read timed out".into()));
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn retransmit_expired(&self) {
+        if self.check_egress_allowed().is_err() {
+            self.state.lock().closed = true;
+            return;
+        }
+        let to_resend: Vec<Vec<u8>> = {
+            let mut st = self.state.lock();
+            let rto = st.cc.rto;
+            let now = Instant::now();
+            let mut list = Vec::new();
+            let mut exceeded = false;
+            for pkt in st.inflight.values_mut() {
+                if now.duration_since(pkt.sent_at) >= rto {
+                    if pkt.retries >= MAX_RETRIES {
+                        exceeded = true;
+                        break;
+                    }
+                    pkt.retries += 1;
+                    pkt.sent_at = now;
+                    list.push(pkt.wire.clone());
+                }
+            }
+            if exceeded {
+                st.closed = true;
+                st.inflight.clear();
+                return;
+            }
+            if !list.is_empty() {
+                st.cc.on_loss();
+            }
+            list
+        };
+        for wire in to_resend {
+            if self.check_egress_allowed().is_err() {
+                self.state.lock().closed = true;
+                return;
+            }
+            let _ = self.endpoint.socket.send_to(&wire, self.remote_addr).await;
+        }
+    }
+
+    async fn process_incoming(&self, pkt: UtpPacket) -> Result<()> {
+        let mut need_ack = false;
+        let mut fast_retx: Option<Vec<u8>> = None;
+        let now = now_micros();
+        {
+            let mut st = self.state.lock();
+            st.peer_wnd_size = pkt.wnd_size as usize;
+            // Acknowledge any inflight frames <= pkt.ack_nr (wrapping arithmetic).
+            let acked_seqs: Vec<u16> = st
+                .inflight
+                .keys()
+                .copied()
+                .filter(|&s| pkt.ack_nr.wrapping_sub(s) < 32_768)
+                .collect();
+            let had_acks = !acked_seqs.is_empty();
+            for s in acked_seqs {
+                if let Some(p) = st.inflight.remove(&s) {
+                    st.cc.on_ack(pkt.timestamp_diff_us, p.sent_at.elapsed(), p.payload_len);
+                }
+            }
+            if had_acks {
+                st.last_ack_nr = Some(pkt.ack_nr);
+                st.dup_ack_count = 0;
+            } else if pkt.packet_type == ST_STATE && !st.inflight.is_empty() {
+                if st.last_ack_nr == Some(pkt.ack_nr) {
+                    st.dup_ack_count = st.dup_ack_count.saturating_add(1);
+                    if st.dup_ack_count == 3 {
+                        let missing = pkt.ack_nr.wrapping_add(1);
+                        if let Some(ipkt) = st.inflight.get_mut(&missing) {
+                            if ipkt.retries < MAX_RETRIES {
+                                ipkt.retries += 1;
+                                ipkt.sent_at = Instant::now();
+                                fast_retx = Some(ipkt.wire.clone());
+                                st.cc.on_loss();
+                            }
+                        }
+                        st.dup_ack_count = 0;
+                    }
+                } else {
+                    st.last_ack_nr = Some(pkt.ack_nr);
+                    st.dup_ack_count = 1;
+                }
+            }
+
+            match pkt.packet_type {
+                ST_DATA => {
+                    st.last_timestamp_diff_us = now.wrapping_sub(pkt.timestamp_us);
+                    let expected = st.last_ack_sent.wrapping_add(1);
+                    if pkt.seq_nr == expected {
+                        st.delivered.extend_from_slice(&pkt.payload);
+                        st.last_ack_sent = pkt.seq_nr;
+                        loop {
+                            let next = st.last_ack_sent.wrapping_add(1);
+                            if let Some(chunk) = st.reorder_buf.remove(&next) {
+                                st.delivered.extend_from_slice(&chunk);
+                                st.last_ack_sent = next;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if pkt.seq_nr.wrapping_sub(expected) < 32_768
+                        && st.reorder_buf.len() < MAX_REORDER_PACKETS
+                    {
+                        st.reorder_buf.entry(pkt.seq_nr).or_insert(pkt.payload);
+                    }
+                    need_ack = true;
+                }
+                ST_FIN | ST_RESET => {
+                    st.closed = true;
+                    need_ack = pkt.packet_type == ST_FIN;
+                }
+                _ => {}
+            }
+        }
+        if let Some(wire) = fast_retx {
+            if self.check_egress_allowed().is_ok() {
+                let _ = self.endpoint.socket.send_to(&wire, self.remote_addr).await;
+            }
+        }
+        if need_ack {
+            let _ = self.send_state(pkt.timestamp_us).await;
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self) {
+        let (seq, ack, diff) = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            (st.next_seq, st.last_ack_sent, st.last_timestamp_diff_us)
+        };
+        if self.check_egress_allowed().is_ok() {
+            let fin = UtpPacket {
+                packet_type: ST_FIN,
+                version: UTP_VERSION,
+                extension: 0,
+                connection_id: self.send_id,
+                timestamp_us: now_micros(),
+                timestamp_diff_us: diff,
+                wnd_size: RECV_WINDOW_BYTES,
+                seq_nr: seq,
+                ack_nr: ack,
+                payload: Vec::new(),
+            };
+            let _ = self
+                .endpoint
+                .socket
+                .send_to(&fin.encode(), self.remote_addr)
+                .await;
+        }
+        self.endpoint
+            .conns
+            .lock()
+            .remove(&(self.remote_addr, self.recv_id));
+    }
+
+    /// Adapt this µTP connection into a `tokio::io::{AsyncRead, AsyncWrite}` stream
+    /// compatible with `PeerStream::plain_io` and MSE/PE encryption.
+    pub fn into_stream(self) -> UtpStream {
+        let (app_io, bridge_io) = tokio::io::duplex(64 * 1024);
+        let conn = Arc::new(self);
+        let conn_r = conn.clone();
+        let conn_w = conn;
+        let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut idle_since = Instant::now();
+            loop {
+                match conn_r.recv_bytes(Duration::from_secs(5)).await {
+                    Ok(data) if !data.is_empty() => {
+                        idle_since = Instant::now();
+                        if bridge_w.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("read timed out")
+                            && !conn_r.state.lock().closed
+                            && conn_r.check_egress_allowed().is_ok()
+                            && idle_since.elapsed() < Duration::from_secs(180)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            let _ = bridge_w.shutdown().await;
+        });
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match bridge_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if conn_w.send_bytes(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            conn_w.close().await;
+        });
+        UtpStream { inner: app_io }
+    }
+}
+
+pub struct UtpStream {
+    inner: tokio::io::DuplexStream,
+}
+
+impl tokio::io::AsyncRead for UtpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for UtpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Drop for UtpConnection {
+    fn drop(&mut self) {
+        self.endpoint
+            .conns
+            .lock()
+            .remove(&(self.remote_addr, self.recv_id));
+    }
+}
+
+fn now_micros() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utp_header_roundtrip_and_ledbat_response() {
+        let pkt = UtpPacket {
+            packet_type: ST_DATA,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 0x1234,
+            timestamp_us: 100_000,
+            timestamp_diff_us: 25_000,
+            wnd_size: 65_536,
+            seq_nr: 7,
+            ack_nr: 6,
+            payload: b"hello utp".to_vec(),
+        };
+        let decoded = UtpPacket::decode(&pkt.encode()).unwrap();
+        assert_eq!(decoded, pkt);
+
+        let mut cc = LedbatController::default();
+        let initial = cc.cwnd;
+        cc.on_ack(50_000, Duration::from_millis(40), MAX_PACKET_PAYLOAD);
+        assert!(cc.cwnd > initial);
+        cc.on_ack(300_000, Duration::from_millis(200), MAX_PACKET_PAYLOAD);
+        assert!(cc.cwnd < initial + 2 * MAX_PACKET_PAYLOAD);
+    }
+
+    #[tokio::test]
+    async fn utp_loopback_handshake_and_ordered_transfer() {
+        let gate = NetworkGate::new();
+        let server = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate.clone())
+            .await
+            .unwrap();
+        let client = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate)
+            .await
+            .unwrap();
+        let mut accept_rx = server.take_accept_rx().unwrap();
+
+        let srv_addr: SocketAddr = format!("127.0.0.1:{}", server.local_port).parse().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let conn = tokio::time::timeout(Duration::from_secs(3), accept_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let got = conn.recv_bytes(Duration::from_secs(3)).await.unwrap();
+            assert_eq!(got, b"drift-utp-payload");
+            conn.send_bytes(b"utp-ack-ok").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        });
+
+        let c_conn = client.connect(srv_addr, Duration::from_secs(3)).await.unwrap();
+        c_conn.send_bytes(b"drift-utp-payload").await.unwrap();
+        let reply = c_conn.recv_bytes(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(reply, b"utp-ack-ok");
+        c_conn.close().await;
+        srv_task.await.unwrap();
+        server.stop();
+        client.stop();
+    }
+}

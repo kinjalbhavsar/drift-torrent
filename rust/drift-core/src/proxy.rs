@@ -10,20 +10,19 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProxyKind {
+    #[default]
     None,
     Socks5,
     HttpConnect,
 }
 
-impl Default for ProxyKind {
-    fn default() -> Self {
-        ProxyKind::None
-    }
+fn default_true() -> bool {
+    true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub kind: ProxyKind,
     pub host: String,
@@ -32,7 +31,27 @@ pub struct ProxyConfig {
     pub password: Option<String>,
     pub proxy_peers: bool,
     pub proxy_trackers: bool,
+    #[serde(default = "default_true")]
     pub proxy_hostnames: bool,
+    /// When true and `kind != None`, refuse direct connections even if host/port is incomplete.
+    #[serde(default)]
+    pub proxy_kill_switch: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            kind: ProxyKind::None,
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            proxy_peers: false,
+            proxy_trackers: false,
+            proxy_hostnames: true,
+            proxy_kill_switch: false,
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -43,11 +62,20 @@ impl ProxyConfig {
     pub fn is_active_for_trackers(&self) -> bool {
         self.kind != ProxyKind::None && self.proxy_trackers && !self.host.is_empty() && self.port > 0
     }
+
+    pub fn is_misconfigured_kill_switch(&self) -> bool {
+        self.proxy_kill_switch && self.kind != ProxyKind::None && (self.host.is_empty() || self.port == 0)
+    }
+
+    pub fn blocks_direct_peers(&self) -> bool {
+        self.is_active_for_peers() || (self.proxy_kill_switch && self.kind != ProxyKind::None)
+    }
 }
 
 /// Shared security gate enforced on every outbound dial, UDP packet, and incoming peer accept.
 pub struct NetworkGate {
     vpn_blocked: AtomicBool,
+    lan_discovery_blocked: AtomicBool,
     filter: RwLock<Arc<IpFilter>>,
     proxy: RwLock<ProxyConfig>,
 }
@@ -56,6 +84,7 @@ impl NetworkGate {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             vpn_blocked: AtomicBool::new(false),
+            lan_discovery_blocked: AtomicBool::new(false),
             filter: RwLock::new(Arc::new(IpFilter::empty())),
             proxy: RwLock::new(ProxyConfig::default()),
         })
@@ -67,6 +96,16 @@ impl NetworkGate {
 
     pub fn is_vpn_blocked(&self) -> bool {
         self.vpn_blocked.load(Ordering::SeqCst)
+    }
+
+    pub fn set_lan_discovery_blocked(&self, blocked: bool) {
+        self.lan_discovery_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    pub fn is_lan_discovery_blocked(&self) -> bool {
+        self.is_vpn_blocked()
+            || self.lan_discovery_blocked.load(Ordering::SeqCst)
+            || self.proxy_config().blocks_direct_peers()
     }
 
     pub fn set_ip_filter(&self, filter: IpFilter) {
@@ -108,7 +147,7 @@ impl NetworkGate {
     }
 }
 
-/// Dial a TCP peer (honoring VPN kill switch, IP filter, and SOCKS5/HTTP proxy).
+/// Dial a TCP peer (honoring VPN kill switch, IP filter, proxy kill switch, and SOCKS5/HTTP proxy).
 pub async fn connect_peer_tcp(
     gate: &NetworkGate,
     addr: SocketAddr,
@@ -116,8 +155,17 @@ pub async fn connect_peer_tcp(
 ) -> Result<TcpStream> {
     gate.check_ip(addr.ip())?;
     let proxy = gate.proxy_config();
+    if proxy.is_misconfigured_kill_switch() {
+        return Err(DriftError::Proxy(
+            "proxy kill switch active with incomplete proxy settings".into(),
+        ));
+    }
     if proxy.is_active_for_peers() {
         connect_via_proxy(gate, &proxy, &addr.ip().to_string(), addr.port(), timeout).await
+    } else if proxy.proxy_kill_switch && proxy.kind != ProxyKind::None {
+        Err(DriftError::Proxy(
+            "blocked direct peer connection (proxy kill switch enabled)".into(),
+        ))
     } else {
         let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
@@ -128,20 +176,71 @@ pub async fn connect_peer_tcp(
     }
 }
 
-/// Dial a TCP hostname/port for trackers (honoring VPN kill switch and DNS-leak-safe proxy tunneling).
+/// Dial a TCP hostname/port for trackers/HTTP (honoring VPN kill switch, proxy kill switch, and DNS-leak-safe proxy tunneling).
 pub async fn connect_tracker_tcp(
     gate: &NetworkGate,
     host: &str,
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream> {
+    connect_tracker_tcp_checked(gate, host, port, timeout, false).await
+}
+
+/// Same as [`connect_tracker_tcp`], optionally rejecting non-public resolved IPs on local DNS lookups.
+pub async fn connect_tracker_tcp_checked(
+    gate: &NetworkGate,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    block_private_ips: bool,
+) -> Result<TcpStream> {
     gate.check_vpn()?;
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if block_private_ips && crate::http_client::is_non_public_ip(ip) {
+            return Err(DriftError::Network(
+                "blocked non-public IP (SSRF protection)".into(),
+            ));
+        }
         gate.check_ip(ip)?;
     }
     let proxy = gate.proxy_config();
+    if proxy.is_misconfigured_kill_switch() {
+        return Err(DriftError::Proxy(
+            "proxy kill switch active with incomplete proxy settings".into(),
+        ));
+    }
     if proxy.is_active_for_trackers() {
-        return connect_via_proxy(gate, &proxy, host, port, timeout).await;
+        // When proxy_hostnames is false, resolve locally first so the proxy receives an IP.
+        let target_host = if !proxy.proxy_hostnames && host.parse::<IpAddr>().is_err() {
+            if proxy.proxy_kill_switch {
+                return Err(DriftError::Proxy(
+                    "blocked local DNS lookup while proxy kill switch is enabled".into(),
+                ));
+            }
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| DriftError::Network("DNS lookup timed out".into()))?
+                .map_err(|e| DriftError::Network(format!("DNS lookup failed: {e}")))?
+                .collect();
+            if block_private_ips && addrs.iter().any(|a| crate::http_client::is_non_public_ip(a.ip())) {
+                return Err(DriftError::Network(
+                    "blocked non-public resolved IP (SSRF protection)".into(),
+                ));
+            }
+            let resolved = addrs
+                .into_iter()
+                .find(|a| !gate.is_ip_blocked(a.ip()))
+                .ok_or_else(|| DriftError::Network("no reachable address".into()))?;
+            resolved.ip().to_string()
+        } else {
+            host.to_string()
+        };
+        return connect_via_proxy(gate, &proxy, &target_host, port, timeout).await;
+    }
+    if proxy.proxy_kill_switch && proxy.kind != ProxyKind::None {
+        return Err(DriftError::Proxy(
+            "blocked direct tracker/HTTP connection (proxy kill switch enabled)".into(),
+        ));
     }
     let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
         .await
@@ -176,7 +275,11 @@ async fn connect_via_proxy(
     timeout: Duration,
 ) -> Result<TcpStream> {
     gate.check_vpn()?;
-    let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
+    let proxy_addr = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
+        format!("[{}]:{}", proxy.host, proxy.port)
+    } else {
+        format!("{}:{}", proxy.host, proxy.port)
+    };
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&proxy_addr))
         .await
         .map_err(|_| DriftError::Proxy("proxy connect timed out".into()))?
@@ -350,7 +453,11 @@ async fn http_connect_handshake(
     }
     let header = String::from_utf8_lossy(&resp);
     let status_line = header.lines().next().unwrap_or("");
-    if !status_line.contains(" 200") {
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    if !status_line.starts_with("HTTP/1.") || status_code != Some(200) {
         return Err(DriftError::Proxy(format!(
             "HTTP CONNECT rejected: {status_line}"
         )));
@@ -377,5 +484,18 @@ mod tests {
             gate.check_ip("8.8.8.8".parse().unwrap()),
             Err(DriftError::BlockedByFilter)
         ));
+
+        let def = ProxyConfig::default();
+        assert!(def.proxy_hostnames);
+        let tracker_only_ks = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            proxy_trackers: true,
+            proxy_peers: false,
+            proxy_kill_switch: true,
+            ..Default::default()
+        };
+        assert!(tracker_only_ks.blocks_direct_peers());
     }
 }

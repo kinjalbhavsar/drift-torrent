@@ -161,6 +161,11 @@ impl<'a> Decoder<'a> {
         if raw.is_empty() {
             return Err(DriftError::Bencode("empty integer".into()));
         }
+        let digits_ok = raw.iter().all(u8::is_ascii_digit)
+            || (raw.len() > 1 && raw[0] == b'-' && raw[1..].iter().all(u8::is_ascii_digit));
+        if !digits_ok {
+            return Err(DriftError::Bencode("invalid integer syntax".into()));
+        }
         if raw == b"-0" || (raw.len() > 1 && raw[0] == b'0') || (raw.len() > 2 && raw[0] == b'-' && raw[1] == b'0') {
             return Err(DriftError::Bencode("non-canonical integer".into()));
         }
@@ -181,7 +186,10 @@ impl<'a> Decoder<'a> {
             .map(|rel| start + rel)
             .ok_or_else(|| DriftError::Bencode("missing ':' in byte string".into()))?;
         let len_raw = &self.data[start..colon];
-        if len_raw.is_empty() || (len_raw.len() > 1 && len_raw[0] == b'0') {
+        if len_raw.is_empty()
+            || !len_raw.iter().all(u8::is_ascii_digit)
+            || (len_raw.len() > 1 && len_raw[0] == b'0')
+        {
             return Err(DriftError::Bencode("invalid byte string length".into()));
         }
         let len_str = std::str::from_utf8(len_raw)
@@ -220,6 +228,9 @@ impl<'a> Decoder<'a> {
         let mut prev_key: Option<Vec<u8>> = None;
         while self.peek()? != b'e' {
             self.bump_item()?;
+            if !self.peek()?.is_ascii_digit() {
+                return Err(DriftError::Bencode("dictionary key must be byte string".into()));
+            }
             let key = self.decode_bytes_vec()?;
             if self.strict_keys {
                 if let Some(ref prev) = prev_key {
@@ -291,16 +302,23 @@ pub fn extract_raw_info_bytes(input: &[u8]) -> Result<&[u8]> {
         return Err(DriftError::Bencode("torrent root must be a dictionary".into()));
     }
     decoder.pos += 1;
+    let mut found: Option<&[u8]> = None;
     while decoder.peek()? != b'e' {
+        if !decoder.peek()?.is_ascii_digit() {
+            return Err(DriftError::Bencode("dictionary key must be byte string".into()));
+        }
         let key = decoder.decode_bytes_vec()?;
         let val_start = decoder.pos;
         let _ = decoder.decode(1)?;
         let val_end = decoder.pos;
         if key == b"info" {
-            return Ok(&input[val_start..val_end]);
+            if found.is_some() {
+                return Err(DriftError::Metainfo("duplicate 'info' dictionary".into()));
+            }
+            found = Some(&input[val_start..val_end]);
         }
     }
-    Err(DriftError::Metainfo("missing 'info' dictionary".into()))
+    found.ok_or_else(|| DriftError::Metainfo("missing 'info' dictionary".into()))
 }
 
 #[cfg(test)]
@@ -327,13 +345,8 @@ mod tests {
         assert!(decode(b"i01e").is_err());
         assert!(decode(b"i-0e").is_err());
         assert!(decode(b"i0e").is_ok());
-        let mut bomb = Vec::new();
-        for _ in 0..(MAX_DEPTH + 5) {
-            bomb.push(b'l');
-        }
-        for _ in 0..(MAX_DEPTH + 5) {
-            bomb.push(b'e');
-        }
+        let mut bomb = vec![b'l'; MAX_DEPTH + 5];
+        bomb.resize(bomb.len() + MAX_DEPTH + 5, b'e');
         assert!(decode(&bomb).is_err());
     }
 
@@ -346,5 +359,9 @@ mod tests {
             raw_info,
             b"d6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e"
         );
+        assert!(decode(b"i+5e").is_err());
+        assert!(decode(b"d+1:ai1ee").is_err());
+        let dup = b"d4:infod6:lengthi1ee4:infod6:lengthi2eee";
+        assert!(extract_raw_info_bytes(dup).is_err());
     }
 }

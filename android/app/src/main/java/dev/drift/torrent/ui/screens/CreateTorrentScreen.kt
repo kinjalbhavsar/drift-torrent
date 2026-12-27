@@ -1,8 +1,6 @@
 package dev.drift.torrent.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,14 +11,20 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,6 +40,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,11 +51,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
+import dev.drift.torrent.R
 import dev.drift.torrent.engine.CreateTorrentResultUi
+import dev.drift.torrent.engine.TorrentVersionModel
 import dev.drift.torrent.platform.StorageHelper
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private val PIECE_SIZE_OPTIONS = listOf(
@@ -67,34 +83,164 @@ fun CreateTorrentScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val noPickerMsg = stringResource(R.string.no_file_picker_available)
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     var sourcePath by remember { mutableStateOf("") }
+    var sourceLabel by remember { mutableStateOf("") }
+    var tempCacheRoot by remember { mutableStateOf<File?>(null) }
     var nameOverride by remember { mutableStateOf("") }
     var trackersText by remember { mutableStateOf("udp://tracker.opentrackr.org:1337/announce") }
     var comment by remember { mutableStateOf("") }
     var isPrivate by remember { mutableStateOf(false) }
+    var startSeeding by remember { mutableStateOf(false) }
+    var version by remember { mutableStateOf(TorrentVersionModel.HYBRID) }
     var pieceSize by remember { mutableLongStateOf(0L) }
     var busy by remember { mutableStateOf(false) }
+    var busyStatus by remember { mutableStateOf("Hashing pieces…") }
     var errorText by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<CreateTorrentResultUi?>(null) }
+
+    fun sanitizeSafSegment(raw: String, fallback: String): String {
+        val cleaned = raw
+            .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .replace("..", "_")
+            .trim { it == '.' || it.isWhitespace() }
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") fallback else cleaned
+    }
+
+    fun copyStreamCheckingSpace(input: java.io.InputStream, dst: File, cacheRoot: File) {
+        if (!StorageHelper.isWithinDir(cacheRoot, dst)) {
+            error("Unsafe destination path outside staging directory")
+        }
+        dst.outputStream().use { out ->
+            val buf = ByteArray(16 * 1024)
+            var bytesSinceCheck = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                bytesSinceCheck += n
+                if (bytesSinceCheck >= 1024L * 1024L) {
+                    val free = StorageHelper.availableBytes(cacheRoot.absolutePath)
+                    if (free in 0L until (16L * 1024L * 1024L)) {
+                        error("Not enough free space to stage source files")
+                    }
+                    bytesSinceCheck = 0L
+                }
+                out.write(buf, 0, n)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val cacheTarget = File(context.cacheDir, "create_src")
+        onDispose {
+            val changingConfig = (context as? android.app.Activity)?.isChangingConfigurations == true
+            if (!changingConfig) {
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    runCatching { cacheTarget.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(result) {
+        if (result != null) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
 
     val pickSourceFile = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val cacheDir = File(context.cacheDir, "create_src").apply { mkdirs() }
-            val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "payload.bin" } ?: "payload.bin"
-            val dst = File(cacheDir, name)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                dst.outputStream().use { out -> input.copyTo(out) }
-            }
-            dst.absolutePath
-        }.onSuccess {
-            sourcePath = it
-            errorText = null
-        }.onFailure { errorText = it.message }
+        scope.launch {
+            busy = true
+            busyStatus = "Copying source file…"
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val cacheDir = File(context.cacheDir, "create_src").apply {
+                        deleteRecursively()
+                        mkdirs()
+                    }
+                    val rawName = StorageHelper.queryDisplayName(context, uri)
+                        ?: uri.lastPathSegment?.substringAfterLast('/')
+                        ?: "payload.bin"
+                    val safeName = sanitizeSafSegment(rawName, "payload.bin")
+                    val dst = File(cacheDir, safeName)
+                    if (!StorageHelper.isWithinDir(cacheDir, dst)) {
+                        error("Unsafe source filename")
+                    }
+                    val free = StorageHelper.availableBytes(cacheDir.absolutePath)
+                    if (free in 0L until (16L * 1024L * 1024L)) {
+                        error("Not enough free space to stage source file")
+                    }
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        copyStreamCheckingSpace(input, dst, cacheDir)
+                    } ?: error("Cannot read selected file")
+                    Triple(cacheDir, dst.absolutePath, rawName)
+                }
+            }.onSuccess { (cacheDir, path, label) ->
+                tempCacheRoot = cacheDir
+                sourcePath = path
+                sourceLabel = label
+                errorText = null
+            }.onFailure { errorText = it.message }
+            busy = false
+        }
+    }
+
+    val pickSourceFolder = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            busyStatus = "Copying folder contents…"
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: error("Cannot open folder")
+                    val cacheRoot = File(context.cacheDir, "create_src").apply {
+                        deleteRecursively()
+                        mkdirs()
+                    }
+                    val rawFolder = rootDoc.name ?: "folder"
+                    val folderName = sanitizeSafSegment(rawFolder, "folder")
+                    val targetDir = File(cacheRoot, folderName)
+                    if (!StorageHelper.isWithinDir(cacheRoot, targetDir)) {
+                        error("Unsafe source folder name")
+                    }
+                    targetDir.mkdirs()
+                    fun copyDoc(doc: DocumentFile, dstDir: File) {
+                        doc.listFiles().forEach { child ->
+                            val rawChild = child.name ?: return@forEach
+                            val nm = sanitizeSafSegment(rawChild, "item")
+                            val childDst = File(dstDir, nm)
+                            if (!StorageHelper.isWithinDir(cacheRoot, childDst)) {
+                                error("Unsafe entry path in selected folder")
+                            }
+                            if (child.isDirectory) {
+                                childDst.mkdirs()
+                                copyDoc(child, childDst)
+                            } else if (child.isFile) {
+                                context.contentResolver.openInputStream(child.uri)?.use { input ->
+                                    copyStreamCheckingSpace(input, childDst, cacheRoot)
+                                }
+                            }
+                        }
+                    }
+                    copyDoc(rootDoc, targetDir)
+                    Triple(cacheRoot, targetDir.absolutePath, rawFolder)
+                }
+            }.onSuccess { (cacheRoot, path, label) ->
+                tempCacheRoot = cacheRoot
+                sourcePath = path
+                sourceLabel = "Folder: $label"
+                errorText = null
+            }.onFailure { errorText = it.message }
+            busy = false
+        }
     }
 
     Scaffold(
@@ -103,7 +249,7 @@ fun CreateTorrentScreen(
                 title = { Text("Create .torrent") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
                     }
                 }
             )
@@ -112,23 +258,64 @@ fun CreateTorrentScreen(
         Column(
             modifier = Modifier
                 .padding(innerPadding)
+                .imePadding()
                 .padding(horizontal = 20.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (sourceLabel.isNotBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = sourceLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
             OutlinedTextField(
                 value = sourcePath,
-                onValueChange = { sourcePath = it },
+                onValueChange = { sourcePath = it; sourceLabel = ""; tempCacheRoot = null },
                 label = { Text("Source file or folder path") },
                 modifier = Modifier.fillMaxWidth()
             )
-            OutlinedButton(
-                onClick = { pickSourceFile.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Pick file via system chooser")
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.suppressRelockForExternalPicker()
+                        runCatching {
+                            pickSourceFile.launch(arrayOf("*/*"))
+                        }.onFailure {
+                            viewModel.notifyMessage(noPickerMsg)
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.FileOpen, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pick File")
+                }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.suppressRelockForExternalPicker()
+                        runCatching {
+                            pickSourceFolder.launch(null)
+                        }.onFailure {
+                            viewModel.notifyMessage(noPickerMsg)
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pick Folder")
+                }
             }
             OutlinedTextField(
                 value = nameOverride,
@@ -137,6 +324,16 @@ fun CreateTorrentScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+            Text("Torrent format (BEP 52)", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TorrentVersionModel.entries.forEach { v ->
+                    FilterChip(
+                        selected = version == v,
+                        onClick = { version = v },
+                        label = { Text(v.label) }
+                    )
+                }
+            }
             Text("Piece size", style = MaterialTheme.typography.titleSmall)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -179,6 +376,14 @@ fun CreateTorrentScreen(
                 }
                 Switch(checked = isPrivate, onCheckedChange = { isPrivate = it })
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Start seeding after creation", style = MaterialTheme.typography.bodyLarge)
+                Switch(checked = startSeeding, onCheckedChange = { startSeeding = it })
+            }
 
             if (errorText != null) {
                 Text(errorText.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -188,24 +393,71 @@ fun CreateTorrentScreen(
                 enabled = !busy && sourcePath.isNotBlank(),
                 onClick = {
                     busy = true
+                    busyStatus = "Hashing pieces…"
                     errorText = null
                     scope.launch {
                         val outDir = StorageHelper.defaultDownloadDir(context)
-                        val baseName = nameOverride.ifBlank { File(sourcePath).name.ifBlank { "drift" } }
+                        val srcFile = File(sourcePath.trim())
+                        val rawBase = nameOverride.ifBlank { srcFile.name.ifBlank { "torrent" } }
+                        val baseName = rawBase
+                            .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                            .replace("..", "_")
+                            .trim { it == '.' || it.isWhitespace() }
+                            .ifBlank { "torrent" }
+                        val effectiveNameOverride = if (nameOverride.isNotBlank()) baseName else null
                         val outFile = File(outDir, "$baseName.torrent")
+                        if (!StorageHelper.isWithinDir(outDir, outFile)) {
+                            errorText = "Invalid torrent name"
+                            busy = false
+                            return@launch
+                        }
                         val trackers = trackersText.lines().map { it.trim() }.filter { it.isNotEmpty() }
                         viewModel.createTorrent(
-                            sourcePath = sourcePath.trim(),
+                            sourcePath = srcFile.absolutePath,
                             outputPath = outFile.absolutePath,
                             pieceLength = pieceSize,
                             trackers = trackers,
                             comment = comment.ifBlank { null },
                             isPrivate = isPrivate,
-                            nameOverride = nameOverride.ifBlank { null }
-                        ).onSuccess {
-                            result = it
-                            StorageHelper.exportToPublicDownloads(context, outFile)
-                            viewModel.notifyMessage("Created ${outFile.name}")
+                            nameOverride = effectiveNameOverride,
+                            version = version
+                        ).onSuccess { res ->
+                            result = res
+                            val postResult = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    StorageHelper.exportToPublicDownloads(context, outFile)
+                                    if (startSeeding) {
+                                        val torrentBytes = outFile.readBytes()
+                                        val expectedName = effectiveNameOverride ?: srcFile.name
+                                        val saveRoot = if (tempCacheRoot != null || expectedName != srcFile.name) {
+                                            val dst = File(outDir, expectedName)
+                                            if (!StorageHelper.isWithinDir(outDir, dst)) {
+                                                error("Unsafe destination path for seeding")
+                                            }
+                                            if (srcFile.isDirectory) srcFile.copyRecursively(dst, overwrite = true)
+                                            else srcFile.copyTo(dst, overwrite = true)
+                                            outDir.absolutePath
+                                        } else {
+                                            srcFile.parentFile?.absolutePath ?: outDir.absolutePath
+                                        }
+                                        viewModel.addTorrentBytes(
+                                            bytes = torrentBytes,
+                                            saveDir = saveRoot,
+                                            priorities = null,
+                                            sequential = false,
+                                            startNow = true,
+                                            recheckAfterAdd = true
+                                        )
+                                    }
+                                    tempCacheRoot?.deleteRecursively()
+                                }
+                            }
+                            if (postResult.isSuccess) {
+                                tempCacheRoot = null
+                                viewModel.notifyMessage("Created ${outFile.name}")
+                            } else {
+                                errorText = "Created .torrent, but post-processing failed: ${postResult.exceptionOrNull()?.message}"
+                            }
                         }.onFailure {
                             errorText = it.message ?: "Failed to create torrent"
                         }
@@ -215,10 +467,10 @@ fun CreateTorrentScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (busy) {
-                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.height(18.dp).width(18.dp))
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                 }
-                Text(if (busy) "Hashing pieces…" else "Create .torrent")
+                Text(if (busy) busyStatus else "Create .torrent")
             }
 
             result?.let { res ->
@@ -228,18 +480,60 @@ fun CreateTorrentScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Torrent Created", style = MaterialTheme.typography.titleMedium)
-                        Text("Hash: ${res.infoHash}", style = MaterialTheme.typography.bodySmall)
-                        Text("Size: ${StorageHelper.formatBytes(res.totalBytes)} (${res.pieceCount} pieces)", style = MaterialTheme.typography.bodySmall)
-                        Text("Saved: ${res.outputPath}", style = MaterialTheme.typography.bodySmall)
-                        OutlinedButton(onClick = {
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("magnet", res.magnetUri))
-                            viewModel.notifyMessage("Magnet link copied")
-                        }) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Copy Magnet URI")
+                        Text("Torrent Created (${version.label})", style = MaterialTheme.typography.titleMedium)
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Hash: ${res.infoHash}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                Text("Size: ${StorageHelper.formatBytes(res.totalBytes)} (${res.pieceCount} pieces)", style = MaterialTheme.typography.bodySmall)
+                                Text("Saved: ${res.outputPath}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = {
+                                    StorageHelper.copySensitiveToClipboard(context, "magnet", res.magnetUri)
+                                    viewModel.notifyMessage("Magnet link copied")
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Copy Magnet")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        runCatching {
+                                            val uri = withContext(Dispatchers.IO) {
+                                                val shareDir = StorageHelper.shareCacheDir(context)
+                                                val src = File(res.outputPath)
+                                                val shareFile = File(shareDir, src.name)
+                                                if (src.absolutePath != shareFile.absolutePath) {
+                                                    src.copyTo(shareFile, overwrite = true)
+                                                }
+                                                FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    shareFile
+                                                )
+                                            }
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/x-bittorrent"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(send, "Share .torrent"))
+                                        }.onFailure {
+                                            viewModel.notifyMessage(it.message ?: "Unable to share .torrent")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share .torrent")
+                            }
                         }
                     }
                 }

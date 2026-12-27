@@ -5,6 +5,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.file.Files
 
 class StorageHelperTest {
     @Test
@@ -28,5 +31,35 @@ class StorageHelperTest {
         assertEquals("—", StorageHelper.formatEta(null))
         assertEquals("45s", StorageHelper.formatEta(45))
         assertEquals("2m 5s", StorageHelper.formatEta(125))
+    }
+
+    @Test
+    fun enforcesReadBoundedLimit() {
+        val ok = StorageHelper.readBounded(ByteArrayInputStream(ByteArray(100) { 7 }), 100)
+        assertEquals(100, ok.size)
+
+        var threw = false
+        try {
+            StorageHelper.readBounded(ByteArrayInputStream(ByteArray(101) { 7 }), 100)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun checksCanonicalPathContainment() {
+        val root = Files.createTempDirectory("drift-root").toFile()
+        val child = File(root, "sub/file.bin")
+        val sibling = File(root.parentFile, root.name + "_evil/file.bin")
+        assertTrue(StorageHelper.isWithinDir(root, child))
+        assertFalse(StorageHelper.isWithinDir(root, sibling))
+        assertFalse(StorageHelper.isWithinDir(root, File(root, "../escape.bin")))
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun guessMimeTypeFallsBackToOctetStream() {
+        assertEquals("application/octet-stream", StorageHelper.guessMimeType("archive.unknownext123"))
     }
 }

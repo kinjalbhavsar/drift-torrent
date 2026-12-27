@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Drift</string>
+    <string name="notification_channel_transfers">सक्रिय ट्रांसफ़र</string>
+    <string name="notification_channel_transfers_desc">सक्रिय टोरेंट ट्रांसफ़र की प्रगति और नियंत्रण</string>
+    <string name="notification_channel_alerts">अलर्ट और ऑटोमेशन</string>
+    <string name="notification_channel_alerts_desc">पूर्ण डाउनलोड, RSS मिलान और VPN अलर्ट</string>
+    <string name="tab_transfers">ट्रांसफ़र</string>
+    <string name="tab_search">खोज</string>
+    <string name="tab_feeds">ऑटोमेशन</string>
+    <string name="tab_remote">रिमोट</string>
+    <string name="tab_settings">सेटिंग्स</string>
+    <string name="action_pause_all">सभी रोकें</string>
+    <string name="action_resume_all">सभी फिर शुरू करें</string>
+    <string name="action_stop">बंद करें</string>
+    <string name="action_delete">हटाएँ</string>
+    <string name="alert_download_complete">डाउनलोड पूर्ण हुआ</string>
+    <string name="alert_vpn_disconnected">VPN डिस्कनेक्ट हुआ — ट्रांसफ़र रोके गए</string>
+    <string name="alert_transfer_error">ट्रांसफ़र त्रुटि</string>
+    <string name="risky_file_warning">इस फ़ाइल प्रकार में निष्पादन योग्य सामग्री हो सकती है। केवल विश्वसनीय स्रोत होने पर ही खोलें।</string>
+    <string name="biometric_prompt_title">Drift अनलॉक करें</string>
+    <string name="biometric_prompt_subtitle">अपने ट्रांसफ़र देखने के लिए सत्यापन करें</string>
+    <string name="biometric_locked_message">Drift लॉक है</string>
+    <string name="biometric_unlock_button">अनलॉक करें</string>
+    <string name="action_back">वापस</string>
+    <string name="no_file_picker_available">इस डिवाइस पर कोई फ़ाइल पिकर उपलब्ध नहीं है</string>
+    <string name="player_load_subtitles">सबटाइटल लोड करें</string>
+    <string name="player_pip">पिक्चर-इन-पिक्चर</string>
+    <string name="no_magnet_found_in_shared_text">शेयर किए गए टेक्स्ट में कोई मैग्नेट लिंक नहीं मिला</string>
+</resources>

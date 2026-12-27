@@ -1,11 +1,12 @@
 package dev.drift.torrent.platform
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.BatteryManager
 import android.provider.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,76 +22,118 @@ data class NetworkState(
 )
 
 /**
- * Monitors Android ConnectivityManager for active VPN (`TRANSPORT_VPN`), metered/unmetered Wi-Fi,
- * and battery conditions to drive the app-level kill switch and power constraints.
+ * Monitors Android ConnectivityManager (`activeNetwork` VPN check, avoiding split-tunnel/ad-block
+ * false positives from deprecated `allNetworks`) and power/battery BroadcastReceiver events.
  */
 class NetworkGuard(private val context: Context) {
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
 
-    private val _state = MutableStateFlow(readCurrentState())
+    private val _state = MutableStateFlow(readCurrentState(overrideCaps = null, useOverride = false))
     val state: StateFlow<NetworkState> = _state.asStateFlow()
 
     private var onStateChanged: ((NetworkState) -> Unit)? = null
-    private var registered = false
+    private var networkRegistered = false
+    private var powerRegistered = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = refresh()
-        override fun onLost(network: Network) = refresh()
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
+        override fun onAvailable(network: Network) {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            refresh(overrideCaps = caps, useOverride = true)
+        }
+
+        override fun onLost(network: Network) {
+            refresh(overrideCaps = null, useOverride = true)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            refresh(overrideCaps = caps, useOverride = true)
+        }
+    }
+
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            refresh()
+        }
     }
 
     fun start(listener: (NetworkState) -> Unit) {
         onStateChanged = listener
-        if (!registered) {
+        if (!networkRegistered) {
             runCatching {
-                val req = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build()
-                cm.registerNetworkCallback(req, callback)
-                registered = true
+                cm.registerDefaultNetworkCallback(callback)
+                networkRegistered = true
+            }
+        }
+        if (!powerRegistered) {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                    addAction(Intent.ACTION_BATTERY_LOW)
+                    addAction(Intent.ACTION_BATTERY_OKAY)
+                    addAction(Intent.ACTION_BATTERY_CHANGED)
+                }
+                context.registerReceiver(powerReceiver, filter)
+                powerRegistered = true
             }
         }
         refresh()
     }
 
     fun stop() {
-        if (registered) {
+        if (networkRegistered) {
             runCatching { cm.unregisterNetworkCallback(callback) }
-            registered = false
+            networkRegistered = false
+        }
+        if (powerRegistered) {
+            runCatching { context.unregisterReceiver(powerReceiver) }
+            powerRegistered = false
         }
         onStateChanged = null
     }
 
-    fun refresh() {
-        val next = readCurrentState()
+    fun refreshAndGet(): NetworkState {
+        val next = readCurrentState(overrideCaps = null, useOverride = false)
         _state.value = next
-        onStateChanged?.invoke(next)
+        return next
     }
 
-    @Suppress("DEPRECATION")
-    private fun readCurrentState(): NetworkState {
+    fun refresh(overrideCaps: NetworkCapabilities? = null, useOverride: Boolean = false) {
+        val prev = _state.value
+        val next = readCurrentState(overrideCaps = overrideCaps, useOverride = useOverride)
+        if (next != prev) {
+            _state.value = next
+        }
+        val constraintRelevantChanged =
+            prev.isConnected != next.isConnected ||
+                prev.isVpnActive != next.isVpnActive ||
+                prev.isUnmetered != next.isUnmetered ||
+                prev.isCharging != next.isCharging ||
+                (prev.batteryPercent < 15) != (next.batteryPercent < 15)
+        if (constraintRelevantChanged) {
+            onStateChanged?.invoke(next)
+        }
+    }
+
+    private fun readCurrentState(
+        overrideCaps: NetworkCapabilities?,
+        useOverride: Boolean
+    ): NetworkState {
         var vpnActive = false
         var connected = false
         var unmetered = false
         runCatching {
-            val active = cm.activeNetwork
-            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
-            if (activeCaps != null) {
-                connected = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                unmetered = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    vpnActive = true
-                }
+            val caps = if (useOverride) {
+                overrideCaps
+            } else {
+                val active = cm.activeNetwork
+                active?.let { cm.getNetworkCapabilities(it) }
             }
-            // Also scan all networks in case VPN split-tunnels or isn't the default route.
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    vpnActive = true
-                    break
-                }
+            if (caps != null) {
+                connected = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                vpnActive = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
         }
         val charging = runCatching { bm.isCharging }.getOrDefault(false)
@@ -107,6 +150,19 @@ class NetworkGuard(private val context: Context) {
     }
 
     companion object {
+        fun evaluateVpnBlocked(vpnOnlyMode: Boolean, net: NetworkState): Boolean =
+            vpnOnlyMode && !net.isVpnActive
+
+        fun evaluatePowerBlocked(
+            wifiOnly: Boolean,
+            chargingOnly: Boolean,
+            pauseOnLowBattery: Boolean,
+            net: NetworkState
+        ): Boolean =
+            (wifiOnly && !net.isUnmetered) ||
+                (chargingOnly && !net.isCharging) ||
+                (pauseOnLowBattery && net.batteryPercent < 15 && !net.isCharging)
+
         fun openVpnSettings(context: Context) {
             val intent = Intent(Settings.ACTION_VPN_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -13,17 +13,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 /// Protocol encryption (MSE/PE) policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptionMode {
     Off,
+    #[default]
     Prefer,
     Require,
-}
-
-impl Default for EncryptionMode {
-    fn default() -> Self {
-        EncryptionMode::Prefer
-    }
 }
 
 /// Standard 768-bit MSE/PE Diffie-Hellman prime P (96 bytes).
@@ -75,53 +70,102 @@ impl Rc4 {
     }
 }
 
-/// Peer TCP stream optionally wrapped with MSE/PE RC4 encryption.
+/// Peer TCP/uTP stream optionally wrapped with MSE/PE RC4 encryption.
 pub struct PeerStream {
-    inner: TcpStream,
+    inner: Box<dyn AsyncPeerIo>,
     decrypt: Option<Rc4>,
     encrypt: Option<Rc4>,
     /// Unconsumed prefix bytes read ahead during handshake detection / MSE IA.
     read_prefix: Vec<u8>,
     prefix_pos: usize,
+    /// Buffered ciphertext awaiting full flush to `inner` so partial writes or
+    /// `Poll::Pending` NEVER re-encrypt bytes with an advanced RC4 keystream.
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    /// Plaintext byte length associated with the current buffered write so
+    /// `poll_write` reports the caller's byte count accurately once queued.
     pub encrypted: bool,
 }
 
+pub trait AsyncPeerIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncPeerIo for T {}
+
 impl PeerStream {
     pub fn plain(stream: TcpStream) -> Self {
+        Self::plain_io(Box::new(stream))
+    }
+
+    pub fn plain_io(stream: Box<dyn AsyncPeerIo>) -> Self {
         Self {
             inner: stream,
             decrypt: None,
             encrypt: None,
             read_prefix: Vec::new(),
             prefix_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
             encrypted: false,
         }
     }
 
     pub fn with_prefix(stream: TcpStream, prefix: Vec<u8>) -> Self {
+        Self::with_prefix_io(Box::new(stream), prefix)
+    }
+
+    pub fn with_prefix_io(stream: Box<dyn AsyncPeerIo>, prefix: Vec<u8>) -> Self {
         Self {
             inner: stream,
             decrypt: None,
             encrypt: None,
             read_prefix: prefix,
             prefix_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
             encrypted: false,
         }
     }
 
     pub fn rc4(stream: TcpStream, encrypt: Rc4, decrypt: Rc4, prefix: Vec<u8>) -> Self {
+        Self::rc4_io(Box::new(stream), encrypt, decrypt, prefix)
+    }
+
+    pub fn rc4_io(
+        stream: Box<dyn AsyncPeerIo>,
+        encrypt: Rc4,
+        decrypt: Rc4,
+        prefix: Vec<u8>,
+    ) -> Self {
         Self {
             inner: stream,
             decrypt: Some(decrypt),
             encrypt: Some(encrypt),
             read_prefix: prefix,
             prefix_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
             encrypted: true,
         }
     }
 
-    pub fn into_parts(self) -> TcpStream {
-        self.inner
+    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut *self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write encrypted buffer",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -144,7 +188,7 @@ impl AsyncRead for PeerStream {
         }
 
         let before = buf.filled().len();
-        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &poll {
             let after = buf.filled().len();
             if after > before {
@@ -163,21 +207,56 @@ impl AsyncWrite for PeerStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(ref mut enc) = self.encrypt {
-            let mut enc_buf = buf.to_vec();
-            enc.apply(&mut enc_buf);
-            Pin::new(&mut self.inner).poll_write(cx, &enc_buf)
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.encrypt.is_some() {
+            // Drain any previously encrypted bytes first before advancing RC4 again.
+            if self.write_pos < self.write_buf.len() {
+                match self.poll_drain_write_buf(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let chunk_len = buf.len().min(64 * 1024);
+            let mut enc_buf = buf[..chunk_len].to_vec();
+            if let Some(ref mut enc) = self.encrypt {
+                enc.apply(&mut enc_buf);
+            }
+            self.write_buf = enc_buf;
+            self.write_pos = 0;
+            // Best-effort immediate write; any unwritten remainder stays in write_buf.
+            let _ = match self.poll_drain_write_buf(cx) {
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                other => other,
+            };
+            Poll::Ready(Ok(chunk_len))
         } else {
-            Pin::new(&mut self.inner).poll_write(cx, buf)
+            Pin::new(&mut *self.inner).poll_write(cx, buf)
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if self.write_pos < self.write_buf.len() {
+            match self.poll_drain_write_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut *self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        if self.write_pos < self.write_buf.len() {
+            match self.poll_drain_write_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 
@@ -196,11 +275,19 @@ fn dh_keypair() -> (BigUint, [u8; DH_KEY_LEN]) {
     (priv_key, to_fixed_96(&pub_key))
 }
 
-fn dh_shared(peer_pub: &[u8; DH_KEY_LEN], priv_key: &BigUint) -> [u8; DH_KEY_LEN] {
+fn dh_shared(peer_pub: &[u8; DH_KEY_LEN], priv_key: &BigUint) -> Result<[u8; DH_KEY_LEN]> {
     let p = dh_prime();
     let yb = BigUint::from_bytes_be(peer_pub);
+    let one = BigUint::from(1u32);
+    let p_minus_1 = &p - &one;
+    if yb <= one || yb >= p_minus_1 {
+        return Err(DriftError::Crypto("invalid DH public key (out of range)".into()));
+    }
     let s = yb.modpow(priv_key, &p);
-    to_fixed_96(&s)
+    if s <= one || s >= p_minus_1 {
+        return Err(DriftError::Crypto("weak DH shared secret rejected".into()));
+    }
+    Ok(to_fixed_96(&s))
 }
 
 fn to_fixed_96(val: &BigUint) -> [u8; DH_KEY_LEN] {
@@ -238,10 +325,10 @@ fn random_pad(max_len: usize) -> Vec<u8> {
     pad
 }
 
-/// Initiator side MSE/PE handshake.
+/// Initiator side MSE/PE handshake over any async byte stream (TCP or µTP).
 /// When `allow_plaintext` is true, both `CRYPTO_RC4 | CRYPTO_PLAINTEXT` are offered; otherwise RC4 only.
-pub async fn initiate_mse(
-    mut stream: TcpStream,
+pub async fn initiate_mse_io(
+    mut stream: Box<dyn AsyncPeerIo>,
     info_hash: &InfoHash,
     allow_plaintext: bool,
 ) -> Result<PeerStream> {
@@ -259,7 +346,7 @@ pub async fn initiate_mse(
         .await
         .map_err(|e| DriftError::Crypto(format!("MSE read Yb failed: {e}")))?;
 
-    let secret = dh_shared(&yb, &xa);
+    let secret = dh_shared(&yb, &xa)?;
     let req1 = sha1_concat(&[b"req1", &secret]);
     let req2 = sha1_concat(&[b"req2", info_hash]);
     let req3 = sha1_concat(&[b"req3", &secret]);
@@ -348,9 +435,9 @@ pub async fn initiate_mse(
         if !leftover.is_empty() {
             rc4_dec.apply(&mut leftover);
         }
-        Ok(PeerStream::rc4(stream, rc4_enc, rc4_dec, leftover))
+        Ok(PeerStream::rc4_io(stream, rc4_enc, rc4_dec, leftover))
     } else if allow_plaintext && (crypto_select & CRYPTO_PLAINTEXT != 0) {
-        Ok(PeerStream::with_prefix(stream, trailing))
+        Ok(PeerStream::with_prefix_io(stream, trailing))
     } else {
         Err(DriftError::Crypto(format!(
             "MSE peer selected disallowed cipher 0x{crypto_select:x}"
@@ -358,10 +445,20 @@ pub async fn initiate_mse(
     }
 }
 
+/// Initiator side MSE/PE handshake over TCP.
+/// When `allow_plaintext` is true, both `CRYPTO_RC4 | CRYPTO_PLAINTEXT` are offered; otherwise RC4 only.
+pub async fn initiate_mse(
+    stream: TcpStream,
+    info_hash: &InfoHash,
+    allow_plaintext: bool,
+) -> Result<PeerStream> {
+    initiate_mse_io(Box::new(stream), info_hash, allow_plaintext).await
+}
+
 /// Responder side: auto-detects plaintext BitTorrent handshake (`\x13BitTorrent protocol`)
 /// vs MSE/PE encrypted handshake, matching against all active `info_hashes`.
 pub async fn accept_incoming(
-    mut stream: TcpStream,
+    mut stream: Box<dyn AsyncPeerIo>,
     active_hashes: &[InfoHash],
     mode: EncryptionMode,
 ) -> Result<(PeerStream, Option<InfoHash>)> {
@@ -377,7 +474,7 @@ pub async fn accept_incoming(
                 "rejected plaintext peer (encryption required)".into(),
             ));
         }
-        return Ok((PeerStream::with_prefix(stream, first20.to_vec()), None));
+        return Ok((PeerStream::with_prefix_io(stream, first20.to_vec()), None));
     }
 
     if mode == EncryptionMode::Off {
@@ -398,7 +495,7 @@ pub async fn accept_incoming(
     msg2.extend_from_slice(&pad_b);
     stream.write_all(&msg2).await?;
 
-    let secret = dh_shared(&ya, &xb);
+    let secret = dh_shared(&ya, &xb)?;
     let req1 = sha1_concat(&[b"req1", &secret]);
     let req3 = sha1_concat(&[b"req3", &secret]);
 
@@ -509,10 +606,10 @@ pub async fn accept_incoming(
             rc4_dec.apply(&mut leftover);
         }
         ia.extend_from_slice(&leftover);
-        Ok((PeerStream::rc4(stream, rc4_enc, rc4_dec, ia), Some(matched_hash)))
+        Ok((PeerStream::rc4_io(stream, rc4_enc, rc4_dec, ia), Some(matched_hash)))
     } else {
         ia.extend_from_slice(&leftover);
-        Ok((PeerStream::with_prefix(stream, ia), Some(matched_hash)))
+        Ok((PeerStream::with_prefix_io(stream, ia), Some(matched_hash)))
     }
 }
 
@@ -536,7 +633,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let (mut ps, ih) = accept_incoming(sock, &[info_hash], EncryptionMode::Require)
+            let (mut ps, ih) = accept_incoming(Box::new(sock), &[info_hash], EncryptionMode::Require)
                 .await
                 .unwrap();
             assert!(ps.encrypted);
@@ -561,10 +658,76 @@ mod tests {
         let addr2 = listener2.local_addr().unwrap();
         let server2 = tokio::spawn(async move {
             let (sock, _) = listener2.accept().await.unwrap();
-            accept_incoming(sock, &[info_hash], EncryptionMode::Require).await
+            accept_incoming(Box::new(sock), &[info_hash], EncryptionMode::Require).await
         });
         let mut plain = TcpStream::connect(addr2).await.unwrap();
         plain.write_all(b"\x13BitTorrent protocol").await.unwrap();
         assert!(server2.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn rc4_backpressure_partial_writes_and_dh_bounds() {
+        use std::sync::{Arc, Mutex};
+
+        // DH bounds check: yb = 1 must be rejected.
+        let (priv_k, _) = dh_keypair();
+        let mut bad_pub = [0u8; DH_KEY_LEN];
+        bad_pub[DH_KEY_LEN - 1] = 1;
+        assert!(dh_shared(&bad_pub, &priv_k).is_err());
+        let zero_pub = [0u8; DH_KEY_LEN];
+        assert!(dh_shared(&zero_pub, &priv_k).is_err());
+
+        // Custom AsyncWrite that injects Poll::Pending and accepts only 3 bytes per write.
+        struct TrickleWriter {
+            out: Arc<Mutex<Vec<u8>>>,
+            step: usize,
+        }
+        impl AsyncRead for TrickleWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for TrickleWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.step += 1;
+                if self.step % 2 == 1 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(3);
+                self.out.lock().unwrap().extend_from_slice(&buf[..take]);
+                Poll::Ready(Ok(take))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let key = b"drift-backpressure-key";
+        let enc = Rc4::new(key);
+        let mut verify_dec = Rc4::new(key);
+        let writer = TrickleWriter {
+            out: captured.clone(),
+            step: 0,
+        };
+        let mut ps = PeerStream::rc4_io(Box::new(writer), enc, Rc4::new(b"unused"), vec![]);
+        let msg: Vec<u8> = (0..257u32).map(|i| (i * 17 % 256) as u8).collect();
+        ps.write_all(&msg).await.unwrap();
+        ps.flush().await.unwrap();
+        let mut cipher = captured.lock().unwrap().clone();
+        verify_dec.apply(&mut cipher);
+        assert_eq!(cipher, msg, "RC4 stream corrupted under partial writes/Poll::Pending");
     }
 }

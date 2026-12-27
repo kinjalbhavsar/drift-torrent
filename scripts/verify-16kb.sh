@@ -33,11 +33,24 @@ check_so() {
 if [[ $# -gt 0 ]]; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "${TMP_DIR}"' EXIT
+  apk_idx=0
   for target in "$@"; do
+    if [[ ! -f "${target}" ]]; then
+      echo "ERROR: Target file not found: ${target}"
+      exit 1
+    fi
     if [[ "${target}" == *.apk ]]; then
+      apk_idx=$((apk_idx + 1))
+      apk_dir="${TMP_DIR}/apk_${apk_idx}"
+      mkdir -p "${apk_dir}"
       echo "=== Inspecting APK: ${target} ==="
-      unzip -o -q "${target}" "lib/arm64-v8a/*.so" "lib/x86_64/*.so" -d "${TMP_DIR}" || true
-      find "${TMP_DIR}/lib" -name "*.so" 2>/dev/null | sort | while read -r so; do
+      unzip -o -q "${target}" "lib/arm64-v8a/*.so" "lib/x86_64/*.so" -d "${apk_dir}"
+      mapfile -t sos < <(find "${apk_dir}/lib" -type f -name "*.so" 2>/dev/null | sort)
+      if [[ ${#sos[@]} -eq 0 ]]; then
+        echo "ERROR: No arm64-v8a/x86_64 .so libraries extracted from ${target}"
+        exit 1
+      fi
+      for so in "${sos[@]}"; do
         check_so "${so}"
       done
     else

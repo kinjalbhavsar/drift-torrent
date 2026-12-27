@@ -1,28 +1,39 @@
 package dev.drift.torrent.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -38,6 +49,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,9 +61,9 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,10 +72,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import dev.drift.torrent.MediaPlayerActivity
+import dev.drift.torrent.R
 import dev.drift.torrent.engine.ShareLimitsUi
 import dev.drift.torrent.engine.TorrentFileUi
 import dev.drift.torrent.engine.TorrentStatus
@@ -72,15 +92,18 @@ import dev.drift.torrent.ui.components.DualSparklineCanvas
 import dev.drift.torrent.ui.components.FolderTreeFilePicker
 import dev.drift.torrent.ui.components.PieceMapVisualizer
 import dev.drift.torrent.ui.components.WavyTransferProgress
+import dev.drift.torrent.ui.theme.LocalDriftSemanticColors
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
 private val DETAIL_TABS = listOf("Overview", "Files", "Peers", "Trackers", "Info")
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TorrentDetailScreen(
     infoHash: String,
@@ -88,26 +111,36 @@ fun TorrentDetailScreen(
     onBack: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    var activeTab by remember { mutableIntStateOf(0) }
+    var activeTab by remember(infoHash) { mutableIntStateOf(0) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showAddTracker by remember { mutableStateOf(false) }
+    var showMoveStorage by remember { mutableStateOf(false) }
+    var showAddTag by remember { mutableStateOf(false) }
+    var lanCastUrl by remember { mutableStateOf<String?>(null) }
     var pendingRiskyFile by remember { mutableStateOf<File?>(null) }
 
-    LaunchedEffect(infoHash) {
+    LaunchedEffect(infoHash, lifecycleOwner) {
         viewModel.selectTorrent(infoHash)
-        while (true) {
-            viewModel.refreshSelectedDetail()
-            delay(1_000L)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                viewModel.refreshSelectedDetail()
+                delay(1_000L)
+            }
         }
     }
 
-    val detail by viewModel.selectedDetail.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val detail by viewModel.selectedDetail.collectAsStateWithLifecycle()
     val d = detail
+    val tags = state.torrentTags[infoHash].orEmpty()
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0),
         topBar = {
             TopAppBar(
+                windowInsets = if (onBack == null) WindowInsets(0) else TopAppBarDefaults.windowInsets,
                 title = {
                     Text(
                         text = d?.summary?.name ?: "Loading…",
@@ -118,19 +151,21 @@ fun TorrentDetailScreen(
                 navigationIcon = {
                     if (onBack != null) {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
                         }
                     }
                 },
                 actions = {
                     if (d != null) {
-                        val isPaused = d.summary.state == TorrentStatus.PAUSED
+                        val canResume = d.summary.state == TorrentStatus.PAUSED ||
+                            d.summary.state == TorrentStatus.ERROR ||
+                            d.summary.state == TorrentStatus.QUEUED
                         IconButton(onClick = {
-                            if (isPaused) viewModel.resume(infoHash) else viewModel.pause(infoHash)
+                            if (canResume) viewModel.resume(infoHash) else viewModel.pause(infoHash)
                         }) {
                             Icon(
-                                if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                                contentDescription = if (isPaused) "Resume" else "Pause"
+                                if (canResume) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = if (canResume) "Resume" else "Pause"
                             )
                         }
                         IconButton(onClick = { showDeleteDialog = true }) {
@@ -163,265 +198,504 @@ fun TorrentDetailScreen(
                 }
             }
 
-            when (activeTab) {
-                0 -> {
-                    var ratioInput by remember(d.shareLimits.maxRatio) { mutableStateOf(if (d.shareLimits.maxRatio > 0) d.shareLimits.maxRatio.toString() else "") }
-                    var seedMinInput by remember(d.shareLimits.maxSeedTimeSecs) { mutableStateOf(if (d.shareLimits.maxSeedTimeSecs > 0) (d.shareLimits.maxSeedTimeSecs / 60).toString() else "") }
+            val firstMedia = d.files.firstOrNull { f ->
+                val ext = f.path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                ext in setOf("mp4", "mkv", "avi", "webm", "mov", "m4v", "mp3", "flac")
+            }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(d.summary.state.label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                                    Text(String.format(Locale.US, "%.1f%%", d.summary.progress * 100f), style = MaterialTheme.typography.titleMedium)
-                                }
-                                WavyTransferProgress(
-                                    progress = d.summary.progress,
-                                    isActive = d.summary.state.isActive,
-                                    isError = d.summary.state == TorrentStatus.ERROR || d.summary.state == TorrentStatus.BLOCKED_BY_VPN
-                                )
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("↓ ${StorageHelper.formatSpeed(d.summary.downloadSpeedBps)} · ↑ ${StorageHelper.formatSpeed(d.summary.uploadSpeedBps)}", style = MaterialTheme.typography.bodySmall)
-                                    Text("ETA ${StorageHelper.formatEta(d.summary.etaSecs)}", style = MaterialTheme.typography.bodySmall)
-                                }
-                                Text(
-                                    "${StorageHelper.formatBytes(d.summary.completedBytes)} / ${StorageHelper.formatBytes(d.summary.totalBytes)} · Ratio ${String.format(Locale.US, "%.2f", d.summary.ratio)} · Peers ${d.summary.connectedPeers}/${d.summary.knownPeers}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                DualSparklineCanvas(
-                                    downloadHistory = d.downloadHistory,
-                                    uploadHistory = d.uploadHistory,
-                                    dlColor = MaterialTheme.colorScheme.primary,
-                                    ulColor = MaterialTheme.colorScheme.secondary,
-                                    gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                                    modifier = Modifier.fillMaxWidth().height(56.dp)
-                                )
-                            }
+            AnimatedContent(
+                targetState = activeTab,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "detail_tab",
+                modifier = Modifier.weight(1f)
+            ) { tabIdx ->
+                when (tabIdx) {
+                    0 -> {
+                        var ratioInput by remember(infoHash, d.shareLimits.maxRatio) {
+                            mutableStateOf(if (d.shareLimits.maxRatio > 0) d.shareLimits.maxRatio.toString() else "")
                         }
-
-                        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Piece Map (${d.pieceCount})", style = MaterialTheme.typography.titleSmall)
-                                PieceMapVisualizer(pieceStates = d.pieceStates, height = 56.dp)
-                            }
+                        var seedMinInput by remember(infoHash, d.shareLimits.maxSeedTimeSecs) {
+                            mutableStateOf(if (d.shareLimits.maxSeedTimeSecs > 0) (d.shareLimits.maxSeedTimeSecs / 60).toString() else "")
                         }
+                        var dlLimitKb by remember(infoHash, d.downloadLimitBps) {
+                            mutableStateOf(if (d.downloadLimitBps > 0) (d.downloadLimitBps / 1024).toString() else "")
+                        }
+                        var ulLimitKb by remember(infoHash, d.uploadLimitBps) {
+                            mutableStateOf(if (d.uploadLimitBps > 0) (d.uploadLimitBps / 1024).toString() else "")
+                        }
+                        val isMoving = d.summary.downloadSpeedBps > 0L || d.summary.uploadSpeedBps > 0L || d.summary.state == TorrentStatus.CHECKING
 
-                        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Sequential download", style = MaterialTheme.typography.bodyLarge)
-                                    Switch(checked = d.summary.sequential, onCheckedChange = { viewModel.setSequential(infoHash, it) })
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    FilledTonalButton(onClick = { viewModel.forceReannounce(infoHash) }, modifier = Modifier.weight(1f)) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Reannounce")
-                                    }
-                                    FilledTonalButton(onClick = { viewModel.recheck(infoHash) }, modifier = Modifier.weight(1f)) {
-                                        Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Recheck")
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        var exported = 0
-                                        d.files.filter { it.progress >= 0.9999f }.forEach { f ->
-                                            val local = File(d.summary.saveDir, f.path)
-                                            if (StorageHelper.exportToPublicDownloads(context, local) != null) exported++
-                                        }
-                                        viewModel.notifyMessage(if (exported > 0) "Exported $exported file(s) to Downloads/Drift" else "No completed files to export")
-                                    },
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imePadding()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            if (d.summary.state == TorrentStatus.ERROR && !d.summary.errorMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Export completed to Downloads/Drift")
-                                }
-                            }
-                        }
-
-                        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Seeding Rules", style = MaterialTheme.typography.titleSmall)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(
-                                        value = ratioInput,
-                                        onValueChange = { ratioInput = it },
-                                        label = { Text("Max Ratio") },
-                                        placeholder = { Text("0 = ∞") },
-                                        singleLine = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    OutlinedTextField(
-                                        value = seedMinInput,
-                                        onValueChange = { seedMinInput = it },
-                                        label = { Text("Max Mins") },
-                                        placeholder = { Text("0 = ∞") },
-                                        singleLine = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                Button(onClick = {
-                                    viewModel.setShareLimits(
-                                        infoHash,
-                                        ShareLimitsUi(
-                                            maxRatio = ratioInput.toDoubleOrNull() ?: 0.0,
-                                            maxSeedTimeSecs = (seedMinInput.toLongOrNull() ?: 0L) * 60L
-                                        )
-                                    )
-                                }) { Text("Save seeding rules") }
-                            }
-                        }
-                    }
-                }
-                1 -> {
-                    if (d.files.isEmpty()) {
-                        Text("Metadata not available yet.", modifier = Modifier.padding(24.dp))
-                    } else {
-                        FolderTreeFilePicker(
-                            files = d.files,
-                            priorities = d.files.map { it.priority },
-                            showProgress = true,
-                            onPrioritiesChanged = { viewModel.setFilePriorities(infoHash, it) },
-                            onStreamFile = { file: TorrentFileUi ->
-                                scope.launch {
-                                    viewModel.streamUrl(infoHash, file.index)
-                                        .onSuccess { url ->
-                                            val name = file.path.substringAfterLast('/')
-                                            StorageHelper.openStreamUrl(context, url, name)
-                                        }
-                                        .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                                }
-                            },
-                            onOpenFile = { file: TorrentFileUi ->
-                                val local = File(d.summary.saveDir, file.path)
-                                if (StorageHelper.isHighRiskFile(local.name)) {
-                                    pendingRiskyFile = local
-                                } else if (!StorageHelper.openLocalFile(context, local)) {
-                                    viewModel.notifyMessage("File not found on disk yet")
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-                2 -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (d.peers.isEmpty()) {
-                            item { Text("No active peers connected.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                        items(d.peers, key = { it.addr }) { p ->
-                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(p.addr, style = MaterialTheme.typography.titleSmall)
-                                            if (p.encrypted) {
-                                                Spacer(Modifier.width(6.dp))
-                                                Icon(Icons.Rounded.Lock, contentDescription = "MSE/PE Encrypted", tint = Color(0xFF4ADE80), modifier = Modifier.size(14.dp))
-                                                Text(" RC4", style = MaterialTheme.typography.labelSmall, color = Color(0xFF4ADE80))
-                                            }
-                                        }
+                                    Row(
+                                        modifier = Modifier.padding(14.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
                                         Text(
-                                            "${p.client} · ${if (p.incoming) "IN" else "OUT"} · ${(p.progress * 100).toInt()}%",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            d.summary.errorMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
                                         )
                                     }
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        Text("↓ ${StorageHelper.formatSpeed(p.downloadSpeedBps)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                        Text("↑ ${StorageHelper.formatSpeed(p.uploadSpeedBps)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            d.summary.state.label,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = if (d.summary.state == TorrentStatus.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(String.format(Locale.US, "%.1f%%", d.summary.progress * 100f), style = MaterialTheme.typography.titleMedium)
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-                3 -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        item {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { showAddTracker = true }) {
-                                    Icon(Icons.Rounded.Add, contentDescription = null)
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Add Tracker")
-                                }
-                                OutlinedButton(onClick = { viewModel.forceReannounce(infoHash) }) {
-                                    Text("Announce All")
-                                }
-                            }
-                        }
-                        items(d.trackers, key = { "${it.tier}:${it.url}" }) { tr ->
-                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-                                Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                                    Text(tr.url, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    WavyTransferProgress(
+                                        progress = d.summary.progress,
+                                        isActive = d.summary.state.isActive,
+                                        isMoving = isMoving,
+                                        isError = d.summary.state == TorrentStatus.ERROR || d.summary.state == TorrentStatus.BLOCKED_BY_VPN
+                                    )
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("↓ ${StorageHelper.formatSpeed(d.summary.downloadSpeedBps)} · ↑ ${StorageHelper.formatSpeed(d.summary.uploadSpeedBps)}", style = MaterialTheme.typography.bodySmall)
+                                        Text("ETA ${StorageHelper.formatEta(d.summary.etaSecs)}", style = MaterialTheme.typography.bodySmall)
+                                    }
                                     Text(
-                                        "Tier ${tr.tier} · ${tr.status} · S:${tr.seeders} L:${tr.leechers}",
+                                        "${StorageHelper.formatBytes(d.summary.completedBytes)} / ${StorageHelper.formatBytes(d.summary.totalBytes)} · Ratio ${String.format(Locale.US, "%.2f", d.summary.ratio)} · Peers ${d.summary.connectedPeers}/${d.summary.knownPeers}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    DualSparklineCanvas(
+                                        downloadHistory = d.downloadHistory,
+                                        uploadHistory = d.uploadHistory,
+                                        dlColor = MaterialTheme.colorScheme.primary,
+                                        ulColor = MaterialTheme.colorScheme.secondary,
+                                        gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.fillMaxWidth().height(56.dp)
+                                    )
+                                }
+                            }
+
+                            if (firstMedia != null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                viewModel.streamUrl(infoHash, firstMedia.index)
+                                                    .onSuccess { url ->
+                                                        MediaPlayerActivity.launch(context, url, firstMedia.path.substringAfterLast('/'), infoHash)
+                                                    }
+                                                    .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Play in Drift")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                viewModel.createLanCastUrl(infoHash, firstMedia.index)
+                                                    .onSuccess { lanCastUrl = it }
+                                                    .onFailure { viewModel.notifyMessage(it.message ?: "LAN cast unavailable") }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Cast, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("LAN Cast")
+                                    }
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Piece Map (${d.pieceCount})", style = MaterialTheme.typography.titleSmall)
+                                    PieceMapVisualizer(pieceStates = d.pieceStates, height = 64.dp)
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Tags", style = MaterialTheme.typography.titleSmall)
+                                        TextButton(onClick = { showAddTag = true }) { Text("+ Add tag") }
+                                    }
+                                    if (tags.isEmpty()) {
+                                        Text("No tags assigned.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    } else {
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            tags.forEach { tag ->
+                                                InputChip(
+                                                    selected = false,
+                                                    onClick = { viewModel.removeTag(infoHash, tag) },
+                                                    label = { Text(tag) },
+                                                    trailingIcon = { Icon(Icons.Rounded.Close, contentDescription = "Remove tag", modifier = Modifier.size(14.dp)) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Sequential download", style = MaterialTheme.typography.bodyLarge)
+                                        Switch(checked = d.summary.sequential, onCheckedChange = { viewModel.setSequential(infoHash, it) })
+                                    }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Super-seeding (BEP 16)", style = MaterialTheme.typography.bodyLarge)
+                                        Switch(checked = d.superSeeding, onCheckedChange = { viewModel.setSuperSeeding(infoHash, it) })
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        FilledTonalButton(onClick = { viewModel.forceReannounce(infoHash) }, modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Reannounce")
+                                        }
+                                        FilledTonalButton(onClick = { viewModel.recheck(infoHash) }, modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Recheck")
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(onClick = { showMoveStorage = true }, modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Move")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    viewModel.exportTorrentBytes(infoHash)
+                                                        .onSuccess { bytes ->
+                                                            val saved = withContext(Dispatchers.IO) {
+                                                                if (bytes.isEmpty()) return@withContext false
+                                                                val tmp = File(StorageHelper.shareCacheDir(context), "${d.summary.infoHash.take(12)}.torrent")
+                                                                tmp.writeBytes(bytes)
+                                                                val uri = StorageHelper.exportToPublicDownloads(context, tmp)
+                                                                tmp.delete()
+                                                                uri != null
+                                                            }
+                                                            viewModel.notifyMessage(if (saved) "Exported .torrent to Downloads/Drift" else "Metadata not ready to export")
+                                                        }
+                                                        .onFailure { viewModel.notifyMessage(it.message ?: "Export failed") }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(".torrent")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                val exported = withContext(Dispatchers.IO) {
+                                                    var count = 0
+                                                    val baseDir = File(d.summary.saveDir)
+                                                    d.files.filter { it.progress >= 0.9999f }.forEach { f ->
+                                                        val local = File(baseDir, f.path)
+                                                        if (StorageHelper.isWithinDir(baseDir, local) &&
+                                                            StorageHelper.exportToPublicDownloads(context, local) != null
+                                                        ) {
+                                                            count++
+                                                        }
+                                                    }
+                                                    count
+                                                }
+                                                viewModel.notifyMessage(if (exported > 0) "Exported $exported file(s) to Downloads/Drift" else "No completed files to export")
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Export completed to Downloads/Drift")
+                                    }
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Per-Torrent Speed Limits", style = MaterialTheme.typography.titleSmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = dlLimitKb,
+                                            onValueChange = { dlLimitKb = it.filter { c -> c.isDigit() } },
+                                            label = { Text("DL KB/s") },
+                                            placeholder = { Text("0 = ∞") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = ulLimitKb,
+                                            onValueChange = { ulLimitKb = it.filter { c -> c.isDigit() } },
+                                            label = { Text("UL KB/s") },
+                                            placeholder = { Text("0 = ∞") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Button(onClick = {
+                                        viewModel.setTorrentLimits(
+                                            infoHash,
+                                            (dlLimitKb.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000_000L) * 1024L,
+                                            (ulLimitKb.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000_000L) * 1024L
+                                        )
+                                    }) { Text("Save speed limits") }
+                                }
+                            }
+
+                            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Seeding Rules", style = MaterialTheme.typography.titleSmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = ratioInput,
+                                            onValueChange = { ratioInput = it },
+                                            label = { Text("Max Ratio") },
+                                            placeholder = { Text("0 = ∞") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = seedMinInput,
+                                            onValueChange = { seedMinInput = it.filter { c -> c.isDigit() } },
+                                            label = { Text("Max Mins") },
+                                            placeholder = { Text("0 = ∞") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Button(onClick = {
+                                        viewModel.setShareLimits(
+                                            infoHash,
+                                            ShareLimitsUi(
+                                                maxRatio = ratioInput.toDoubleOrNull()?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
+                                                maxSeedTimeSecs = (seedMinInput.toLongOrNull() ?: 0L).coerceIn(0L, 1_000_000L) * 60L
+                                            )
+                                        )
+                                    }) { Text("Save seeding rules") }
+                                }
+                            }
+                            Spacer(Modifier.height(24.dp))
+                        }
+                    }
+                    1 -> {
+                        if (d.files.isEmpty()) {
+                            Text("Metadata not available yet.", modifier = Modifier.padding(24.dp))
+                        } else {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (firstMedia != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    viewModel.streamUrl(infoHash, firstMedia.index)
+                                                        .onSuccess { url ->
+                                                            MediaPlayerActivity.launch(context, url, firstMedia.path.substringAfterLast('/'), infoHash)
+                                                        }
+                                                        .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Play in Drift")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    viewModel.createLanCastUrl(infoHash, firstMedia.index)
+                                                        .onSuccess { lanCastUrl = it }
+                                                        .onFailure { viewModel.notifyMessage(it.message ?: "LAN cast unavailable") }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.Cast, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("LAN Cast URL")
+                                        }
+                                    }
+                                }
+                                FolderTreeFilePicker(
+                                    files = d.files,
+                                    priorities = d.files.map { it.priority },
+                                    showProgress = true,
+                                    onPrioritiesChanged = { viewModel.setFilePriorities(infoHash, it) },
+                                    onStreamFile = { file: TorrentFileUi ->
+                                        scope.launch {
+                                            viewModel.streamUrl(infoHash, file.index)
+                                                .onSuccess { url ->
+                                                    val name = file.path.substringAfterLast('/')
+                                                    MediaPlayerActivity.launch(context, url, name, infoHash)
+                                                }
+                                                .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
+                                        }
+                                    },
+                                    onOpenFile = { file: TorrentFileUi ->
+                                        val baseDir = File(d.summary.saveDir)
+                                        val local = File(baseDir, file.path)
+                                        if (!StorageHelper.isWithinDir(baseDir, local)) {
+                                            viewModel.notifyMessage("Blocked unsafe file path")
+                                        } else if (StorageHelper.isHighRiskFile(local.name)) {
+                                            pendingRiskyFile = local
+                                        } else if (!StorageHelper.openLocalFile(context, local)) {
+                                            viewModel.notifyMessage("File not found on disk yet")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    2 -> {
+                        val successColor = LocalDriftSemanticColors.current.success
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (d.peers.isEmpty()) {
+                                item { Text("No active peers connected.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                            }
+                            itemsIndexed(d.peers, key = { idx, p -> "${p.addr}:$idx" }) { _, p ->
+                                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(p.addr, style = MaterialTheme.typography.titleSmall)
+                                                if (p.encrypted) {
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Icon(Icons.Rounded.Lock, contentDescription = "MSE/PE Encrypted", tint = successColor, modifier = Modifier.size(14.dp))
+                                                    Text(" RC4", style = MaterialTheme.typography.labelSmall, color = successColor)
+                                                }
+                                            }
+                                            Text(
+                                                "${p.client} · ${if (p.incoming) "IN" else "OUT"} · ${(p.progress * 100).toInt()}%",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            Text("↓ ${StorageHelper.formatSpeed(p.downloadSpeedBps)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                            Text("↑ ${StorageHelper.formatSpeed(p.uploadSpeedBps)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                4 -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        InfoRow("Info Hash", d.summary.infoHash)
-                        InfoRow("Save Location", d.summary.saveDir)
-                        InfoRow("Piece Size", StorageHelper.formatBytes(d.pieceLength))
-                        InfoRow("Piece Count", d.pieceCount.toString())
-                        InfoRow("Swarm Privacy", if (d.summary.isPrivate) "Private (BEP 27 — DHT/PEX disabled)" else "Public")
-                        d.comment?.let { InfoRow("Comment", it) }
-                        Spacer(Modifier.height(6.dp))
-                        PieceMapVisualizer(pieceStates = d.pieceStates, height = 110.dp)
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = {
-                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cb.setPrimaryClip(ClipData.newPlainText("infohash", d.summary.infoHash))
-                                    viewModel.notifyMessage("Info hash copied")
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Copy Hash")
+                    3 -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            item {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { showAddTracker = true }) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Add Tracker")
+                                    }
+                                    OutlinedButton(onClick = { viewModel.forceReannounce(infoHash) }) {
+                                        Text("Announce All")
+                                    }
+                                }
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cb.setPrimaryClip(ClipData.newPlainText("magnet", d.magnetUri))
-                                    viewModel.notifyMessage("Magnet URI copied")
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Copy Magnet")
+                            itemsIndexed(d.trackers, key = { idx, tr -> "${tr.tier}:${tr.url}:$idx" }) { _, tr ->
+                                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(tr.url, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                "Tier ${tr.tier} · ${tr.status} · S:${tr.seeders} L:${tr.leechers}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(onClick = { viewModel.removeTracker(infoHash, tr.url) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove tracker")
+                                        }
+                                    }
+                                }
                             }
+                        }
+                    }
+                    else -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            InfoRow("Protocol Version", d.version.label)
+                            InfoRow("Info Hash (v1/trunc)", d.summary.infoHash, monospace = true)
+                            d.infoHashV2?.let { InfoRow("Info Hash v2 (SHA-256)", it, monospace = true) }
+                            InfoRow("Save Location", d.summary.saveDir, monospace = true)
+                            InfoRow("Piece Size", StorageHelper.formatBytes(d.pieceLength))
+                            InfoRow("Piece Count", d.pieceCount.toString())
+                            InfoRow("Swarm Privacy", if (d.summary.isPrivate) "Private (BEP 27 — DHT/PEX/LSD disabled)" else "Public")
+                            d.comment?.let { InfoRow("Comment", it) }
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        StorageHelper.copySensitiveToClipboard(context, "infohash", d.summary.infoHash)
+                                        viewModel.notifyMessage("Info hash copied")
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Hash")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        StorageHelper.copySensitiveToClipboard(context, "magnet", d.magnetUri)
+                                        viewModel.notifyMessage("Magnet URI copied")
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Magnet")
+                                }
+                            }
+                            Spacer(Modifier.height(24.dp))
                         }
                     }
                 }
@@ -461,9 +735,80 @@ fun TorrentDetailScreen(
             title = { Text("Add Tracker") },
             text = { OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("udp:// or https:// URL") }, singleLine = true) },
             confirmButton = {
-                Button(onClick = { viewModel.addTracker(infoHash, url); showAddTracker = false }) { Text("Add") }
+                Button(
+                    enabled = url.isNotBlank(),
+                    onClick = { viewModel.addTracker(infoHash, url.trim()); showAddTracker = false }
+                ) { Text("Add") }
             },
             dismissButton = { TextButton(onClick = { showAddTracker = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showMoveStorage && d != null) {
+        var newDir by remember { mutableStateOf(d.summary.saveDir) }
+        AlertDialog(
+            onDismissRequest = { showMoveStorage = false },
+            title = { Text("Move Storage") },
+            text = {
+                OutlinedTextField(
+                    value = newDir,
+                    onValueChange = { newDir = it },
+                    label = { Text("Destination directory") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = newDir.isNotBlank(),
+                    onClick = {
+                        viewModel.moveTorrentStorage(infoHash, newDir.trim())
+                        showMoveStorage = false
+                    }
+                ) { Text("Move") }
+            },
+            dismissButton = { TextButton(onClick = { showMoveStorage = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddTag) {
+        var tag by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddTag = false },
+            title = { Text("Add Tag") },
+            text = { OutlinedTextField(value = tag, onValueChange = { tag = it }, label = { Text("Tag name") }, singleLine = true) },
+            confirmButton = {
+                Button(
+                    enabled = tag.isNotBlank(),
+                    onClick = {
+                        viewModel.addTag(infoHash, tag)
+                        showAddTag = false
+                    }
+                ) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddTag = false }) { Text("Cancel") } }
+        )
+    }
+
+    lanCastUrl?.let { url ->
+        AlertDialog(
+            onDismissRequest = { lanCastUrl = null },
+            title = { Text("LAN Cast Stream URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Expires in 1 hour. Open in VLC, Kodi, or any LAN media player:", style = MaterialTheme.typography.bodySmall)
+                    SelectionContainer {
+                        Text(url, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    StorageHelper.copySensitiveToClipboard(context, "lan_cast_url", url)
+                    viewModel.notifyMessage("LAN cast URL copied")
+                    lanCastUrl = null
+                }) { Text("Copy URL") }
+            },
+            dismissButton = { TextButton(onClick = { lanCastUrl = null }) { Text("Close") } }
         )
     }
 
@@ -472,7 +817,7 @@ fun TorrentDetailScreen(
             onDismissRequest = { pendingRiskyFile = null },
             icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("Executable File Warning") },
-            text = { Text("${risky.name} is an executable or installer package downloaded from a peer swarm. Only open it if you completely trust the source.") },
+            text = { Text("${risky.name}: ${stringResource(R.string.risky_file_warning)}") },
             confirmButton = {
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -488,11 +833,17 @@ fun TorrentDetailScreen(
 }
 
 @Composable
-private fun InfoRow(label: String, value: String) {
+private fun InfoRow(label: String, value: String, monospace: Boolean = false) {
     Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, style = MaterialTheme.typography.bodyMedium)
+            SelectionContainer {
+                Text(
+                    value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default
+                )
+            }
         }
     }
 }

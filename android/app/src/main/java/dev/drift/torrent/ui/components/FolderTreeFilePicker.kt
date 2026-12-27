@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -32,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -122,6 +125,16 @@ fun FolderTreeFilePicker(
             onValueChange = { query = it },
             placeholder = { Text("Filter files…") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) {
+                        Icon(
+                            androidx.compose.material.icons.Icons.Rounded.Close,
+                            contentDescription = "Clear filter"
+                        )
+                    }
+                }
+            },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -183,6 +196,7 @@ fun FolderTreeFilePicker(
                 .weight(1f, fill = false)
         ) {
             items(rows, key = { it.key }) { row ->
+                val indentDp = (row.depth * 14).coerceAtMost(56).dp
                 when (row) {
                     is TreeRow.FolderRow -> {
                         val state = when {
@@ -194,7 +208,7 @@ fun FolderTreeFilePicker(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { expandedFolders[row.key] = !row.expanded }
-                                .padding(start = (row.depth * 14).dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                                .padding(start = indentDp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             TriStateCheckbox(
@@ -235,6 +249,7 @@ fun FolderTreeFilePicker(
                         val prio = priorities.getOrNull(row.file.index) ?: FilePriorityModel.NORMAL
                         val checked = prio != FilePriorityModel.SKIP
                         val isMedia = row.name.substringAfterLast('.', "").lowercase() in MediaFilter.VIDEO.exts + MediaFilter.AUDIO.exts
+                        var prioMenuOpen by remember(row.file.index) { mutableStateOf(false) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -249,7 +264,7 @@ fun FolderTreeFilePicker(
                                         }
                                     }
                                 }
-                                .padding(start = (row.depth * 14).dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                .padding(start = indentDp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
@@ -282,8 +297,50 @@ fun FolderTreeFilePicker(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            androidx.compose.foundation.layout.Box {
+                                Surface(
+                                    onClick = { prioMenuOpen = true },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = when (prio) {
+                                        FilePriorityModel.SKIP -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                        FilePriorityModel.LOW -> MaterialTheme.colorScheme.tertiaryContainer
+                                        FilePriorityModel.NORMAL -> MaterialTheme.colorScheme.secondaryContainer
+                                        FilePriorityModel.HIGH -> MaterialTheme.colorScheme.primaryContainer
+                                    }
+                                ) {
+                                    Text(
+                                        text = prio.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        color = when (prio) {
+                                            FilePriorityModel.SKIP -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            FilePriorityModel.LOW -> MaterialTheme.colorScheme.onTertiaryContainer
+                                            FilePriorityModel.NORMAL -> MaterialTheme.colorScheme.onSecondaryContainer
+                                            FilePriorityModel.HIGH -> MaterialTheme.colorScheme.onPrimaryContainer
+                                        }
+                                    )
+                                }
+                                androidx.compose.material3.DropdownMenu(
+                                    expanded = prioMenuOpen,
+                                    onDismissRequest = { prioMenuOpen = false }
+                                ) {
+                                    FilePriorityModel.entries.forEach { option ->
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text(option.label) },
+                                            onClick = {
+                                                prioMenuOpen = false
+                                                val next = priorities.toMutableList()
+                                                if (row.file.index in next.indices) {
+                                                    next[row.file.index] = option
+                                                    onPrioritiesChanged(next)
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                             if (onStreamFile != null && isMedia && checked) {
-                                IconButton(onClick = { onStreamFile(row.file) }, modifier = Modifier.size(34.dp)) {
+                                IconButton(onClick = { onStreamFile(row.file) }) {
                                     Icon(
                                         Icons.Rounded.PlayCircleOutline,
                                         contentDescription = "Stream preview",

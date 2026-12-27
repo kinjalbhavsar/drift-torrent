@@ -14,7 +14,6 @@ if [[ "${1:-}" == "--bindings-only" ]]; then
 fi
 
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-sdk/ndk/29.0.14206865}"
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 
 mkdir -p "${JNILIBS_DIR}" "${KOTLIN_OUT}"
 
@@ -29,7 +28,7 @@ if [[ "${BINDINGS_ONLY}" == "false" ]]; then
 
   (
     cd "${RUST_DIR}"
-    cargo ndk \
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384" cargo ndk \
       -P 31 \
       -t arm64-v8a \
       -t x86_64 \
@@ -63,12 +62,19 @@ echo "Generating Kotlin bindings via uniffi-bindgen..."
 KT_FILE="${KOTLIN_OUT}/uniffi/drift_core/drift_core.kt"
 if [[ -f "${KT_FILE}" ]]; then
   python3 - "${KT_FILE}" <<'PY'
-import sys
+import re, sys
 p = sys.argv[1]
 s = open(p, "r").read()
 s = s.replace("val `message`: kotlin.String", "val `detail`: kotlin.String")
 s = s.replace('get() = "message=${ `message` }"', "get() = `detail`")
-s = s.replace("value.`message`", "value.`detail`")
+def patch_error_converter(m):
+    return m.group(0).replace("value.`message`", "value.`detail`")
+s = re.sub(
+    r"public object FfiConverterTypeDriftFfiError\b.*?\n\}",
+    patch_error_converter,
+    s,
+    flags=re.S,
+)
 open(p, "w").write(s)
 PY
 fi

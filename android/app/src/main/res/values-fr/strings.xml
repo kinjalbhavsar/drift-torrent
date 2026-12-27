@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Drift</string>
+    <string name="notification_channel_transfers">Transferts actifs</string>
+    <string name="notification_channel_transfers_desc">Progression et contrôles des transferts torrent actifs</string>
+    <string name="notification_channel_alerts">Alertes et automatisation</string>
+    <string name="notification_channel_alerts_desc">Téléchargements terminés, correspondances RSS et alertes VPN</string>
+    <string name="tab_transfers">Transferts</string>
+    <string name="tab_search">Recherche</string>
+    <string name="tab_feeds">Automatisation</string>
+    <string name="tab_remote">Distant</string>
+    <string name="tab_settings">Paramètres</string>
+    <string name="action_pause_all">Tout suspendre</string>
+    <string name="action_resume_all">Tout reprendre</string>
+    <string name="action_stop">Arrêter</string>
+    <string name="action_delete">Supprimer</string>
+    <string name="alert_download_complete">Téléchargement terminé</string>
+    <string name="alert_vpn_disconnected">VPN déconnecté — transferts suspendus</string>
+    <string name="alert_transfer_error">Erreur de transfert</string>
+    <string name="risky_file_warning">Ce type de fichier peut contenir du contenu exécutable. Ouvrez-le uniquement si vous faites confiance à la source.</string>
+    <string name="biometric_prompt_title">Déverrouiller Drift</string>
+    <string name="biometric_prompt_subtitle">Authentifiez-vous pour accéder à vos transferts</string>
+    <string name="biometric_locked_message">Drift est verrouillé</string>
+    <string name="biometric_unlock_button">Déverrouiller</string>
+    <string name="action_back">Retour</string>
+    <string name="no_file_picker_available">Aucun sélecteur de fichiers disponible sur cet appareil</string>
+    <string name="player_load_subtitles">Charger des sous-titres</string>
+    <string name="player_pip">Image dans l\'image</string>
+    <string name="no_magnet_found_in_shared_text">Aucun lien magnet trouvé dans le texte partagé</string>
+</resources>

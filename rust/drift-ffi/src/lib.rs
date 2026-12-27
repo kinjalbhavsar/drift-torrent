@@ -1,8 +1,8 @@
 use drift_core::{
-    create_torrent, hash_password, CreateTorrentOptions, DriftError, EncryptionMode, FilePriority,
-    MagnetLink, PeerInfo, ProxyConfig, ProxyKind, Session, SessionConfig, SessionSnapshot,
-    ShareLimits, TorrentDetail, TorrentFileInfo, TorrentMeta, TorrentState, TorrentSummary,
-    TrackerInfo, WebUiServer, WebUiSettings,
+    create_torrent, hash_password, CreateTorrentOptions, DriftError, EncryptionMode, EventLogEntry,
+    FilePriority, MagnetLink, PeerInfo, ProxyConfig, ProxyKind, Session, SessionConfig,
+    SessionSnapshot, ShareLimits, TorrentDetail, TorrentFileInfo, TorrentMeta, TorrentState,
+    TorrentSummary, TorrentVersion, TrackerInfo, WebUiServer, WebUiSettings,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
@@ -39,6 +39,33 @@ impl From<DriftError> for DriftFfiError {
     fn from(e: DriftError) -> Self {
         DriftFfiError::Engine {
             message: e.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum TorrentVersionFfi {
+    V1,
+    V2,
+    Hybrid,
+}
+
+impl From<TorrentVersionFfi> for TorrentVersion {
+    fn from(v: TorrentVersionFfi) -> Self {
+        match v {
+            TorrentVersionFfi::V1 => TorrentVersion::V1,
+            TorrentVersionFfi::V2 => TorrentVersion::V2,
+            TorrentVersionFfi::Hybrid => TorrentVersion::Hybrid,
+        }
+    }
+}
+
+impl From<TorrentVersion> for TorrentVersionFfi {
+    fn from(v: TorrentVersion) -> Self {
+        match v {
+            TorrentVersion::V1 => TorrentVersionFfi::V1,
+            TorrentVersion::V2 => TorrentVersionFfi::V2,
+            TorrentVersion::Hybrid => TorrentVersionFfi::Hybrid,
         }
     }
 }
@@ -170,6 +197,7 @@ pub struct ProxySettingsFfi {
     pub proxy_peers: bool,
     pub proxy_trackers: bool,
     pub proxy_hostnames: bool,
+    pub proxy_kill_switch: bool,
 }
 
 impl From<ProxySettingsFfi> for ProxyConfig {
@@ -183,6 +211,7 @@ impl From<ProxySettingsFfi> for ProxyConfig {
             proxy_peers: p.proxy_peers,
             proxy_trackers: p.proxy_trackers,
             proxy_hostnames: p.proxy_hostnames,
+            proxy_kill_switch: p.proxy_kill_switch,
         }
     }
 }
@@ -202,6 +231,15 @@ pub struct EngineSettingsFfi {
     pub max_active_downloads: u32,
     pub max_active_seeds: u32,
     pub default_share_limits: ShareLimitsFfi,
+    pub initial_vpn_blocked: bool,
+    pub initial_lan_discovery_blocked: bool,
+    pub initial_proxy: ProxySettingsFfi,
+    pub initial_ip_filter_path: Option<String>,
+    pub enable_utp: bool,
+    pub enable_upnp: bool,
+    pub enable_lsd: bool,
+    pub enable_web_seeds: bool,
+    pub direct_play_ram_mb: u32,
 }
 
 impl From<EngineSettingsFfi> for SessionConfig {
@@ -220,8 +258,52 @@ impl From<EngineSettingsFfi> for SessionConfig {
             max_active_downloads: c.max_active_downloads as usize,
             max_active_seeds: c.max_active_seeds as usize,
             default_share_limits: c.default_share_limits.into(),
+            initial_vpn_blocked: c.initial_vpn_blocked,
+            initial_lan_discovery_blocked: c.initial_lan_discovery_blocked,
+            initial_proxy: c.initial_proxy.into(),
+            initial_ip_filter_path: c.initial_ip_filter_path.map(PathBuf::from),
+            enable_utp: c.enable_utp,
+            enable_upnp: c.enable_upnp,
+            enable_lsd: c.enable_lsd,
+            enable_web_seeds: c.enable_web_seeds,
+            direct_play_ram_mb: c.direct_play_ram_mb as usize,
+            allow_private_web_seeds: false,
         }
     }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EventLogEntryFfi {
+    pub id: u64,
+    pub timestamp_epoch_secs: u64,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+impl From<EventLogEntry> for EventLogEntryFfi {
+    fn from(e: EventLogEntry) -> Self {
+        Self {
+            id: e.id,
+            timestamp_epoch_secs: e.timestamp_epoch_secs,
+            level: e.level,
+            category: e.category,
+            message: e.message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HttpHeaderFfi {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RemoteHttpResponseFfi {
+    pub status: u16,
+    pub set_cookies: Vec<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -242,6 +324,8 @@ pub struct TorrentSummaryFfi {
     pub ratio: f64,
     pub is_private: bool,
     pub sequential: bool,
+    pub super_seeding: bool,
+    pub version: TorrentVersionFfi,
     pub save_dir: String,
     pub error_message: Option<String>,
     pub added_at_epoch_secs: u64,
@@ -266,6 +350,8 @@ impl From<TorrentSummary> for TorrentSummaryFfi {
             ratio: t.ratio,
             is_private: t.is_private,
             sequential: t.sequential,
+            super_seeding: t.super_seeding,
+            version: t.version.into(),
             save_dir: t.save_dir,
             error_message: t.error_message,
             added_at_epoch_secs: t.added_at_epoch_secs,
@@ -354,6 +440,9 @@ impl From<TrackerInfo> for TrackerInfoFfi {
 pub struct TorrentDetailFfi {
     pub summary: TorrentSummaryFfi,
     pub magnet_uri: String,
+    pub info_hash_v2: Option<String>,
+    pub version: TorrentVersionFfi,
+    pub super_seeding: bool,
     pub piece_length: u64,
     pub piece_count: u32,
     pub piece_states: Vec<u8>,
@@ -373,6 +462,9 @@ impl From<TorrentDetail> for TorrentDetailFfi {
         Self {
             summary: d.summary.into(),
             magnet_uri: d.magnet_uri,
+            info_hash_v2: d.info_hash_v2,
+            version: d.version.into(),
+            super_seeding: d.super_seeding,
             piece_length: d.piece_length,
             piece_count: d.piece_count as u32,
             piece_states: d.piece_states,
@@ -432,6 +524,7 @@ pub struct InspectedTorrentFfi {
     pub piece_length: u64,
     pub piece_count: u32,
     pub is_private: bool,
+    pub version: TorrentVersionFfi,
     pub files: Vec<TorrentFileInfoFfi>,
     pub trackers: Vec<String>,
     pub magnet_uri: String,
@@ -446,6 +539,7 @@ pub struct CreateTorrentRequestFfi {
     pub comment: Option<String>,
     pub is_private: bool,
     pub name_override: Option<String>,
+    pub version: TorrentVersionFfi,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -460,15 +554,19 @@ pub struct CreateTorrentResultFfi {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct WebUiConfigFfi {
     pub enabled: bool,
+    pub bind_addr: String,
     pub port: u16,
     pub username: String,
     pub password_hash: String,
+    pub use_tls: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct WebUiStatusFfi {
     pub running: bool,
     pub port: u16,
+    pub use_tls: bool,
+    pub cert_fingerprint: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -508,6 +606,10 @@ impl DriftEngine {
         self.session.snapshot().into()
     }
 
+    pub fn recent_logs(&self) -> Vec<EventLogEntryFfi> {
+        self.session.recent_logs().into_iter().map(Into::into).collect()
+    }
+
     pub fn torrent_detail(&self, info_hash: String) -> Option<TorrentDetailFfi> {
         self.session.torrent_detail(&info_hash).map(Into::into)
     }
@@ -520,7 +622,22 @@ impl DriftEngine {
         start_immediately: bool,
     ) -> Result<String, DriftFfiError> {
         self.runtime
-            .block_on(self.session.add_magnet(&magnet_uri, save_dir, sequential, start_immediately))
+            .block_on(self.session.add_magnet(
+                &magnet_uri,
+                save_dir,
+                sequential,
+                start_immediately,
+            ))
+            .map_err(DriftFfiError::from)
+    }
+
+    pub fn add_direct_play_magnet(
+        &self,
+        magnet_uri: String,
+        ram_mb: u32,
+    ) -> Result<String, DriftFfiError> {
+        self.runtime
+            .block_on(self.session.add_direct_play_magnet(&magnet_uri, ram_mb as usize))
             .map_err(DriftFfiError::from)
     }
 
@@ -541,6 +658,12 @@ impl DriftEngine {
                 sequential,
                 start_immediately,
             ))
+            .map_err(DriftFfiError::from)
+    }
+
+    pub fn export_torrent_bytes(&self, info_hash: String) -> Result<Vec<u8>, DriftFfiError> {
+        self.session
+            .export_torrent_bytes(&info_hash)
             .map_err(DriftFfiError::from)
     }
 
@@ -570,9 +693,25 @@ impl DriftEngine {
             .map_err(DriftFfiError::from)
     }
 
+    pub fn move_torrent_storage(
+        &self,
+        info_hash: String,
+        new_save_dir: String,
+    ) -> Result<(), DriftFfiError> {
+        self.runtime
+            .block_on(self.session.move_torrent_storage(&info_hash, new_save_dir))
+            .map_err(DriftFfiError::from)
+    }
+
     pub fn set_sequential(&self, info_hash: String, sequential: bool) -> Result<(), DriftFfiError> {
         self.runtime
             .block_on(self.session.set_sequential(&info_hash, sequential))
+            .map_err(DriftFfiError::from)
+    }
+
+    pub fn set_super_seeding(&self, info_hash: String, enabled: bool) -> Result<(), DriftFfiError> {
+        self.session
+            .set_super_seeding(&info_hash, enabled)
             .map_err(DriftFfiError::from)
     }
 
@@ -614,6 +753,12 @@ impl DriftEngine {
             .map_err(DriftFfiError::from)
     }
 
+    pub fn remove_tracker(&self, info_hash: String, url: String) -> Result<(), DriftFfiError> {
+        self.session
+            .remove_tracker(&info_hash, &url)
+            .map_err(DriftFfiError::from)
+    }
+
     pub fn force_reannounce(&self, info_hash: String) -> Result<(), DriftFfiError> {
         self.session
             .force_reannounce(&info_hash)
@@ -621,6 +766,7 @@ impl DriftEngine {
     }
 
     pub fn recheck(&self, info_hash: String) -> Result<(), DriftFfiError> {
+        let _guard = self.runtime.enter();
         self.session.recheck(&info_hash).map_err(DriftFfiError::from)
     }
 
@@ -630,52 +776,148 @@ impl DriftEngine {
             .map_err(DriftFfiError::from)
     }
 
+    pub fn create_lan_cast_url(
+        &self,
+        bind_ip: String,
+        info_hash: String,
+        file_index: u32,
+        ttl_secs: u64,
+    ) -> Result<String, DriftFfiError> {
+        self.runtime
+            .block_on(self.session.create_lan_cast_url(
+                &bind_ip,
+                &info_hash,
+                file_index as usize,
+                ttl_secs,
+            ))
+            .map_err(DriftFfiError::from)
+    }
+
+    pub fn fetch_url_gated(
+        &self,
+        url: String,
+        max_bytes: u64,
+        block_private_ips: bool,
+    ) -> Result<Vec<u8>, DriftFfiError> {
+        let cap = max_bytes.min(usize::MAX as u64) as usize;
+        self.runtime
+            .block_on(
+                self.session
+                    .fetch_url_gated(&url, cap, block_private_ips),
+            )
+            .map_err(DriftFfiError::from)
+    }
+
     pub fn update_settings(&self, settings: EngineSettingsFfi) {
+        let _guard = self.runtime.enter();
         self.session.update_config(settings.into());
     }
 
     pub fn set_proxy(&self, proxy: ProxySettingsFfi) {
+        let _guard = self.runtime.enter();
         self.session.set_proxy(proxy.into());
     }
 
     pub fn set_vpn_blocked(&self, blocked: bool) {
+        let _guard = self.runtime.enter();
         self.session.set_vpn_blocked(blocked);
+    }
+
+    pub fn set_lan_discovery_blocked(&self, blocked: bool) {
+        let _guard = self.runtime.enter();
+        self.session.set_lan_discovery_blocked(blocked);
+    }
+
+    pub fn remote_http_request(
+        &self,
+        url: String,
+        method: String,
+        headers: Vec<HttpHeaderFfi>,
+        body: Option<Vec<u8>>,
+        pinned_cert_sha256: Option<String>,
+        max_bytes: u64,
+    ) -> Result<RemoteHttpResponseFfi, DriftFfiError> {
+        let hdrs: Vec<(String, String)> = headers.into_iter().map(|h| (h.name, h.value)).collect();
+        let cap = max_bytes.min(usize::MAX as u64) as usize;
+        let resp = self
+            .runtime
+            .block_on(self.session.remote_http_request(
+                &url,
+                &method,
+                &hdrs,
+                body.as_deref(),
+                pinned_cert_sha256.as_deref(),
+                cap,
+            ))
+            .map_err(DriftFfiError::from)?;
+        let set_cookies = resp
+            .headers
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v)
+            .collect();
+        Ok(RemoteHttpResponseFfi {
+            status: resp.status,
+            set_cookies,
+            body: resp.body,
+        })
+    }
+
+    pub fn set_constraint_paused(&self, paused: bool) {
+        self.session.set_constraint_paused(paused);
     }
 
     pub fn load_ip_blocklist(&self, rules_text: String) -> u32 {
         self.session.load_ip_blocklist_text(&rules_text) as u32
     }
 
+    pub fn load_ip_blocklist_file(&self, path: String) -> Result<u32, DriftFfiError> {
+        self.session
+            .load_ip_blocklist_file(&path)
+            .map(|c| c as u32)
+            .map_err(DriftFfiError::from)
+    }
+
     pub fn configure_webui(&self, cfg: WebUiConfigFfi) -> Result<WebUiStatusFfi, DriftFfiError> {
         let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut existing) = guard.take() {
-            existing.stop();
+            self.runtime.block_on(existing.stop_and_wait());
         }
         if !cfg.enabled {
             return Ok(WebUiStatusFfi {
                 running: false,
                 port: 0,
+                use_tls: false,
+                cert_fingerprint: None,
             });
         }
+        let bind_addr = if cfg.bind_addr.trim().is_empty() {
+            "127.0.0.1".into()
+        } else {
+            cfg.bind_addr
+        };
         let server = self
             .runtime
             .block_on(WebUiServer::start(
                 self.session.clone(),
                 WebUiSettings {
                     enabled: true,
-                    bind_addr: "0.0.0.0".into(),
+                    bind_addr,
                     port: cfg.port,
                     username: cfg.username,
                     password_hash: cfg.password_hash,
+                    use_tls: cfg.use_tls,
                 },
             ))
             .map_err(DriftFfiError::from)?;
-        let port = server.bound_port;
-        *guard = Some(server);
-        Ok(WebUiStatusFfi {
+        let status = WebUiStatusFfi {
             running: true,
-            port,
-        })
+            port: server.bound_port,
+            use_tls: server.use_tls,
+            cert_fingerprint: server.cert_fingerprint.clone(),
+        };
+        *guard = Some(server);
+        Ok(status)
     }
 
     pub fn webui_status(&self) -> WebUiStatusFfi {
@@ -683,18 +925,23 @@ impl DriftEngine {
             Some(s) => WebUiStatusFfi {
                 running: true,
                 port: s.bound_port,
+                use_tls: s.use_tls,
+                cert_fingerprint: s.cert_fingerprint.clone(),
             },
             None => WebUiStatusFfi {
                 running: false,
                 port: 0,
+                use_tls: false,
+                cert_fingerprint: None,
             },
         }
     }
 
     pub fn shutdown(&self) {
         if let Some(mut w) = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            w.stop();
+            self.runtime.block_on(w.stop_and_wait());
         }
+        let _guard = self.runtime.enter();
         self.session.shutdown();
     }
 }
@@ -710,6 +957,7 @@ pub fn inspect_torrent_bytes(bytes: Vec<u8>) -> Result<InspectedTorrentFfi, Drif
         piece_length: meta.piece_length,
         piece_count: meta.piece_count() as u32,
         is_private: meta.is_private,
+        version: meta.version.into(),
         files: meta
             .files
             .iter()
@@ -732,6 +980,11 @@ pub fn inspect_torrent_bytes(bytes: Vec<u8>) -> Result<InspectedTorrentFfi, Drif
 pub fn parse_magnet_uri(uri: String) -> Result<InspectedTorrentFfi, DriftFfiError> {
     let m = MagnetLink::parse(&uri).map_err(DriftFfiError::from)?;
     let ih = m.info_hash_hex();
+    let version = match (m.has_v1, m.info_hash_v2.is_some()) {
+        (true, true) => TorrentVersionFfi::Hybrid,
+        (false, true) => TorrentVersionFfi::V2,
+        _ => TorrentVersionFfi::V1,
+    };
     Ok(InspectedTorrentFfi {
         name: m
             .display_name
@@ -742,13 +995,14 @@ pub fn parse_magnet_uri(uri: String) -> Result<InspectedTorrentFfi, DriftFfiErro
         piece_length: 0,
         piece_count: 0,
         is_private: false,
+        version,
         files: Vec::new(),
         trackers: m.trackers,
         magnet_uri: uri,
     })
 }
 
-/// Create a new `.torrent` file from a local file or directory.
+/// Create a new `.torrent` file (v1, v2, or Hybrid) from a local file or directory.
 #[uniffi::export]
 pub fn create_torrent_file(
     request: CreateTorrentRequestFfi,
@@ -761,6 +1015,7 @@ pub fn create_torrent_file(
             comment: request.comment,
             is_private: request.is_private,
             name_override: request.name_override,
+            version: request.version.into(),
         },
         |_| {},
     )

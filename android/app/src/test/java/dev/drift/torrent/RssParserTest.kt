@@ -56,4 +56,33 @@ class RssParserTest {
         assertFalse(RssParser.matchesFilter("Fedora 44 arm64", "ubuntu", ""))
         assertTrue(RssParser.matchesFilter("Anything Goes", "", ""))
     }
+
+    @Test
+    fun compiledFilterFailsClosedOnInvalidOrReDosRegex() {
+        val badInclude = RssParser.CompiledFilter("[unclosed", "")
+        assertFalse(badInclude.matches("Ubuntu 26.04"))
+
+        val badExclude = RssParser.CompiledFilter("", "[unclosed")
+        assertFalse(badExclude.matches("Ubuntu 26.04"))
+
+        val redos = RssParser.CompiledFilter("(a+)+$", "")
+        assertFalse(redos.matches("aaaaaaaaaaaaaaaaaaaa!"))
+
+        assertTrue(RssParser.validateRegex("((a+))+") != null)
+        assertTrue(RssParser.validateRegex("""(\w+\s?a)+""") != null)
+        assertTrue(RssParser.validateRegex("((a|aa))+") != null)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsDoctypeXml() {
+        RssParser.parse("""<!DOCTYPE rss [<!ENTITY xxe "bad">]><rss><channel><item><title>&xxe;</title><link>magnet:?xt=urn:btih:1234</link></item></channel></rss>""")
+    }
+
+    @Test
+    fun parsesNestedElementTextInsideTitle() {
+        val xml = """<rss><channel><item><title>Ubuntu <b>26.04</b> LTS</title><link>https://example.org/u.torrent</link></item></channel></rss>"""
+        val items = RssParser.parse(xml)
+        assertEquals(1, items.size)
+        assertEquals("Ubuntu 26.04 LTS", items[0].title)
+    }
 }

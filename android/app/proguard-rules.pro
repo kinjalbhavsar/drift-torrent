@@ -1,9 +1,10 @@
 # UniFFI + JNA keep rules
+-keepattributes RuntimeVisibleAnnotations
 -keep class com.sun.jna.** { *; }
 -keepclassmembers class * extends com.sun.jna.** { public *; }
 -keep interface com.sun.jna.** { *; }
--keep class dev.drift.torrent.core.** { *; }
--keepclassmembers class dev.drift.torrent.core.** { *; }
+-keep class uniffi.drift_core.** { *; }
+-keepclassmembers class uniffi.drift_core.** { *; }
 -keep class uniffi.** { *; }
 -keepclassmembers class uniffi.** { *; }
 -dontwarn com.sun.jna.**

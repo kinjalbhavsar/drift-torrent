@@ -2,23 +2,30 @@ pub mod bencode;
 pub mod crypto;
 pub mod dht;
 pub mod error;
+pub mod http_client;
 pub mod ip_filter;
+pub mod lsd;
 pub mod metainfo;
 pub mod picker;
+pub mod portmap;
 pub mod proxy;
 pub mod session;
 pub mod storage;
 pub mod streaming;
 pub mod tracker;
+pub mod utp;
+pub mod webseed;
 pub mod webui;
 pub mod wire;
 
 pub use crypto::EncryptionMode;
 pub use error::{DriftError, Result};
-pub use metainfo::{create_torrent, CreateTorrentOptions, FilePriority, MagnetLink, TorrentMeta};
+pub use metainfo::{
+    create_torrent, CreateTorrentOptions, FilePriority, MagnetLink, TorrentMeta, TorrentVersion,
+};
 pub use proxy::{ProxyConfig, ProxyKind};
 pub use session::{
-    PeerInfo, Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail,
+    EventLogEntry, PeerInfo, Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail,
     TorrentFileInfo, TorrentState, TorrentSummary, TrackerInfo,
 };
 pub use webui::{hash_password, verify_password, WebUiServer, WebUiSettings};

@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Drift</string>
+    <string name="notification_channel_transfers">Aktive Übertragungen</string>
+    <string name="notification_channel_transfers_desc">Fortschritt und Steuerung aktiver Torrent-Übertragungen</string>
+    <string name="notification_channel_alerts">Warnungen &amp; Automatisierung</string>
+    <string name="notification_channel_alerts_desc">Abgeschlossene Downloads, RSS-Treffer und VPN-Warnungen</string>
+    <string name="tab_transfers">Transfers</string>
+    <string name="tab_search">Suche</string>
+    <string name="tab_feeds">Automatisierung</string>
+    <string name="tab_remote">Fernzugriff</string>
+    <string name="tab_settings">Einstellungen</string>
+    <string name="action_pause_all">Alle pausieren</string>
+    <string name="action_resume_all">Alle fortsetzen</string>
+    <string name="action_stop">Stopp</string>
+    <string name="action_delete">Löschen</string>
+    <string name="alert_download_complete">Download abgeschlossen</string>
+    <string name="alert_vpn_disconnected">VPN getrennt — Übertragungen pausiert</string>
+    <string name="alert_transfer_error">Übertragungsfehler</string>
+    <string name="risky_file_warning">Dieser Dateityp kann ausführbaren Code enthalten. Nur öffnen, wenn die Quelle vertrauenswürdig ist.</string>
+    <string name="biometric_prompt_title">Drift entsperren</string>
+    <string name="biometric_prompt_subtitle">Authentifizieren Sie sich für den Zugriff auf Ihre Übertragungen</string>
+    <string name="biometric_locked_message">Drift ist gesperrt</string>
+    <string name="biometric_unlock_button">Entsperren</string>
+    <string name="action_back">Zurück</string>
+    <string name="no_file_picker_available">Auf diesem Gerät ist keine Dateiauswahl verfügbar</string>
+    <string name="player_load_subtitles">Untertitel laden</string>
+    <string name="player_pip">Bild-in-Bild</string>
+    <string name="no_magnet_found_in_shared_text">Kein Magnet-Link im geteilten Text gefunden</string>
+</resources>

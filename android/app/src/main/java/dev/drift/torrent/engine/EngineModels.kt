@@ -31,12 +31,33 @@ enum class TorrentStatus {
         }
 }
 
+enum class TorrentVersionModel(val label: String) {
+    V1("v1"),
+    V2("v2"),
+    HYBRID("Hybrid")
+}
+
 enum class FilePriorityModel(val code: Int, val label: String) {
     SKIP(0, "Skip"),
     LOW(1, "Low"),
     NORMAL(2, "Normal"),
     HIGH(3, "High")
 }
+
+@Immutable
+data class EventLogEntryUi(
+    val id: Long = 0L,
+    val timestampEpochSecs: Long,
+    val level: String,
+    val category: String,
+    val message: String
+)
+
+data class RemoteHttpResponseUi(
+    val status: Int,
+    val setCookies: List<String>,
+    val body: ByteArray
+)
 
 @Immutable
 data class TorrentSummaryUi(
@@ -56,6 +77,8 @@ data class TorrentSummaryUi(
     val ratio: Double,
     val isPrivate: Boolean,
     val sequential: Boolean,
+    val superSeeding: Boolean = false,
+    val version: TorrentVersionModel = TorrentVersionModel.V1,
     val saveDir: String,
     val errorMessage: String?,
     val addedAtEpochSecs: Long
@@ -105,6 +128,9 @@ data class ShareLimitsUi(
 data class TorrentDetailUi(
     val summary: TorrentSummaryUi,
     val magnetUri: String,
+    val infoHashV2: String? = null,
+    val version: TorrentVersionModel = TorrentVersionModel.V1,
+    val superSeeding: Boolean = false,
     val pieceLength: Long,
     val pieceCount: Int,
     val pieceStates: List<Byte>,
@@ -143,6 +169,7 @@ data class InspectedTorrentUi(
     val pieceLength: Long,
     val pieceCount: Int,
     val isPrivate: Boolean,
+    val version: TorrentVersionModel = TorrentVersionModel.V1,
     val files: List<TorrentFileUi>,
     val trackers: List<String>,
     val magnetUri: String
@@ -160,7 +187,9 @@ data class CreateTorrentResultUi(
 @Immutable
 data class WebUiStatusUi(
     val running: Boolean = false,
-    val port: Int = 0
+    val port: Int = 0,
+    val useTls: Boolean = false,
+    val certFingerprint: String? = null
 )
 
 /**
@@ -168,8 +197,10 @@ data class WebUiStatusUi(
  */
 interface EngineClient {
     fun snapshot(): SessionSnapshotUi
+    fun recentLogs(): List<EventLogEntryUi> = emptyList()
     fun torrentDetail(infoHash: String): TorrentDetailUi?
     fun addMagnet(magnetUri: String, saveDir: String?, sequential: Boolean, startImmediately: Boolean): String
+    fun addDirectPlayMagnet(magnetUri: String, ramMb: Int): String = addMagnet(magnetUri, null, true, true)
     fun addTorrentBytes(
         bytes: ByteArray,
         saveDir: String?,
@@ -177,6 +208,7 @@ interface EngineClient {
         sequential: Boolean,
         startImmediately: Boolean
     ): String
+    fun exportTorrentBytes(infoHash: String): ByteArray = ByteArray(0)
     fun inspectTorrentBytes(bytes: ByteArray): InspectedTorrentUi
     fun parseMagnet(uri: String): InspectedTorrentUi
     fun pause(infoHash: String)
@@ -184,17 +216,35 @@ interface EngineClient {
     fun pauseAll()
     fun resumeAll()
     fun remove(infoHash: String, deleteFiles: Boolean)
+    fun moveTorrentStorage(infoHash: String, newSaveDir: String) {}
     fun setSequential(infoHash: String, sequential: Boolean)
+    fun setSuperSeeding(infoHash: String, enabled: Boolean) {}
     fun setFilePriorities(infoHash: String, priorities: List<FilePriorityModel>)
     fun setTorrentLimits(infoHash: String, dlBps: Long, ulBps: Long)
     fun setShareLimits(infoHash: String, limits: ShareLimitsUi)
     fun addTracker(infoHash: String, url: String)
+    fun removeTracker(infoHash: String, url: String) {}
     fun forceReannounce(infoHash: String)
     fun recheck(infoHash: String)
     fun streamUrl(infoHash: String, fileIndex: Int): String
-    fun applySettings(settings: AppSettings, defaultSaveDir: String, stateDir: String)
+    fun createLanCastUrl(bindIp: String, infoHash: String, fileIndex: Int, ttlSecs: Long = 3600L): String =
+        streamUrl(infoHash, fileIndex)
+    fun fetchUrlGated(url: String, maxBytes: Long = 16L * 1024L * 1024L, blockPrivateIps: Boolean = true): ByteArray =
+        throw UnsupportedOperationException("fetchUrlGated not implemented")
+    fun applySettings(settings: AppSettings, defaultSaveDir: String, stateDir: String, overrideDlBps: Long? = null, overrideUlBps: Long? = null)
     fun setVpnBlocked(blocked: Boolean)
+    fun setLanDiscoveryBlocked(blocked: Boolean) {}
+    fun setConstraintPaused(paused: Boolean) {}
+    fun remoteHttpRequest(
+        url: String,
+        method: String,
+        headers: List<Pair<String, String>> = emptyList(),
+        body: ByteArray? = null,
+        pinnedCertSha256: String? = null,
+        maxBytes: Long = 4L * 1024L * 1024L
+    ): RemoteHttpResponseUi = throw UnsupportedOperationException("remoteHttpRequest not implemented")
     fun loadIpBlocklist(rulesText: String): Int
+    fun loadIpBlocklistFile(path: String): Int = 0
     fun createTorrent(
         sourcePath: String,
         outputPath: String,
@@ -202,10 +252,18 @@ interface EngineClient {
         trackers: List<String>,
         comment: String?,
         isPrivate: Boolean,
-        nameOverride: String?
+        nameOverride: String?,
+        version: TorrentVersionModel = TorrentVersionModel.V1
     ): CreateTorrentResultUi
     fun hashWebUiPassword(password: String): String
-    fun configureWebUi(enabled: Boolean, port: Int, username: String, passwordHash: String): WebUiStatusUi
+    fun configureWebUi(
+        enabled: Boolean,
+        bindAddr: String = "127.0.0.1",
+        port: Int,
+        username: String,
+        passwordHash: String,
+        useTls: Boolean = true
+    ): WebUiStatusUi
     fun webUiStatus(): WebUiStatusUi
     fun shutdown()
 }

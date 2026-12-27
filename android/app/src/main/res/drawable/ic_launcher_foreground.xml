@@ -6,8 +6,8 @@
     <!-- Downward geometric wave/chevron mark symbolizing fast peer streams -->
     <path
         android:fillColor="#4FD1C5"
-        android:pathData="M54,28 L54,64 L38,48 L32,54 L54,76 L76,54 L70,48 L54,64 Z" />
+        android:pathData="M49,28 H59 V54 L71,42 L78,49 L54,73 L30,49 L37,42 L49,54 Z" />
     <path
         android:fillColor="#81E6D9"
-        android:pathData="M34,76 L74,76 L74,82 L34,82 Z" />
+        android:pathData="M34,76 H74 V83 H34 Z" />
 </vector>

@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Drift</string>
+    <string name="notification_channel_transfers">Transferencias activas</string>
+    <string name="notification_channel_transfers_desc">Progreso y controles de transferencias torrent activas</string>
+    <string name="notification_channel_alerts">Alertas y automatización</string>
+    <string name="notification_channel_alerts_desc">Descargas completadas, coincidencias RSS y alertas VPN</string>
+    <string name="tab_transfers">Transferencias</string>
+    <string name="tab_search">Buscar</string>
+    <string name="tab_feeds">Automatización</string>
+    <string name="tab_remote">Remoto</string>
+    <string name="tab_settings">Ajustes</string>
+    <string name="action_pause_all">Pausar todo</string>
+    <string name="action_resume_all">Reanudar todo</string>
+    <string name="action_stop">Detener</string>
+    <string name="action_delete">Eliminar</string>
+    <string name="alert_download_complete">Descarga completada</string>
+    <string name="alert_vpn_disconnected">VPN desconectada — transferencias en pausa</string>
+    <string name="alert_transfer_error">Error de transferencia</string>
+    <string name="risky_file_warning">Este tipo de archivo puede contener código ejecutable. Ábrelo solo si confías en el origen.</string>
+    <string name="biometric_prompt_title">Desbloquear Drift</string>
+    <string name="biometric_prompt_subtitle">Autentícate para acceder a tus transferencias</string>
+    <string name="biometric_locked_message">Drift está bloqueado</string>
+    <string name="biometric_unlock_button">Desbloquear</string>
+    <string name="action_back">Atrás</string>
+    <string name="no_file_picker_available">No hay un selector de archivos disponible en este dispositivo</string>
+    <string name="player_load_subtitles">Cargar subtítulos</string>
+    <string name="player_pip">Imagen en imagen</string>
+    <string name="no_magnet_found_in_shared_text">No se encontró ningún enlace magnet en el texto compartido</string>
+</resources>

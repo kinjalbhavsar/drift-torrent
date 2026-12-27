@@ -9,13 +9,19 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface RssFeedDao {
     @Query("SELECT * FROM rss_feeds ORDER BY title ASC")
     fun observeAll(): Flow<List<RssFeedEntity>>
+
+    @Query("SELECT * FROM rss_feeds")
+    suspend fun getAll(): List<RssFeedEntity>
 
     @Query("SELECT * FROM rss_feeds WHERE enabled = 1")
     suspend fun getEnabled(): List<RssFeedEntity>
@@ -26,6 +32,9 @@ interface RssFeedDao {
     @Update
     suspend fun update(feed: RssFeedEntity)
 
+    @Query("UPDATE rss_feeds SET lastCheckedEpochMs = :checkedAt, lastError = :error WHERE id = :id")
+    suspend fun updateSyncStatus(id: Long, checkedAt: Long, error: String?)
+
     @Delete
     suspend fun delete(feed: RssFeedEntity)
 }
@@ -35,8 +44,11 @@ interface RssItemDao {
     @Query("SELECT * FROM rss_items ORDER BY publishedEpochMs DESC, id DESC LIMIT 100")
     fun observeRecent(): Flow<List<RssItemEntity>>
 
-    @Query("SELECT EXISTS(SELECT 1 FROM rss_items WHERE guid = :guid)")
-    suspend fun exists(guid: String): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM rss_items WHERE feedId = :feedId AND guid = :guid)")
+    suspend fun exists(feedId: Long, guid: String): Boolean
+
+    @Query("SELECT * FROM rss_items WHERE feedId = :feedId AND guid = :guid LIMIT 1")
+    suspend fun findByFeedAndGuid(feedId: Long, guid: String): RssItemEntity?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(item: RssItemEntity): Long
@@ -53,23 +65,67 @@ interface WatchedFolderDao {
     @Query("SELECT * FROM watched_folders ORDER BY label ASC")
     fun observeAll(): Flow<List<WatchedFolderEntity>>
 
+    @Query("SELECT * FROM watched_folders")
+    suspend fun getAll(): List<WatchedFolderEntity>
+
     @Query("SELECT * FROM watched_folders WHERE enabled = 1")
     suspend fun getEnabled(): List<WatchedFolderEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM watched_folders WHERE uriOrPath = :uriOrPath LIMIT 1")
+    suspend fun findByUri(uriOrPath: String): WatchedFolderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(folder: WatchedFolderEntity): Long
 
     @Update
     suspend fun update(folder: WatchedFolderEntity)
+
+    @Query("UPDATE watched_folders SET lastScannedEpochMs = :scannedAt WHERE id = :id")
+    suspend fun updateLastScanned(id: Long, scannedAt: Long)
+
+    @Transaction
+    suspend fun upsertPreservingId(folder: WatchedFolderEntity): Long {
+        val existing = findByUri(folder.uriOrPath)
+        return if (existing != null) {
+            update(folder.copy(id = existing.id))
+            existing.id
+        } else {
+            insert(folder)
+        }
+    }
 
     @Delete
     suspend fun delete(folder: WatchedFolderEntity)
 }
 
 @Dao
+interface WatchedImportedDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM watched_imported WHERE folderId = :folderId AND fingerprint = :fp)")
+    suspend fun exists(folderId: Long, fp: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(entity: WatchedImportedEntity)
+
+    @Query("DELETE FROM watched_imported WHERE folderId = :folderId")
+    suspend fun deleteForFolder(folderId: Long)
+}
+
+@Dao
+interface ExportedTorrentDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM exported_torrents WHERE infoHash = :infoHash AND treeUri = :treeUri)")
+    suspend fun exists(infoHash: String, treeUri: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: ExportedTorrentEntity)
+}
+
+@Dao
 interface TorrentTagDao {
     @Query("SELECT * FROM torrent_tags")
     fun observeAll(): Flow<List<TorrentTagEntity>>
+
+    @Query("SELECT * FROM torrent_tags")
+    suspend fun getAll(): List<TorrentTagEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(entity: TorrentTagEntity)
@@ -80,7 +136,7 @@ interface TorrentTagDao {
 
 @Dao
 interface TransferLogDao {
-    @Query("SELECT * FROM transfer_logs ORDER BY timestampEpochMs DESC LIMIT 200")
+    @Query("SELECT * FROM transfer_logs ORDER BY timestampEpochMs DESC, id DESC LIMIT 200")
     fun observeRecent(): Flow<List<TransferLogEntity>>
 
     @Insert
@@ -88,6 +144,45 @@ interface TransferLogDao {
 
     @Query("DELETE FROM transfer_logs WHERE id NOT IN (SELECT id FROM transfer_logs ORDER BY id DESC LIMIT 200)")
     suspend fun trim()
+
+    @Query("DELETE FROM transfer_logs")
+    suspend fun clear()
+}
+
+@Dao
+interface SearchIndexerDao {
+    @Query("SELECT * FROM search_indexers ORDER BY name ASC")
+    fun observeAll(): Flow<List<SearchIndexerEntity>>
+
+    @Query("SELECT * FROM search_indexers WHERE enabled = 1 ORDER BY name ASC")
+    suspend fun getEnabled(): List<SearchIndexerEntity>
+
+    @Query("SELECT * FROM search_indexers")
+    suspend fun getAll(): List<SearchIndexerEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(indexer: SearchIndexerEntity): Long
+
+    @Update
+    suspend fun update(indexer: SearchIndexerEntity)
+
+    @Delete
+    suspend fun delete(indexer: SearchIndexerEntity)
+}
+
+@Dao
+interface RemoteProfileDao {
+    @Query("SELECT * FROM remote_profiles ORDER BY name ASC")
+    fun observeAll(): Flow<List<RemoteProfileEntity>>
+
+    @Query("SELECT * FROM remote_profiles")
+    suspend fun getAll(): List<RemoteProfileEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(profile: RemoteProfileEntity): Long
+
+    @Delete
+    suspend fun delete(profile: RemoteProfileEntity)
 }
 
 @Database(
@@ -95,20 +190,108 @@ interface TransferLogDao {
         RssFeedEntity::class,
         RssItemEntity::class,
         WatchedFolderEntity::class,
+        WatchedImportedEntity::class,
+        ExportedTorrentEntity::class,
         TorrentTagEntity::class,
-        TransferLogEntity::class
+        TransferLogEntity::class,
+        SearchIndexerEntity::class,
+        RemoteProfileEntity::class
     ],
-    version = 1,
-    exportSchema = false
+    version = 2,
+    exportSchema = true
 )
 abstract class DriftDatabase : RoomDatabase() {
     abstract fun rssFeedDao(): RssFeedDao
     abstract fun rssItemDao(): RssItemDao
     abstract fun watchedFolderDao(): WatchedFolderDao
+    abstract fun watchedImportedDao(): WatchedImportedDao
+    abstract fun exportedTorrentDao(): ExportedTorrentDao
     abstract fun torrentTagDao(): TorrentTagDao
     abstract fun transferLogDao(): TransferLogDao
+    abstract fun searchIndexerDao(): SearchIndexerDao
+    abstract fun remoteProfileDao(): RemoteProfileDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `rss_items_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `feedId` INTEGER NOT NULL,
+                        `guid` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `link` TEXT NOT NULL,
+                        `publishedEpochMs` INTEGER NOT NULL,
+                        `matched` INTEGER NOT NULL,
+                        `downloaded` INTEGER NOT NULL,
+                        FOREIGN KEY(`feedId`) REFERENCES `rss_feeds`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `rss_items_new` (`id`, `feedId`, `guid`, `title`, `link`, `publishedEpochMs`, `matched`, `downloaded`)
+                    SELECT `id`, `feedId`, `guid`, `title`, `link`, `publishedEpochMs`, `matched`, `downloaded`
+                    FROM `rss_items`
+                    WHERE `feedId` IN (SELECT `id` FROM `rss_feeds`)
+                      AND `id` IN (SELECT MIN(`id`) FROM `rss_items` GROUP BY `feedId`, `guid`)
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `rss_items`")
+                db.execSQL("ALTER TABLE `rss_items_new` RENAME TO `rss_items`")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_rss_items_feedId_guid` ON `rss_items` (`feedId`, `guid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_rss_items_feedId` ON `rss_items` (`feedId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `watched_imported` (
+                        `folderId` INTEGER NOT NULL,
+                        `fingerprint` TEXT NOT NULL,
+                        `importedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`folderId`, `fingerprint`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `exported_torrents` (
+                        `infoHash` TEXT NOT NULL,
+                        `exportedAtEpochMs` INTEGER NOT NULL,
+                        `treeUri` TEXT NOT NULL,
+                        PRIMARY KEY(`infoHash`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `search_indexers` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `apiKeyEnc` TEXT NOT NULL,
+                        `enabled` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_search_indexers_baseUrl` ON `search_indexers` (`baseUrl`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `remote_profiles` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `username` TEXT NOT NULL,
+                        `passwordEnc` TEXT NOT NULL,
+                        `apiFlavor` TEXT NOT NULL,
+                        `pinnedCertSha256` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: DriftDatabase? = null
 
@@ -118,7 +301,10 @@ abstract class DriftDatabase : RoomDatabase() {
                     context.applicationContext,
                     DriftDatabase::class.java,
                     "drift.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }
