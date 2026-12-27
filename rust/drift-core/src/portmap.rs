@@ -202,32 +202,68 @@ async fn upnp_discover_and_map(
     sock.send_to(msg.as_bytes(), dest).await?;
 
     let mut buf = [0u8; 2048];
-    let (n, resp_addr) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| DriftError::Network("UPnP SSDP timeout".into()))??;
-    let IpAddr::V4(responder_ip) = resp_addr.ip() else {
-        return Err(DriftError::Network("UPnP non-IPv4 SSDP responder ignored".into()));
-    };
-    if !responder_ip.is_private() {
-        return Err(DriftError::Network(
-            "UPnP SSDP responder is not RFC1918 LAN IP (SSRF protection)".into(),
-        ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut last_err: Option<DriftError> = None;
+    let mut selected: Option<(Ipv4Addr, String, String, Ipv4Addr)> = None;
+    for _ in 0..8 {
+        if gate.is_lan_discovery_blocked() {
+            return Err(DriftError::Network("UPnP blocked by VPN/proxy gate".into()));
+        }
+        let Ok(res) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        let (n, resp_addr) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+        let IpAddr::V4(responder_ip) = resp_addr.ip() else {
+            last_err = Some(DriftError::Network("UPnP non-IPv4 SSDP responder ignored".into()));
+            continue;
+        };
+        if !responder_ip.is_private() {
+            last_err = Some(DriftError::Network(
+                "UPnP SSDP responder is not RFC1918 LAN IP (SSRF protection)".into(),
+            ));
+            continue;
+        }
+        let ssdp_resp = String::from_utf8_lossy(&buf[..n]);
+        let Some(location) = parse_ssdp_location(&ssdp_resp) else {
+            last_err = Some(DriftError::Network("UPnP SSDP missing LOCATION".into()));
+            continue;
+        };
+        let (xml, client_ip) =
+            match lan_http_request(&location, responder_ip, "GET", None, None, gate).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+        let Some((control_rel, service_type)) = parse_upnp_control_url(&xml) else {
+            last_err = Some(DriftError::Network("UPnP WANIPConnection service not found".into()));
+            continue;
+        };
+        let control_url = match Url::parse(&location).and_then(|base| base.join(&control_rel)) {
+            Ok(u) => u.to_string(),
+            Err(e) => {
+                last_err = Some(DriftError::Network(e.to_string()));
+                continue;
+            }
+        };
+        if client_ip.is_unspecified() || client_ip.is_loopback() {
+            last_err = Some(DriftError::Network(
+                "could not determine LAN client IP for UPnP".into(),
+            ));
+            continue;
+        }
+        selected = Some((responder_ip, control_url, service_type, client_ip));
+        break;
     }
-    let ssdp_resp = String::from_utf8_lossy(&buf[..n]);
-    let location = parse_ssdp_location(&ssdp_resp)
-        .ok_or_else(|| DriftError::Network("UPnP SSDP missing LOCATION".into()))?;
-    let (xml, client_ip) = lan_http_request(&location, responder_ip, "GET", None, None, gate).await?;
-    let (control_rel, service_type) = parse_upnp_control_url(&xml)
-        .ok_or_else(|| DriftError::Network("UPnP WANIPConnection service not found".into()))?;
-    let base = Url::parse(&location).map_err(|e| DriftError::Network(e.to_string()))?;
-    let control_url = base
-        .join(&control_rel)
-        .map_err(|e| DriftError::Network(e.to_string()))?
-        .to_string();
-
-    if client_ip.is_unspecified() || client_ip.is_loopback() {
-        return Err(DriftError::Network("could not determine LAN client IP for UPnP".into()));
-    }
+    let (responder_ip, control_url, service_type, client_ip) =
+        selected.ok_or_else(|| last_err.unwrap_or_else(|| DriftError::Network("UPnP SSDP timeout".into())))?;
     let soap = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:AddPortMapping xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{client_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Drift</NewPortMappingDescription><NewLeaseDuration>{lifetime_secs}</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"#
     );

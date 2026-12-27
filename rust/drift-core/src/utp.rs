@@ -168,7 +168,7 @@ impl LedbatController {
 
 struct ConnSlot {
     tx: mpsc::Sender<UtpPacket>,
-    created_at: Instant,
+    last_activity: Instant,
 }
 
 /// Shared UDP µTP endpoint demultiplexing connections by `(remote_addr, recv_conn_id)`.
@@ -219,8 +219,11 @@ impl UtpEndpoint {
                         };
                         let existing_tx = conns
                             .lock()
-                            .get(&(src, pkt.connection_id))
-                            .map(|c| c.tx.clone());
+                            .get_mut(&(src, pkt.connection_id))
+                            .map(|c| {
+                                c.last_activity = Instant::now();
+                                c.tx.clone()
+                            });
                         if let Some(tx) = existing_tx {
                             let _ = tx.try_send(pkt);
                         } else if pkt.packet_type == ST_SYN {
@@ -231,7 +234,7 @@ impl UtpEndpoint {
                                 {
                                     let mut map = conns.lock();
                                     let now = Instant::now();
-                                    map.retain(|_, s| !s.tx.is_closed() && now.duration_since(s.created_at) < Duration::from_secs(600));
+                                    map.retain(|_, s| !s.tx.is_closed() && now.duration_since(s.last_activity) < Duration::from_secs(600));
                                     let per_ip = map.keys().filter(|(a, _)| a.ip() == src.ip()).count();
                                     if map.len() >= MAX_UTP_CONNS
                                         || per_ip >= MAX_UTP_CONNS_PER_IP
@@ -239,7 +242,7 @@ impl UtpEndpoint {
                                     {
                                         continue;
                                     }
-                                    map.insert((src, recv_id), ConnSlot { tx, created_at: now });
+                                    map.insert((src, recv_id), ConnSlot { tx, last_activity: now });
                                 }
                                 let conn = UtpConnection::new(
                                     ep_arc.clone(),
@@ -288,7 +291,7 @@ impl UtpEndpoint {
             if map.len() >= MAX_UTP_CONNS {
                 return Err(DriftError::Network("uTP connection table full".into()));
             }
-            map.insert((addr, recv_id), ConnSlot { tx, created_at: Instant::now() });
+            map.insert((addr, recv_id), ConnSlot { tx, last_activity: Instant::now() });
         }
 
         let syn = UtpPacket {

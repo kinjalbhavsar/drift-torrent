@@ -147,7 +147,7 @@ class DriftEngineRepository(
                     val ready = runCatching { engineDeferred.getCompleted() }.getOrNull() ?: return@start
                     scope.launch {
                         stateSyncMutex.withLock {
-                            enforceConstraintsLocked(ready, latestSettings, net)
+                            enforceConstraintsLocked(ready, latestSettings, _networkState.value)
                         }
                         if (_webUiStatus.value.running && latestSettings.webUiBindLanOnly &&
                             latestSettings.webUiPasswordHash.isNotBlank()

@@ -423,8 +423,13 @@ impl DhtHandle {
         self.inner.lock().table.len()
     }
 
+    fn dht_proxy_blocked(gate: &NetworkGate) -> bool {
+        let p = gate.proxy_config();
+        p.blocks_direct_peers() || p.is_active_for_trackers()
+    }
+
     pub async fn bootstrap(&self, nodes: &[String]) {
-        if self.gate.is_vpn_blocked() || self.gate.proxy_config().is_active_for_trackers() {
+        if self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
             return;
         }
         let target = self.current_node_id();
@@ -469,7 +474,7 @@ impl DhtHandle {
 
     /// Iterative Kademlia `get_peers` lookup (alpha = 3, up to `MAX_LOOKUP_ROUNDS`).
     pub async fn get_peers(&self, info_hash: InfoHash, announce_after: bool) {
-        if self.gate.is_vpn_blocked() || self.gate.proxy_config().is_active_for_trackers() {
+        if self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
             return;
         }
         let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel();
@@ -487,7 +492,7 @@ impl DhtHandle {
         for _round in 0..MAX_LOOKUP_ROUNDS {
             if *self.stop_tx.borrow()
                 || self.gate.is_vpn_blocked()
-                || self.gate.proxy_config().is_active_for_trackers()
+                || Self::dht_proxy_blocked(&self.gate)
             {
                 break;
             }
@@ -718,7 +723,7 @@ async fn run_recv_loop(
                 };
                 if gate.is_vpn_blocked()
                     || gate.is_ip_blocked(src.ip())
-                    || gate.proxy_config().is_active_for_trackers()
+                    || DhtHandle::dht_proxy_blocked(&gate)
                 {
                     continue;
                 }

@@ -596,7 +596,7 @@ class DriftViewModel(
     fun runSearch(query: String) {
         if (query.isBlank()) return
         searchJob?.cancel()
-        searchJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             _isSearching.value = true
             try {
                 val results = withContext(ioDispatcher) {
@@ -607,12 +607,18 @@ class DriftViewModel(
                     }
                     all.sortedByDescending { it.seeders }
                 }
-                _searchResults.value = results
-                if (results.isEmpty()) _messages.tryEmit("No results (check configured indexers)")
+                if (kotlin.coroutines.coroutineContext[Job] === searchJob) {
+                    _searchResults.value = results
+                    if (results.isEmpty()) _messages.tryEmit("No results (check configured indexers)")
+                }
             } finally {
-                _isSearching.value = false
+                if (kotlin.coroutines.coroutineContext[Job] === searchJob) {
+                    _isSearching.value = false
+                }
             }
         }
+        searchJob = job
+        job.start()
     }
 
     fun addSearchIndexer(name: String, baseUrl: String, kind: String, apiKey: String) {
@@ -681,20 +687,26 @@ class DriftViewModel(
         _activeRemoteProfileId.value = profile.id
         remoteRefreshJob?.cancel()
         _isLoadingRemote.value = true
-        remoteRefreshJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val res = withContext(ioDispatcher) { RemoteClient.listTorrents(engine, profile) }
-                if (_activeRemoteProfileId.value == profile.id) {
+                if (kotlin.coroutines.coroutineContext[Job] === remoteRefreshJob &&
+                    _activeRemoteProfileId.value == profile.id
+                ) {
                     res.onSuccess {
                         _remoteTorrents.value = it
                     }.onFailure { _messages.tryEmit(it.message ?: "Remote connection failed") }
                 }
             } finally {
-                if (_activeRemoteProfileId.value == profile.id) {
+                if (kotlin.coroutines.coroutineContext[Job] === remoteRefreshJob &&
+                    _activeRemoteProfileId.value == profile.id
+                ) {
                     _isLoadingRemote.value = false
                 }
             }
         }
+        remoteRefreshJob = job
+        job.start()
     }
 
     fun performRemoteAction(profile: RemoteProfileEntity, hash: String, action: String) {
