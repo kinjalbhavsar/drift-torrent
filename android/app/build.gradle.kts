@@ -51,8 +51,12 @@ android {
         create("release") {
             val ksPath = System.getenv("DRIFT_KEYSTORE_PATH")
                 ?: keystoreProps.getProperty("storeFile")
-            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
-                storeFile = file(ksPath)
+            val ksFile = ksPath?.takeIf { it.isNotBlank() }?.let { path ->
+                val direct = file(path)
+                if (direct.exists()) direct else rootProject.file(path)
+            }
+            if (ksFile != null && ksFile.exists()) {
+                storeFile = ksFile
                 storePassword = System.getenv("DRIFT_KEYSTORE_PASSWORD")
                     ?: keystoreProps.getProperty("storePassword")
                 keyAlias = System.getenv("DRIFT_KEY_ALIAS")

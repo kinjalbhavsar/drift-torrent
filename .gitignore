@@ -16,6 +16,11 @@ android/.idea/
 *.aab
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pem
+keystore.properties
+android/keystore.properties
 
 # Generated native artifacts & UniFFI bindings (rebuilt by scripts/build-rust-android.sh)
 android/app/src/main/jniLibs/
