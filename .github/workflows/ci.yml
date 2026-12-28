@@ -14,7 +14,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -30,22 +30,30 @@ jobs:
     name: Android Cross-Compile, Build, Tests & 16 KB Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Install Android NDK & cargo-ndk
+      - name: Configure Android SDK, NDK & cargo-ndk
         run: |
-          sdkmanager "ndk;27.2.12479018"
-          cargo install cargo-ndk --version 3.5.4 --locked
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [[ -z "${SDKMANAGER}" || ! -x "${SDKMANAGER}" ]]; then
+            echo "ERROR: sdkmanager not found under ${SDK_ROOT}/cmdline-tools"
+            exit 1
+          fi
+          echo "Using SDK_ROOT=${SDK_ROOT}, SDKMANAGER=${SDKMANAGER}"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install "platforms;android-36" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "${GITHUB_ENV}"
+          cargo install cargo-ndk --version 4.1.2 --locked
       - name: Cross-compile Rust libraries & UniFFI bindings
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: ./scripts/build-rust-android.sh
       - name: Run Gradle unit tests, builds & lint
         working-directory: android
