@@ -283,16 +283,16 @@ impl Drop for LoginGuard {
 }
 
 struct IpConnGuard {
-    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
+    map: Arc<Mutex<HashMap<LockoutKey, usize>>>,
+    key: LockoutKey,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
         let mut m = self.map.lock();
-        if let Some(c) = m.get_mut(&self.ip) {
+        if let Some(c) = m.get_mut(&self.key) {
             if *c <= 1 {
-                m.remove(&self.ip);
+                m.remove(&self.key);
             } else {
                 *c -= 1;
             }
@@ -336,7 +336,8 @@ impl WebUiServer {
         let bound_port = listener.local_addr()?.port();
         let auth = Arc::new(Mutex::new(AuthState::new()));
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
-        let conns_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let conns_per_ip: Arc<Mutex<HashMap<LockoutKey, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let login_sem = Arc::new(tokio::sync::Semaphore::new(4));
         let (tx, mut rx) = oneshot::channel::<()>();
         let bound_ip = settings.bind_addr.clone();
@@ -356,9 +357,10 @@ impl WebUiServer {
                             continue;
                         };
                         let ip = peer_addr.ip();
+                        let lk = lockout_key(ip);
                         let ip_ok = {
                             let mut m = conns_per_ip.lock();
-                            let c = m.entry(ip).or_insert(0);
+                            let c = m.entry(lk).or_insert(0);
                             if *c >= MAX_CONNS_PER_IP {
                                 false
                             } else {
@@ -371,7 +373,7 @@ impl WebUiServer {
                             drop(tcp);
                             continue;
                         }
-                        let ip_guard = IpConnGuard { map: conns_per_ip.clone(), ip };
+                        let ip_guard = IpConnGuard { map: conns_per_ip.clone(), key: lk };
                         let sess = session.clone();
                         let auth_c = auth.clone();
                         let login_c = login_sem.clone();
@@ -818,17 +820,11 @@ async fn handle_http(
         return stream.write_all(resp.as_bytes()).await;
     }
 
-    // Native login & qBittorrent v2 login (lockout & semaphore checked BEFORE reading body).
+    // Native login & qBittorrent v2 login: check lockout & read <= 4 KiB body (5s deadline) BEFORE
+    // acquiring global login_sem so idle connections cannot starve legitimate logins.
     if method == "POST" && (path == "/api/login" || path == "/api/v2/auth/login") {
-        let Ok(_login_permit) = login_sem.clone().try_acquire_owned() else {
-            return send_json(
-                &mut *stream,
-                "429 Too Many Requests",
-                r#"{"error":"login busy; retry shortly"}"#,
-            )
-            .await;
-        };
-        if !auth.lock().try_begin_login(client_ip) {
+        let lk = lockout_key(client_ip);
+        if auth.lock().is_locked(lk) {
             return send_json(
                 &mut *stream,
                 "429 Too Many Requests",
@@ -836,11 +832,18 @@ async fn handle_http(
             )
             .await;
         }
-        let _login_guard = LoginGuard {
-            auth: auth.clone(),
-            ip: client_ip,
-        };
-        let Some(body) = read_body_capped(&mut *stream, initial_body, content_len, 4 * 1024, &mut tmp).await? else {
+        let body_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_body_capped(&mut *stream, initial_body, content_len, 4 * 1024, &mut tmp),
+        )
+        .await;
+        let Some(body) = (match body_res {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return send_json(&mut *stream, "408 Request Timeout", r#"{"error":"login body timeout"}"#).await;
+            }
+        }) else {
             return send_json(&mut *stream, "413 Payload Too Large", r#"{"error":"login body too large"}"#).await;
         };
         let is_qbt = path.starts_with("/api/v2/");
@@ -860,6 +863,26 @@ async fn handle_http(
                 return send_json(&mut *stream, "400 Bad Request", r#"{"error":"invalid JSON"}"#).await;
             };
             (creds.username, creds.password)
+        };
+        let Ok(_login_permit) = login_sem.clone().try_acquire_owned() else {
+            return send_json(
+                &mut *stream,
+                "429 Too Many Requests",
+                r#"{"error":"login busy; retry shortly"}"#,
+            )
+            .await;
+        };
+        if !auth.lock().try_begin_login(client_ip) {
+            return send_json(
+                &mut *stream,
+                "429 Too Many Requests",
+                r#"{"error":"too many failed logins; locked out for 5 minutes"}"#,
+            )
+            .await;
+        }
+        let _login_guard = LoginGuard {
+            auth: auth.clone(),
+            ip: client_ip,
         };
         let expected_user = cfg.username.clone();
         let stored_hash = cfg.password_hash.clone();
@@ -1101,6 +1124,7 @@ async fn handle_qbt_v2(
                         TorrentState::Seeding => "uploading",
                         TorrentState::Completed => "stalledUP",
                         TorrentState::Paused => "pausedDL",
+                        TorrentState::ConstraintPaused => "pausedDL",
                         TorrentState::Queued => "queuedDL",
                         TorrentState::Checking => "checkingDL",
                         TorrentState::FetchingMetadata => "metaDL",
@@ -1131,7 +1155,7 @@ async fn handle_qbt_v2(
             let mut added = 0u32;
             if content_type.to_ascii_lowercase().contains("multipart/form-data") {
                 if let Some(boundary) = extract_boundary(content_type) {
-                    let parts = parse_multipart(body, &boundary);
+                    let parts = parse_multipart(body, &boundary, MAX_QBT_ADD_ITEMS);
                     let req_save = parts
                         .iter()
                         .find(|(n, _, _)| n == "savepath")
@@ -1284,11 +1308,14 @@ fn extract_boundary(content_type: &str) -> Option<String> {
     None
 }
 
-fn parse_multipart(body: &[u8], boundary: &str) -> Vec<(String, String, Vec<u8>)> {
+fn parse_multipart(body: &[u8], boundary: &str, max_parts: usize) -> Vec<(String, String, Vec<u8>)> {
     let delim = format!("--{boundary}").into_bytes();
     let mut out = Vec::new();
     let mut pos = 0;
-    while let Some(rel) = find_subslice(&body[pos..], &delim) {
+    while out.len() < max_parts {
+        let Some(rel) = find_subslice(&body[pos..], &delim) else {
+            break;
+        };
         let start = pos + rel + delim.len();
         if start + 2 <= body.len() && &body[start..start + 2] == b"--" {
             break;
@@ -1556,7 +1583,9 @@ mod tests {
         );
 
         // Empty multipart part must not panic.
-        assert!(parse_multipart(b"--B\r\n--B--", "B").is_empty());
+        assert!(parse_multipart(b"--B\r\n--B--", "B", MAX_QBT_ADD_ITEMS).is_empty());
+        let multi = b"--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n--B\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--B--";
+        assert_eq!(parse_multipart(multi, "B", 2).len(), 2);
 
         let tmp = tempfile::tempdir().unwrap();
         assert!(resolve_jailed_save_dir(tmp.path(), Some("../escape")).is_err());

@@ -41,8 +41,12 @@ const MAX_INCOMING_PEERS: usize = 200;
 const MAX_INCOMING_PER_IP: usize = 4;
 const MAX_PEERS_PER_IP_TORRENT: usize = 2;
 const MAX_KNOWN_PEERS: usize = 500;
+const MAX_TRACKER_PEERS: usize = 512;
 const MAX_PEX_PEERS: usize = 200;
 const MAX_KNOWN_PEERS_PER_IP: usize = 4;
+const MAX_META_ASSEMBLY_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_META_ASSEMBLY_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
+static GLOBAL_META_ASSEMBLY_BYTES: AtomicUsize = AtomicUsize::new(0);
 const PEER_IDLE_TIMEOUT_SECS: u64 = 120;
 const MAX_PENDING_BITFIELD_BYTES: usize = 256 * 1024;
 const PIPELINE_DEPTH: usize = 16;
@@ -59,6 +63,7 @@ pub enum TorrentState {
     Seeding,
     Completed,
     Paused,
+    ConstraintPaused,
     BlockedByVpn,
     Error,
 }
@@ -173,6 +178,7 @@ pub struct TorrentSummary {
     pub info_hash: String,
     pub name: String,
     pub state: TorrentState,
+    pub user_paused: bool,
     pub progress: f32,
     pub total_bytes: u64,
     pub completed_bytes: u64,
@@ -341,15 +347,50 @@ struct MetadataAssembly {
     total_size: usize,
     piece_count: usize,
     received: Vec<Option<Vec<u8>>>,
+    requested_pieces: HashSet<u32>,
+    torrent_bytes: Arc<AtomicUsize>,
+    reserved_bytes: usize,
 }
 
 impl MetadataAssembly {
-    fn new(total_size: usize) -> Self {
+    fn try_new(total_size: usize, torrent_bytes: Arc<AtomicUsize>) -> Option<Self> {
+        if total_size == 0 || total_size > MAX_META_ASSEMBLY_TORRENT_BYTES {
+            return None;
+        }
+        let try_reserve = |counter: &AtomicUsize, cap: usize| -> bool {
+            let mut cur = counter.load(Ordering::Acquire);
+            loop {
+                let Some(next) = cur.checked_add(total_size).filter(|&n| n <= cap) else {
+                    return false;
+                };
+                match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        if !try_reserve(&torrent_bytes, MAX_META_ASSEMBLY_TORRENT_BYTES) {
+            return None;
+        }
+        if !try_reserve(&GLOBAL_META_ASSEMBLY_BYTES, MAX_META_ASSEMBLY_GLOBAL_BYTES) {
+            torrent_bytes.fetch_sub(total_size, Ordering::Release);
+            return None;
+        }
         let piece_count = total_size.div_ceil(METADATA_PIECE_SIZE);
-        Self {
+        Some(Self {
             total_size,
             piece_count,
             received: vec![None; piece_count],
+            requested_pieces: HashSet::new(),
+            torrent_bytes,
+            reserved_bytes: total_size,
+        })
+    }
+
+    fn mark_requested(&mut self, piece: u32) {
+        if (piece as usize) < self.piece_count {
+            self.requested_pieces.insert(piece);
         }
     }
 
@@ -362,6 +403,9 @@ impl MetadataAssembly {
 
     fn insert(&mut self, piece: usize, data: Vec<u8>) -> Option<Vec<u8>> {
         if piece >= self.piece_count {
+            return None;
+        }
+        if !self.requested_pieces.remove(&(piece as u32)) {
             return None;
         }
         let expected_len = if piece + 1 < self.piece_count {
@@ -388,6 +432,17 @@ impl MetadataAssembly {
             }
         }
         None
+    }
+}
+
+impl Drop for MetadataAssembly {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            self.torrent_bytes
+                .fetch_sub(self.reserved_bytes, Ordering::Release);
+            GLOBAL_META_ASSEMBLY_BYTES.fetch_sub(self.reserved_bytes, Ordering::Release);
+            self.reserved_bytes = 0;
+        }
     }
 }
 
@@ -449,6 +504,7 @@ struct TorrentEntry {
     resume_seq: Arc<AtomicU64>,
     resume_written_seq: Arc<AtomicU64>,
     meta_sidecar_saved: AtomicBool,
+    meta_assembly_bytes: Arc<AtomicUsize>,
     ram_commit_lock: Mutex<()>,
     stop_tx: watch::Sender<bool>,
 }
@@ -465,11 +521,14 @@ impl TorrentEntry {
         if self.checking.load(Ordering::Relaxed) {
             return TorrentState::Checking;
         }
-        if self.paused.load(Ordering::Relaxed) || constraint_paused {
+        if self.paused.load(Ordering::Relaxed) {
             return TorrentState::Paused;
         }
         if vpn_blocked {
             return TorrentState::BlockedByVpn;
+        }
+        if constraint_paused {
+            return TorrentState::ConstraintPaused;
         }
         if self.queued.load(Ordering::Relaxed) {
             return TorrentState::Queued;
@@ -539,6 +598,7 @@ impl TorrentEntry {
         // mutex/rwlock guards ever overlap (prevents ABBA deadlock with on_tick).
         let name = self.display_name.read().clone();
         let state = self.current_state(vpn_blocked, constraint_paused);
+        let user_paused = self.paused.load(Ordering::Relaxed);
         let connected_peers = self.active_peers.lock().len() as u32;
         let known_peers = self.known_peers.lock().len() as u32;
         let save_dir = self.save_dir.read().to_string_lossy().to_string();
@@ -547,6 +607,7 @@ impl TorrentEntry {
             info_hash: self.info_hash_hex.clone(),
             name,
             state,
+            user_paused,
             progress,
             total_bytes,
             completed_bytes,
@@ -566,6 +627,27 @@ impl TorrentEntry {
             error_message,
             added_at_epoch_secs: self.added_at_epoch_secs,
         }
+    }
+
+    fn add_tracker_peer(&self, addr: SocketAddr) {
+        if self.is_banned(addr.ip()) {
+            return;
+        }
+        let mut tp = self.tracker_peers.lock();
+        if tp.contains(&addr) {
+            return;
+        }
+        if tp.len() >= MAX_TRACKER_PEERS {
+            let active = self.active_peers.lock();
+            let evict = tp.iter().copied().find(|a| !active.contains_key(a));
+            drop(active);
+            if let Some(old) = evict {
+                tp.remove(&old);
+            } else {
+                return;
+            }
+        }
+        tp.insert(addr);
     }
 
     fn mark_resume_dirty(&self) {
@@ -789,8 +871,30 @@ pub struct Session {
     global_dl_total: AtomicU64,
     global_ul_total: AtomicU64,
     constraint_paused: AtomicBool,
+    blocklist_failed: AtomicBool,
+    blocklist_error: Mutex<Option<String>>,
     shutdown: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+}
+
+fn read_ip_filter_file(path: &std::path::Path) -> Result<IpFilter> {
+    use std::io::Read;
+    const MAX_IP_FILTER_FILE_BYTES: usize = 64 * 1024 * 1024;
+    let file = fs::File::open(path).map_err(|e| {
+        DriftError::InvalidArgument(format!("failed to open IP blocklist '{}': {e}", path.display()))
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IP_FILTER_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            DriftError::InvalidArgument(format!("failed to read IP blocklist '{}': {e}", path.display()))
+        })?;
+    if bytes.len() > MAX_IP_FILTER_FILE_BYTES {
+        return Err(DriftError::InvalidArgument(
+            "IP blocklist exceeds 64 MiB limit".into(),
+        ));
+    }
+    IpFilter::from_rules_bytes_checked(&bytes)
 }
 
 impl Session {
@@ -804,12 +908,16 @@ impl Session {
         gate.set_vpn_blocked(config.initial_vpn_blocked);
         gate.set_lan_discovery_blocked(config.initial_lan_discovery_blocked);
         gate.set_proxy(config.initial_proxy.clone());
+        let mut init_blocklist_err: Option<String> = None;
         if let Some(ref p) = config.initial_ip_filter_path {
-            let bytes = fs::read(p).map_err(|e| {
-                DriftError::InvalidArgument(format!("failed to read IP blocklist '{}': {e}", p.display()))
-            })?;
-            let filter = IpFilter::from_rules_bytes_checked(&bytes)?;
-            gate.set_ip_filter(filter);
+            match read_ip_filter_file(p) {
+                Ok(filter) => gate.set_ip_filter(filter),
+                Err(e) => {
+                    // Fail closed so the engine still boots and lets the user clear or re-import the blocklist.
+                    gate.set_ip_filter(IpFilter::block_all());
+                    init_blocklist_err = Some(e.to_string());
+                }
+            }
         }
 
         let streaming = StreamingServer::start().await?;
@@ -849,12 +957,21 @@ impl Session {
             global_dl_total: AtomicU64::new(0),
             global_ul_total: AtomicU64::new(0),
             constraint_paused: AtomicBool::new(false),
+            blocklist_failed: AtomicBool::new(init_blocklist_err.is_some()),
+            blocklist_error: Mutex::new(init_blocklist_err.clone()),
             shutdown: AtomicBool::new(false),
             shutdown_tx,
         });
 
         let _ = fs::create_dir_all(config.state_dir.join("parts"));
 
+        if let Some(ref err) = init_blocklist_err {
+            session.log(
+                "ERROR",
+                "filter",
+                &format!("Startup IP blocklist failed (blocking all peers until cleared/re-imported): {err}"),
+            );
+        }
         session.log("INFO", "session", &format!("Started Drift engine on port {listen_port}"));
 
         if config.enable_dht && !gate.is_vpn_blocked() && !gate.proxy_config().blocks_direct_peers() {
@@ -969,10 +1086,15 @@ impl Session {
         {
             return;
         }
+        let announce_port = if self.config.read().anonymous_mode {
+            0
+        } else {
+            self.listen_port
+        };
         if let Ok((dht, mut rx)) = DhtHandle::start_with_announce_port(
             "0.0.0.0:0".parse().unwrap(),
             self.gate.clone(),
-            self.listen_port,
+            announce_port,
         )
         .await
         {
@@ -1183,14 +1305,45 @@ impl Session {
                         {
                             continue;
                         }
+                        let addr = conn.remote_addr;
+                        let ip = addr.ip();
+                        let ip_cap = if ip.is_loopback() { 16 } else { MAX_INCOMING_PER_IP };
+                        {
+                            let mut counts = s_utp.incoming_per_ip.lock();
+                            let c = counts.entry(ip).or_insert(0);
+                            if *c >= ip_cap {
+                                continue;
+                            }
+                            *c += 1;
+                        }
+                        struct UtpIpGuard {
+                            map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+                            ip: IpAddr,
+                        }
+                        impl Drop for UtpIpGuard {
+                            fn drop(&mut self) {
+                                let mut m = self.map.lock();
+                                if let Some(cnt) = m.get_mut(&self.ip) {
+                                    if *cnt <= 1 {
+                                        m.remove(&self.ip);
+                                    } else {
+                                        *cnt -= 1;
+                                    }
+                                }
+                            }
+                        }
+                        let ip_guard = UtpIpGuard {
+                            map: s_utp.incoming_per_ip.clone(),
+                            ip,
+                        };
                         // Separate uTP semaphore prevents UDP floods from starving TCP peers (P0-R5).
                         let Ok(permit) = s_utp.incoming_utp_sem.clone().try_acquire_owned() else {
                             continue;
                         };
-                        let addr = conn.remote_addr;
                         let s_conn = s_utp.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _ip_guard = ip_guard;
                             let io = conn.into_stream();
                             let _ = s_conn.handle_incoming_io(Box::new(io), addr).await;
                         });
@@ -1250,6 +1403,14 @@ impl Session {
         let enable_lsd = new_cfg.enable_lsd;
         let enable_utp = new_cfg.enable_utp;
         let enable_upnp = new_cfg.enable_upnp;
+        let dht_port = if new_cfg.anonymous_mode {
+            0
+        } else {
+            self.listen_port
+        };
+        if let Some(ref d) = *self.dht.read() {
+            d.set_announce_port(dht_port);
+        }
         *self.config.write() = new_cfg;
 
         let blocked = self.gate.is_vpn_blocked() || self.gate.proxy_config().blocks_direct_peers();
@@ -1358,13 +1519,15 @@ impl Session {
     }
 
     pub fn load_ip_blocklist_file(&self, path: &str) -> Result<usize> {
-        let bytes = fs::read(path)?;
-        Ok(self.apply_ip_filter(IpFilter::from_rules_bytes_checked(&bytes)?))
+        let filter = read_ip_filter_file(std::path::Path::new(path))?;
+        Ok(self.apply_ip_filter(filter))
     }
 
     fn apply_ip_filter(&self, filter: IpFilter) -> usize {
         let count = filter.rule_count();
         self.gate.set_ip_filter(filter);
+        self.blocklist_failed.store(false, Ordering::Release);
+        *self.blocklist_error.lock() = None;
         let list: Vec<Arc<TorrentEntry>> = self.torrents.read().values().cloned().collect();
         for t in list {
             t.known_peers.lock().retain(|a| !self.gate.is_ip_blocked(a.ip()));
@@ -1631,6 +1794,7 @@ impl Session {
             resume_seq: Arc::new(AtomicU64::new(0)),
             resume_written_seq: Arc::new(AtomicU64::new(0)),
             meta_sidecar_saved: AtomicBool::new(false),
+            meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
             ram_commit_lock: Mutex::new(()),
             stop_tx,
         });
@@ -1692,7 +1856,7 @@ impl Session {
             magnet.trackers.iter().map(|t| vec![t.clone()]).collect();
         let (stop_tx, _stop_rx) = watch::channel(!start_immediately);
         let cfg = self.config.read().clone();
-        let init_peers: HashSet<SocketAddr> = magnet.peers.into_iter().collect();
+        let init_peers: HashSet<SocketAddr> = magnet.peers.into_iter().take(MAX_TRACKER_PEERS).collect();
 
         let entry = Arc::new(TorrentEntry {
             info_hash: ih,
@@ -1756,6 +1920,7 @@ impl Session {
             resume_seq: Arc::new(AtomicU64::new(0)),
             resume_written_seq: Arc::new(AtomicU64::new(0)),
             meta_sidecar_saved: AtomicBool::new(false),
+            meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
             ram_commit_lock: Mutex::new(()),
             stop_tx,
         });
@@ -1769,7 +1934,7 @@ impl Session {
 
     pub fn add_peer(&self, info_hash_hex: &str, addr: SocketAddr) -> Result<()> {
         let entry = self.find_entry(info_hash_hex)?;
-        entry.tracker_peers.lock().insert(addr);
+        entry.add_tracker_peer(addr);
         entry.add_known_peer(addr, false);
         Ok(())
     }
@@ -2763,6 +2928,7 @@ impl Session {
                 resume_seq: Arc::new(AtomicU64::new(0)),
                 resume_written_seq: Arc::new(AtomicU64::new(0)),
                 meta_sidecar_saved: AtomicBool::new(sidecar_loaded),
+                meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
                 ram_commit_lock: Mutex::new(()),
                 stop_tx,
             });
@@ -3259,7 +3425,7 @@ impl Session {
         let peer_id = *entry.peer_id.read();
         let hide_port = cfg.anonymous_mode || self.gate.proxy_config().blocks_direct_peers();
         let announce_port = if hide_port { 0 } else { self.listen_port };
-        for (_tier, tier_trackers) in due_by_tier {
+        for (tier, tier_trackers) in due_by_tier {
             let mut tier_succeeded = false;
             for (url, event) in tier_trackers {
                 if tier_succeeded {
@@ -3292,22 +3458,29 @@ impl Session {
                         tier_succeeded = true;
                         for p in resp.peers {
                             if !self.gate.is_ip_blocked(p.ip()) {
-                                entry.tracker_peers.lock().insert(p);
+                                entry.add_tracker_peer(p);
                                 entry.add_known_peer(p, false);
                             }
                         }
                         let wait = resp.interval.max(resp.min_interval).max(Duration::from_secs(30));
+                        let next_due = Instant::now() + wait;
                         let mut trs = entry.trackers.lock();
-                        if let Some(t) = trs.iter_mut().find(|t| t.info.url == url) {
-                            t.info.status = "Working".into();
-                            t.info.seeders = resp.seeders;
-                            t.info.leechers = resp.leechers;
-                            t.info.last_announce_epoch_secs = Some(now_secs());
-                            t.announced_started = true;
-                            if event == AnnounceEvent::Completed {
-                                t.announced_completed = true;
+                        for t in trs.iter_mut() {
+                            if t.info.url == url {
+                                t.info.status = "Working".into();
+                                t.info.seeders = resp.seeders;
+                                t.info.leechers = resp.leechers;
+                                t.info.last_announce_epoch_secs = Some(now_secs());
+                                t.announced_started = true;
+                                if event == AnnounceEvent::Completed {
+                                    t.announced_completed = true;
+                                }
+                                t.next_announce = Some(next_due);
+                            } else if t.info.tier >= tier {
+                                // Advance skipped same-tier siblings and lower-priority tiers so they
+                                // do not wake up after 120s while a higher-priority tier is healthy.
+                                t.next_announce = Some(next_due);
                             }
-                            t.next_announce = Some(Instant::now() + wait);
                         }
                     }
                     Err(e) => {
@@ -3322,6 +3495,10 @@ impl Session {
                         }
                     }
                 }
+            }
+            if tier_succeeded {
+                // BEP 12: stop processing lower-priority tiers once a tier succeeds.
+                break;
             }
         }
     }
@@ -4383,9 +4560,17 @@ impl Session {
                                             continue;
                                         }
                                         if local_meta_assembly.is_none() {
-                                            local_meta_assembly = Some(MetadataAssembly::new(sz));
+                                            local_meta_assembly = MetadataAssembly::try_new(
+                                                sz,
+                                                entry.meta_assembly_bytes.clone(),
+                                            );
                                         }
-                                        if let Some(p) = local_meta_assembly.as_ref().and_then(|a| a.next_missing()) {
+                                        let req_piece = local_meta_assembly.as_mut().and_then(|a| {
+                                            let p = a.next_missing()?;
+                                            a.mark_requested(p);
+                                            Some(p)
+                                        });
+                                        if let Some(p) = req_piece {
                                             write_message(
                                                 &mut stream,
                                                 &encode_metadata_msg(mid, MetadataMessage::Request(p)),
@@ -4394,6 +4579,8 @@ impl Session {
                                             stream.flush().await?;
                                         }
                                     }
+                                } else {
+                                    local_meta_assembly = None;
                                 }
                             }
                         }
@@ -4444,13 +4631,35 @@ impl Session {
                                     }
                                     MetadataMessage::Data { piece, total_size, data } => {
                                         if entry.meta.read().is_none() {
+                                            let data_len = data.len() as u64;
+                                            if data_len > 0 {
+                                                let wait = self
+                                                    .global_dl_limiter
+                                                    .lock()
+                                                    .consume(data_len)
+                                                    .max(entry.dl_limiter.lock().consume(data_len));
+                                                if !wait.is_zero() {
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => break Ok(()),
+                                                        _ = tokio::time::sleep(wait) => {}
+                                                    }
+                                                }
+                                                if self.should_stop_peer(&entry, addr, via_proxy) {
+                                                    break Ok(());
+                                                }
+                                            }
                                             let (assembled, next_req, size_mismatch) = {
                                                 if let Some(ref mut asm) = local_meta_assembly {
                                                     if total_size != asm.total_size {
                                                         (None, None, true)
                                                     } else {
                                                         let full = asm.insert(piece as usize, data);
-                                                        let nxt = if full.is_none() { asm.next_missing() } else { None };
+                                                        let nxt = if full.is_none() {
+                                                            asm.next_missing().inspect(|&p| asm.mark_requested(p))
+                                                        } else {
+                                                            None
+                                                        };
                                                         (full, nxt, false)
                                                     }
                                                 } else {
@@ -4589,9 +4798,17 @@ impl Session {
                                                 .await?;
                                                 stream.flush().await?;
                                             }
+                                        } else {
+                                            local_meta_assembly = None;
                                         }
                                     }
-                                    MetadataMessage::Reject(_) => {}
+                                    MetadataMessage::Reject(piece) => {
+                                        if let Some(ref mut asm) = local_meta_assembly {
+                                            if asm.requested_pieces.remove(&piece) {
+                                                local_meta_assembly = None;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4829,4 +5046,63 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_blocklist_error_fails_closed_and_constraint_paused_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SessionConfig {
+            default_save_dir: dir.path().join("downloads"),
+            state_dir: dir.path().join("state"),
+            initial_ip_filter_path: Some(dir.path().join("missing-blocklist.p2p")),
+            enable_dht: false,
+            enable_lsd: false,
+            enable_upnp: false,
+            enable_utp: false,
+            ..Default::default()
+        };
+        let session = Session::start(cfg).await.unwrap();
+        assert!(session.blocklist_failed.load(Ordering::Acquire));
+        assert!(session.gate.is_ip_blocked("1.1.1.1".parse().unwrap()));
+        assert!(session.gate.is_ip_blocked("2606:4700:4700::1111".parse().unwrap()));
+
+        // Clearing/re-importing restores normal operation.
+        session.load_ip_blocklist_text("");
+        assert!(!session.blocklist_failed.load(Ordering::Acquire));
+        assert!(!session.gate.is_ip_blocked("1.1.1.1".parse().unwrap()));
+
+        // Verify ConstraintPaused is distinct from user Paused.
+        let ih = session
+            .add_magnet(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test",
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        session.set_constraint_paused(true);
+        let snap = session.snapshot();
+        let t = snap.torrents.iter().find(|t| t.info_hash == ih).unwrap();
+        assert_eq!(t.state, TorrentState::ConstraintPaused);
+        assert!(!t.user_paused);
+
+        session.set_vpn_blocked(true);
+        let snap_vpn = session.snapshot();
+        let t_vpn = snap_vpn.torrents.iter().find(|t| t.info_hash == ih).unwrap();
+        assert_eq!(t_vpn.state, TorrentState::BlockedByVpn);
+        assert!(!t_vpn.user_paused);
+
+        session.pause(&ih).await.unwrap();
+        let snap_p = session.snapshot();
+        let t_p = snap_p.torrents.iter().find(|t| t.info_hash == ih).unwrap();
+        assert_eq!(t_p.state, TorrentState::Paused);
+        assert!(t_p.user_paused);
+
+        session.shutdown();
+    }
 }

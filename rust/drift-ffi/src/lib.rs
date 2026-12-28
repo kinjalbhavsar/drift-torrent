@@ -2,12 +2,15 @@
 // Copyright (c) 2026 Kinjal Bhavsar
 
 use drift_core::{
-    create_torrent, hash_password, CreateTorrentOptions, DriftError, EncryptionMode, EventLogEntry,
-    FilePriority, MagnetLink, PeerInfo, ProxyConfig, ProxyKind, Session, SessionConfig,
-    SessionSnapshot, ShareLimits, TorrentDetail, TorrentFileInfo, TorrentMeta, TorrentState,
-    TorrentSummary, TorrentVersion, TrackerInfo, WebUiServer, WebUiSettings,
+    create_torrent, hash_password, matches_rss_filter as matches_rss_filter_core,
+    validate_rss_regex as validate_rss_regex_core, CreateTorrentOptions, DriftError,
+    EncryptionMode, EventLogEntry, FilePriority, MagnetLink, PeerInfo, ProxyConfig, ProxyKind,
+    Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail, TorrentFileInfo,
+    TorrentMeta, TorrentState, TorrentSummary, TorrentVersion, TrackerInfo, WebUiServer,
+    WebUiSettings,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use tokio::runtime::Runtime;
 
@@ -116,6 +119,7 @@ pub enum TorrentStateFfi {
     Seeding,
     Completed,
     Paused,
+    ConstraintPaused,
     BlockedByVpn,
     Error,
 }
@@ -130,6 +134,7 @@ impl From<TorrentState> for TorrentStateFfi {
             TorrentState::Seeding => TorrentStateFfi::Seeding,
             TorrentState::Completed => TorrentStateFfi::Completed,
             TorrentState::Paused => TorrentStateFfi::Paused,
+            TorrentState::ConstraintPaused => TorrentStateFfi::ConstraintPaused,
             TorrentState::BlockedByVpn => TorrentStateFfi::BlockedByVpn,
             TorrentState::Error => TorrentStateFfi::Error,
         }
@@ -314,6 +319,7 @@ pub struct TorrentSummaryFfi {
     pub info_hash: String,
     pub name: String,
     pub state: TorrentStateFfi,
+    pub user_paused: bool,
     pub progress: f32,
     pub total_bytes: u64,
     pub completed_bytes: u64,
@@ -340,6 +346,7 @@ impl From<TorrentSummary> for TorrentSummaryFfi {
             info_hash: t.info_hash,
             name: t.name,
             state: t.state.into(),
+            user_paused: t.user_paused,
             progress: t.progress,
             total_bytes: t.total_bytes,
             completed_bytes: t.completed_bytes,
@@ -577,6 +584,8 @@ pub struct DriftEngine {
     runtime: Arc<Runtime>,
     session: Arc<Session>,
     webui: Mutex<Option<WebUiServer>>,
+    webui_gen: AtomicU64,
+    is_shutdown: AtomicBool,
 }
 
 #[uniffi::export]
@@ -602,6 +611,8 @@ impl DriftEngine {
             runtime,
             session,
             webui: Mutex::new(None),
+            webui_gen: AtomicU64::new(0),
+            is_shutdown: AtomicBool::new(false),
         }))
     }
 
@@ -884,11 +895,15 @@ impl DriftEngine {
     }
 
     pub fn configure_webui(&self, cfg: WebUiConfigFfi) -> Result<WebUiStatusFfi, DriftFfiError> {
+        let generation = self.webui_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut existing) = existing {
             self.runtime.block_on(existing.stop_and_wait());
         }
-        if !cfg.enabled {
+        if !cfg.enabled
+            || self.is_shutdown.load(Ordering::Acquire)
+            || self.webui_gen.load(Ordering::Acquire) != generation
+        {
             return Ok(WebUiStatusFfi {
                 running: false,
                 port: 0,
@@ -901,7 +916,7 @@ impl DriftEngine {
         } else {
             cfg.bind_addr
         };
-        let server = self
+        let mut server = self
             .runtime
             .block_on(WebUiServer::start(
                 self.session.clone(),
@@ -921,9 +936,26 @@ impl DriftEngine {
             use_tls: server.use_tls,
             cert_fingerprint: server.cert_fingerprint.clone(),
         };
-        let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(server);
-        Ok(status)
+        let stale = {
+            let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_shutdown.load(Ordering::Acquire)
+                || self.webui_gen.load(Ordering::Acquire) != generation
+            {
+                true
+            } else {
+                *guard = Some(server);
+                return Ok(status);
+            }
+        };
+        if stale {
+            self.runtime.block_on(server.stop_and_wait());
+        }
+        Ok(WebUiStatusFfi {
+            running: false,
+            port: 0,
+            use_tls: false,
+            cert_fingerprint: None,
+        })
     }
 
     pub fn webui_status(&self) -> WebUiStatusFfi {
@@ -944,6 +976,8 @@ impl DriftEngine {
     }
 
     pub fn shutdown(&self) {
+        self.is_shutdown.store(true, Ordering::Release);
+        self.webui_gen.fetch_add(1, Ordering::SeqCst);
         let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut w) = existing {
             self.runtime.block_on(w.stop_and_wait());
@@ -1061,4 +1095,18 @@ pub fn create_torrent_file(
 #[uniffi::export]
 pub fn hash_webui_password(password: String) -> String {
     hash_password(&password)
+}
+
+/// Validate a user-supplied RSS filter regex with linear-time Rust `regex` bounds.
+/// Returns `None` if valid (or empty), or an error message if invalid or too complex.
+#[uniffi::export]
+pub fn validate_rss_regex(pattern: String) -> Option<String> {
+    validate_rss_regex_core(&pattern)
+}
+
+/// Match an RSS item title against include/exclude regexes using linear-time Rust `regex`.
+/// Fails closed (returns `false`) on invalid or overly complex regex patterns.
+#[uniffi::export]
+pub fn matches_rss_filter(title: String, include_regex: String, exclude_regex: String) -> bool {
+    matches_rss_filter_core(&title, &include_regex, &exclude_regex)
 }

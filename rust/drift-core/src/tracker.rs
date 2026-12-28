@@ -166,13 +166,17 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
     let seeders = u32::try_from(val.dict_get_int(b"complete").unwrap_or(0).max(0)).unwrap_or(u32::MAX);
     let leechers = u32::try_from(val.dict_get_int(b"incomplete").unwrap_or(0).max(0)).unwrap_or(u32::MAX);
 
+    const MAX_TRACKER_PEERS_PER_RESPONSE: usize = 200;
     let mut peers = Vec::new();
     match val.dict_get(b"peers") {
         Some(BValue::Bytes(compact)) => {
-            peers.extend(decode_compact_v4(compact));
+            peers.extend(decode_compact_v4(compact).into_iter().take(MAX_TRACKER_PEERS_PER_RESPONSE));
         }
         Some(BValue::List(list)) => {
             for item in list {
+                if peers.len() >= MAX_TRACKER_PEERS_PER_RESPONSE {
+                    break;
+                }
                 if let (Some(ip_s), Some(port)) = (item.dict_get_str(b"ip"), item.dict_get_int(b"port")) {
                     if let (Ok(ip), Ok(p)) = (ip_s.parse::<IpAddr>(), u16::try_from(port)) {
                         if p > 0 {
@@ -185,7 +189,10 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
         _ => {}
     }
     if let Some(BValue::Bytes(compact6)) = val.dict_get(b"peers6") {
-        peers.extend(decode_compact_v6(compact6));
+        let rem = MAX_TRACKER_PEERS_PER_RESPONSE.saturating_sub(peers.len());
+        if rem > 0 {
+            peers.extend(decode_compact_v6(compact6).into_iter().take(rem));
+        }
     }
 
     Ok(AnnounceResponse {

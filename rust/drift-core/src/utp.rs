@@ -247,9 +247,14 @@ impl UtpEndpoint {
                         let Some(pkt) = UtpPacket::decode(&buf[..n]) else {
                             continue;
                         };
+                        let lookup_id = if pkt.packet_type == ST_SYN {
+                            pkt.connection_id.wrapping_add(1)
+                        } else {
+                            pkt.connection_id
+                        };
                         let existing = conns
                             .lock()
-                            .get_mut(&(src, pkt.connection_id))
+                            .get_mut(&(src, lookup_id))
                             .map(|c| {
                                 c.last_activity = Instant::now();
                                 (c.tx.clone(), c.syn_seq, c.syn_ack_seq)
@@ -261,7 +266,7 @@ impl UtpEndpoint {
                                     packet_type: ST_STATE,
                                     version: UTP_VERSION,
                                     extension: 0,
-                                    connection_id: pkt.connection_id.wrapping_sub(1),
+                                    connection_id: pkt.connection_id,
                                     timestamp_us: now_micros(),
                                     timestamp_diff_us: now_micros().wrapping_sub(pkt.timestamp_us),
                                     wnd_size: RECV_WINDOW_BYTES,
@@ -360,14 +365,18 @@ impl UtpEndpoint {
                                 let _ = socket.send_to(&state_pkt.encode(), src).await;
                             }
                         } else if matches!(pkt.packet_type, ST_DATA | ST_STATE) {
-                            // Promote half-open only once peer proves source-IP reachability by sending a valid follow-up.
+                            // Promote half-open only once peer proves source-IP reachability with matching our_init_seq ack_nr.
                             let promoted = {
                                 let now = Instant::now();
                                 let mut ho = half_open.lock();
                                 ho.retain(|_, s| now.duration_since(s.created_at) < HALF_OPEN_TTL);
                                 if let Some(slot) = ho.get(&(src, pkt.connection_id)) {
+                                    let ack_ok = pkt.ack_nr == slot.our_init_seq
+                                        || pkt.ack_nr == slot.our_init_seq.wrapping_sub(1);
                                     let valid_followup = match pkt.packet_type {
-                                        ST_DATA => pkt.seq_nr == slot.peer_init_seq.wrapping_add(1),
+                                        ST_DATA => {
+                                            pkt.seq_nr == slot.peer_init_seq.wrapping_add(1) && ack_ok
+                                        }
                                         ST_STATE => pkt.ack_nr == slot.our_init_seq,
                                         _ => false,
                                     };
@@ -1104,5 +1113,58 @@ mod tests {
         srv_task.await.unwrap();
         server.stop();
         client.stop();
+    }
+
+    #[tokio::test]
+    async fn utp_rejects_st_data_with_wrong_ack_nr() {
+        let gate = NetworkGate::new();
+        let server = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate)
+            .await
+            .unwrap();
+        let mut accept_rx = server.take_accept_rx().unwrap();
+        let srv_addr: SocketAddr = format!("127.0.0.1:{}", server.local_port).parse().unwrap();
+
+        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syn_id: u16 = 0x4242;
+        let syn = UtpPacket {
+            packet_type: ST_SYN,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: syn_id,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 100,
+            ack_nr: 0,
+            payload: Vec::new(),
+        };
+        raw.send_to(&syn.encode(), srv_addr).await.unwrap();
+
+        let mut buf = [0u8; 1500];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), raw.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let state_pkt = UtpPacket::decode(&buf[..n]).unwrap();
+        assert_eq!(state_pkt.packet_type, ST_STATE);
+
+        // Send ST_DATA with an incorrect ack_nr (off by +7 from our_init_seq).
+        let bad_data = UtpPacket {
+            packet_type: ST_DATA,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: syn_id.wrapping_add(1),
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 101,
+            ack_nr: state_pkt.seq_nr.wrapping_add(7),
+            payload: b"spoofed".to_vec(),
+        };
+        raw.send_to(&bad_data.encode(), srv_addr).await.unwrap();
+
+        let res = tokio::time::timeout(Duration::from_millis(200), accept_rx.recv()).await;
+        assert!(res.is_err(), "ST_DATA with wrong ack_nr must not promote");
+        server.stop();
     }
 }

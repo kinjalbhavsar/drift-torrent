@@ -12,6 +12,7 @@ pub mod metainfo;
 pub mod picker;
 pub mod portmap;
 pub mod proxy;
+pub mod rss_regex;
 pub mod session;
 pub mod storage;
 pub mod streaming;
@@ -27,6 +28,7 @@ pub use metainfo::{
     create_torrent, CreateTorrentOptions, FilePriority, MagnetLink, TorrentMeta, TorrentVersion,
 };
 pub use proxy::{ProxyConfig, ProxyKind};
+pub use rss_regex::{matches_rss_filter, validate_rss_regex};
 pub use session::{
     EventLogEntry, PeerInfo, Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail,
     TorrentFileInfo, TorrentState, TorrentSummary, TrackerInfo,

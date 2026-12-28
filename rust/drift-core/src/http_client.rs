@@ -227,17 +227,12 @@ pub async fn http_request(
     }
     let mut url =
         Url::parse(raw_url).map_err(|e| DriftError::Network(format!("invalid URL: {e}")))?;
+    let norm_host = |h: &str| h.trim_end_matches('.').to_ascii_lowercase();
     let orig_origin = (
         url.scheme().to_string(),
-        url.host_str().unwrap_or("").to_ascii_lowercase(),
+        norm_host(url.host_str().unwrap_or("")),
         url.port_or_known_default(),
     );
-    let orig_was_public = url
-        .host_str()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .and_then(|h| h.parse::<IpAddr>().ok())
-        .map(|ip| !is_non_public_ip(ip))
-        .unwrap_or(true);
 
     for _ in 0..=MAX_REDIRECTS {
         let is_https = match url.scheme() {
@@ -246,6 +241,11 @@ pub async fn http_request(
                 if opts.https_only {
                     return Err(DriftError::Network(
                         "blocked non-HTTPS URL (HTTPS-only enabled)".into(),
+                    ));
+                }
+                if pinned_cert_sha256.is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(DriftError::Network(
+                        "certificate pin requires https:// URL".into(),
                     ));
                 }
                 false
@@ -270,11 +270,11 @@ pub async fn http_request(
             .unwrap_or(if is_https { 443 } else { 80 });
         let cur_origin = (
             url.scheme().to_string(),
-            host.to_ascii_lowercase(),
+            norm_host(&host),
             url.port_or_known_default(),
         );
         let same_origin = cur_origin == orig_origin;
-        let block_private = opts.block_private_ips || (orig_was_public && !same_origin);
+        let block_private = opts.block_private_ips || !same_origin;
 
         if block_private {
             let lower = bare_host.trim_end_matches('.').to_ascii_lowercase();
@@ -466,9 +466,17 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     let mut chunk = [0u8; 8192];
     let mut expected_total_len: Option<usize> = None;
     let mut headers_parsed = false;
+    let mut is_chunked_resp = false;
+    let mut body_start_idx = 0usize;
     loop {
         if let Some(target_len) = expected_total_len {
             if buf.len() >= target_len {
+                break;
+            }
+        }
+        if headers_parsed && is_chunked_resp && buf.len() >= body_start_idx {
+            let body_slice = &buf[body_start_idx..];
+            if body_slice == b"0\r\n\r\n" || body_slice.ends_with(b"\r\n0\r\n\r\n") {
                 break;
             }
         }
@@ -482,51 +490,68 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(DriftError::Network("HTTP response exceeds max size".into()));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if !headers_parsed {
-            if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                headers_parsed = true;
-                let body_start = split.saturating_add(4);
-                if let Ok(hdr_str) = std::str::from_utf8(&buf[..split]) {
-                    let mut lines = hdr_str.lines();
-                    let status = lines
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(0);
-                    let no_body_status = is_head || matches!(status, 204 | 304) || (100..200).contains(&status);
-                    if no_body_status {
-                        break;
-                    }
-                    let mut is_chunked = false;
-                    let mut content_len: Option<usize> = None;
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let kt = k.trim();
-                            let vt = v.trim();
-                            if kt.eq_ignore_ascii_case("transfer-encoding")
-                                && vt.to_ascii_lowercase().contains("chunked")
-                            {
-                                is_chunked = true;
-                            } else if kt.eq_ignore_ascii_case("content-length") {
-                                if let Ok(cl) = vt.parse::<usize>() {
-                                    if cl > max_bytes {
-                                        return Err(DriftError::Network(
-                                            "HTTP Content-Length exceeds max size".into(),
-                                        ));
-                                    }
-                                    content_len = Some(cl);
-                                }
+        while !headers_parsed {
+            let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if buf.len() > 65_536 {
+                    return Err(DriftError::Network("HTTP headers exceed max size".into()));
+                }
+                break;
+            };
+            let body_start = split.saturating_add(4);
+            let hdr_str = std::str::from_utf8(&buf[..split])
+                .map_err(|_| DriftError::Network("non-UTF8 HTTP headers".into()))?;
+            let mut lines = hdr_str.lines();
+            let status = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            // Skip interim 1xx informational responses (e.g. 100 Continue, 103 Early Hints).
+            if (100..200).contains(&status) && status != 101 {
+                buf.drain(..body_start);
+                continue;
+            }
+            headers_parsed = true;
+            body_start_idx = body_start;
+            let no_body_status = is_head || matches!(status, 204 | 304);
+            if no_body_status {
+                return Ok(buf);
+            }
+            let mut is_chunked = false;
+            let mut content_len: Option<usize> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kt = k.trim();
+                    let vt = v.trim();
+                    if kt.eq_ignore_ascii_case("transfer-encoding")
+                        && vt.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    } else if kt.eq_ignore_ascii_case("content-length") {
+                        let cl = vt.parse::<usize>().map_err(|_| {
+                            DriftError::Network("invalid HTTP Content-Length header".into())
+                        })?;
+                        if let Some(prev) = content_len {
+                            if prev != cl {
+                                return Err(DriftError::Network(
+                                    "conflicting duplicate HTTP Content-Length headers".into(),
+                                ));
                             }
                         }
-                    }
-                    if !is_chunked {
-                        if let Some(cl) = content_len {
-                            expected_total_len = Some(body_start.saturating_add(cl));
+                        if cl > max_bytes {
+                            return Err(DriftError::Network(
+                                "HTTP Content-Length exceeds max size".into(),
+                            ));
                         }
+                        content_len = Some(cl);
                     }
                 }
-            } else if buf.len() > 65_536 {
-                return Err(DriftError::Network("HTTP headers exceed max size".into()));
+            }
+            is_chunked_resp = is_chunked;
+            if !is_chunked {
+                if let Some(cl) = content_len {
+                    expected_total_len = Some(body_start.saturating_add(cl));
+                }
             }
         }
     }
@@ -566,9 +591,17 @@ fn parse_response(raw: &[u8], max_bytes: usize, is_head: bool) -> Result<ParsedH
             {
                 is_chunked = true;
             } else if kt.eq_ignore_ascii_case("content-length") {
-                if let Ok(cl) = vt.parse::<usize>() {
-                    content_len = Some(cl);
+                let cl = vt.parse::<usize>().map_err(|_| {
+                    DriftError::Network("invalid HTTP Content-Length header".into())
+                })?;
+                if let Some(prev) = content_len {
+                    if prev != cl {
+                        return Err(DriftError::Network(
+                            "conflicting duplicate HTTP Content-Length headers".into(),
+                        ));
+                    }
                 }
+                content_len = Some(cl);
             } else if kt.eq_ignore_ascii_case("content-encoding")
                 && vt.to_ascii_lowercase().contains("gzip")
             {
@@ -697,5 +730,87 @@ mod tests {
         let (st, _, _, body) = parse_response(ok, 1024, false).unwrap();
         assert_eq!(st, 200);
         assert_eq!(body, b"hello");
+
+        let bad_cl = b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello";
+        assert!(parse_response(bad_cl, 1024, false).is_err());
+
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 4\r\n\r\nhello";
+        assert!(parse_response(dup_cl, 1024, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn blocks_ip_literal_cross_origin_redirect_and_http_pin_and_skips_1xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+                    .await;
+            }
+        });
+
+        let redir = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = redir.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/secret\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mk_opts = || HttpGetOptions {
+            max_bytes: 1024,
+            timeout: Duration::from_secs(3),
+            anonymous: false,
+            https_only: false,
+            block_private_ips: false,
+            range_header: None,
+            accept_gzip: false,
+            follow_redirects: true,
+        };
+        let gate = NetworkGate::new();
+        let redir_url = format!("http://127.0.0.1:{redir_port}/start");
+        let err = http_get(&redir_url, &gate, mk_opts()).await;
+        assert!(err.is_err(), "cross-origin IP-literal redirect must be blocked");
+
+        let pin = "00".repeat(32);
+        let pin_err = http_request(
+            &redir_url,
+            "GET",
+            &[],
+            None,
+            &gate,
+            mk_opts(),
+            Some(&pin),
+        )
+        .await;
+        assert!(pin_err.is_err(), "pinned_cert_sha256 on http:// must fail");
+
+        let cont = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cont_port = cont.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = cont.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let cont_resp = http_get(&format!("http://127.0.0.1:{cont_port}/c"), &gate, mk_opts())
+            .await
+            .unwrap();
+        assert_eq!(cont_resp.status, 200);
+        assert_eq!(cont_resp.body, b"ok");
     }
 }

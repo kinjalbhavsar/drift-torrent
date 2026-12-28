@@ -415,6 +415,7 @@ dependencies = [
  "pbkdf2",
  "rand",
  "rcgen",
+ "regex",
  "rustls",
  "rustls-pki-types",
  "serde",

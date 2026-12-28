@@ -16,6 +16,15 @@ impl IpFilter {
         Self::default()
     }
 
+    /// Fail-closed filter that blocks every IPv4 and IPv6 address.
+    pub fn block_all() -> Self {
+        Self {
+            v4_ranges: vec![(0, u32::MAX)],
+            v6_ranges: vec![(0, u128::MAX)],
+            rejected_lines: 0,
+        }
+    }
+
     /// Auto-detect gzip magic (`0x1f 0x8b`) and parse rules (capped at 64 MiB decompressed).
     pub fn from_rules_bytes(bytes: &[u8]) -> Self {
         Self::from_rules_bytes_checked(bytes).unwrap_or_else(|e| {
@@ -26,20 +35,25 @@ impl IpFilter {
 
     /// Strict variant that fails closed on corrupt gzip or decompressed payloads exceeding 64 MiB.
     pub fn from_rules_bytes_checked(bytes: &[u8]) -> crate::error::Result<Self> {
+        const MAX_RULES_BYTES: usize = 64 * 1024 * 1024;
         if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            const MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
-            let mut dec = GzDecoder::new(bytes).take(MAX_DECOMPRESSED + 1);
+            let mut dec = GzDecoder::new(bytes).take(MAX_RULES_BYTES as u64 + 1);
             let mut raw = Vec::new();
             dec.read_to_end(&mut raw).map_err(|e| {
                 crate::error::DriftError::InvalidArgument(format!("corrupt gzip IP filter: {e}"))
             })?;
-            if raw.len() as u64 > MAX_DECOMPRESSED {
+            if raw.len() > MAX_RULES_BYTES {
                 return Err(crate::error::DriftError::InvalidArgument(
                     "decompressed IP filter exceeds 64 MiB limit".into(),
                 ));
             }
             let text = String::from_utf8_lossy(&raw);
             return Ok(Self::from_rules_text(&text));
+        }
+        if bytes.len() > MAX_RULES_BYTES {
+            return Err(crate::error::DriftError::InvalidArgument(
+                "IP filter exceeds 64 MiB limit".into(),
+            ));
         }
         let text = String::from_utf8_lossy(bytes);
         Ok(Self::from_rules_text(&text))
@@ -295,5 +309,11 @@ not a valid line
         assert!(!f6.is_blocked("2001:db8::11".parse().unwrap()));
 
         assert!(IpFilter::from_rules_bytes_checked(&[0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad]).is_err());
+
+        let deny = IpFilter::block_all();
+        assert!(deny.is_blocked("1.1.1.1".parse().unwrap()));
+        assert!(deny.is_blocked("127.0.0.1".parse().unwrap()));
+        assert!(deny.is_blocked("2606:4700:4700::1111".parse().unwrap()));
+        assert!(deny.is_blocked("::1".parse().unwrap()));
     }
 }

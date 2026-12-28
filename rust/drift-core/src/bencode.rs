@@ -294,36 +294,6 @@ pub fn decode_relaxed(input: &[u8]) -> Result<BValue> {
     Ok(value)
 }
 
-/// Extract the exact raw wire bytes of the top-level `"info"` dictionary value from a `.torrent`
-/// file so we can compute the exact SHA-1 `info_hash` without risking re-encoding mismatches.
-pub fn extract_raw_info_bytes(input: &[u8]) -> Result<&[u8]> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Err(DriftError::Bencode("input exceeds max size limit".into()));
-    }
-    let mut decoder = Decoder::new(input, false);
-    if decoder.peek()? != b'd' {
-        return Err(DriftError::Bencode("torrent root must be a dictionary".into()));
-    }
-    decoder.pos += 1;
-    let mut found: Option<&[u8]> = None;
-    while decoder.peek()? != b'e' {
-        if !decoder.peek()?.is_ascii_digit() {
-            return Err(DriftError::Bencode("dictionary key must be byte string".into()));
-        }
-        let key = decoder.decode_bytes_vec()?;
-        let val_start = decoder.pos;
-        let _ = decoder.decode(1)?;
-        let val_end = decoder.pos;
-        if key == b"info" {
-            if found.is_some() {
-                return Err(DriftError::Metainfo("duplicate 'info' dictionary".into()));
-            }
-            found = Some(&input[val_start..val_end]);
-        }
-    }
-    found.ok_or_else(|| DriftError::Metainfo("missing 'info' dictionary".into()))
-}
-
 /// Decode a `.torrent` root dictionary in a single pass while capturing the verbatim `"info"`
 /// wire bytes (rejecting duplicate keys and trailing garbage).
 pub fn decode_torrent_with_raw_info(input: &[u8]) -> Result<(BValue, Vec<u8>)> {
@@ -402,7 +372,7 @@ mod tests {
     fn extracts_raw_info_slice_verbatim() {
         // Deliberately unsorted outer keys to verify we preserve exact inner info bytes.
         let torrent = b"d4:infod6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e8:announce15:http://a.b/annce";
-        let raw_info = extract_raw_info_bytes(torrent).unwrap();
+        let (_, raw_info) = decode_torrent_with_raw_info(torrent).unwrap();
         assert_eq!(
             raw_info,
             b"d6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789e"
@@ -410,7 +380,7 @@ mod tests {
         assert!(decode(b"i+5e").is_err());
         assert!(decode(b"d+1:ai1ee").is_err());
         let dup = b"d4:infod6:lengthi1ee4:infod6:lengthi2eee";
-        assert!(extract_raw_info_bytes(dup).is_err());
+        assert!(decode_torrent_with_raw_info(dup).is_err());
         assert!(decode_relaxed(b"d1:ai1e1:ai2ee").is_err());
         assert!(decode_torrent_with_raw_info(b"d1:ai1e1:ai2e4:infod1:xi1eee").is_err());
     }

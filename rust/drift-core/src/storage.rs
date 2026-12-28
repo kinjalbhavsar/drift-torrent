@@ -161,7 +161,8 @@ fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> 
     if retry_eintr(|| unsafe { libc::fstat(fd_guard.0, &mut st) }) < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
         return Err(DriftError::PathTraversal(
             "non-regular file (FIFO/device/dir) rejected inside storage directory".into(),
         ));
