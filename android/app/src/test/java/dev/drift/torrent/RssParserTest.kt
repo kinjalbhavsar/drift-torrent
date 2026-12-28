@@ -97,4 +97,40 @@ class RssParserTest {
         assertEquals(1, items.size)
         assertEquals("Ubuntu 26.04 LTS", items[0].title)
     }
+
+    @Test
+    fun acceptsCommonTvAndQuantifiedGroupPatterns() {
+        assertEquals(null, RssParser.validateRegex("""S\d+E\d+.*1080p"""))
+        assertEquals(null, RssParser.validateRegex("(ab)+"))
+        assertEquals(null, RssParser.validateRegex("(ab){2,}"))
+
+        val tv = RssParser.CompiledFilter("""S\d+E\d+.*1080p""", "720p")
+        assertEquals(null, tv.validationError)
+        assertTrue(tv.matches("Show.S02E05.1080p.WEB"))
+        assertFalse(tv.matches("Show.S02E05.720p.WEB"))
+        assertFalse(tv.matches("Show.Episode5.1080p.WEB"))
+
+        val grp = RssParser.CompiledFilter("(ab)+", "")
+        assertEquals(null, grp.validationError)
+        assertTrue(grp.matches("zzababzz"))
+        assertFalse(grp.matches("zzcdzz"))
+
+        val grpRange = RssParser.CompiledFilter("(ab){2,}", "")
+        assertEquals(null, grpRange.validationError)
+        assertTrue(grpRange.matches("abab"))
+        assertFalse(grpRange.matches("ab"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsUnresolvedEntityRef() {
+        RssParser.parse("""<rss><channel><item><title>Bad &custom;</title><link>https://example.org/u.torrent</link></item></channel></rss>""")
+    }
+
+    @Test
+    fun acceptsStandardXmlEntities() {
+        val xml = """<rss><channel><item><title>A &amp; B &lt;1080p&gt;</title><link>https://example.org/u.torrent</link></item></channel></rss>"""
+        val items = RssParser.parse(xml)
+        assertEquals(1, items.size)
+        assertEquals("A & B <1080p>", items[0].title)
+    }
 }

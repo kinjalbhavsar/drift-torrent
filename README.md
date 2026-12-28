@@ -1,6 +1,6 @@
 # Drift
 
-A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, foldables, tablets) and **Android TV**, powered by a **memory-safe BitTorrent core written from scratch in Rust** and an adaptive **Jetpack Compose Material 3 Expressive** UI.
+A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, foldables, tablets) and **Android TV**, powered by a **BitTorrent core written from scratch in Rust** (minimal `unsafe` `libc` syscall wrappers for `openat`/`O_NOFOLLOW`/`fstat` storage hardening) and an adaptive **Jetpack Compose Material 3 Expressive** UI.
 
 > Zero ads · Zero analytics · Zero telemetry · MPL-2.0 Rust Core · GPL-3.0-or-later Android App
 
@@ -44,11 +44,11 @@ A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, f
 | **Trackers** | HTTP/HTTPS (`rustls` + `ring`, redirects, chunked decoding, HTTPS-only toggle) & BEP 15 UDP |
 | **Encryption** | Full MSE/PE Diffie-Hellman + RC4-drop1024 (`Off`, `Prefer`, `Require`) — both initiator & multi-infohash responder |
 | **Private Torrents** | BEP 27 enforcement: disables DHT, PEX, and LSD for `.torrent` files and dynamically purges non-tracker peers and disables PEX if BEP 9 magnet metadata sets `private=1` |
-| **VPN Kill Switch** | App-level `TRANSPORT_VPN` (`VALIDATED` + `NOT_SUSPENDED`) monitoring cutting peer, DHT bootstrap, MSE `Require`, and LAN cast traffic on drop + shortcut to Android's OS-level *Always-on VPN + Block connections without VPN*. Note: `TRANSPORT_VPN` reports interface presence (including split-tunnel or local DNS-filtering VPNs), so OS-level Always-on VPN is recommended for strict tunnel enforcement. |
+| **VPN Kill Switch** | App-level `TRANSPORT_VPN` (`NOT_SUSPENDED`, without `VALIDATED` so non-internet/captive-portal VPN drops still track presence) monitoring cutting peer, DHT bootstrap, MSE `Require`, and LAN cast traffic on drop + shortcut to Android's OS-level *Always-on VPN + Block connections without VPN*. Note: `TRANSPORT_VPN` reports interface presence (including split-tunnel or local DNS-filtering VPNs), so OS-level Always-on VPN is recommended for strict tunnel enforcement. |
 | **Proxy & DNS Safety** | SOCKS5 (`ATYP=0x03` remote DNS tunneling) & HTTP CONNECT; skips unproxied UDP trackers & DHT when tracker proxy is active; fails closed by default (`proxyKillSwitch = true`) when a proxy kind is configured without a valid host |
-| **Storage Safety** | CWE-22 path-traversal sanitizer, `O_NOFOLLOW`/`openat` traversal, `FdCache` read-write upgrade, non-destructive `move_storage` (`EXDEV`-only copy), non-destructive SAF export (unique sibling naming), and `.drift.parts` sidecar under `state_dir/parts/` |
+| **Storage Safety** | CWE-22 path-traversal sanitizer, `O_NOFOLLOW`/`openat` traversal, `FdCache` read-write upgrade, non-destructive `move_storage` (`EXDEV`-only copy), non-destructive SAF export (`.drift-part` temp + `Os.fstatvfs` + rename), and `.drift.parts` sidecar under `state_dir/parts/` |
 | **Local Streaming** | `127.0.0.1` ephemeral port with 128-bit capability URL, `HEAD`/`GET`, `206 Partial Content`, seek-aware picker cursor, connection limits, and write timeouts |
-| **Remote WebUI** | Disabled by default; PBKDF2-HMAC-SHA256 (100k iters), `HttpOnly; SameSite=Strict` cookie, pre-auth route/body caps, `Origin`↔`Host` matching, IPv4/IPv6 `/64` + loopback-unified 429 lockout, persisted self-signed TLS cert with SANs, CSP, and zero external CDN dependencies |
+| **Remote WebUI** | Disabled by default; PBKDF2-HMAC-SHA256 (100k iters), `HttpOnly; SameSite=Strict` cookie, pre-auth route/body caps, `Origin`↔`Host` matching, IPv4/IPv6 `/64` + loopback-unified 429 lockout, persisted self-signed TLS cert with IP/hostname SANs, CSP, and zero external CDN dependencies |
 | **Android Hardening** | `android:allowBackup="false"`, BiometricPrompt lock with `ACTION_SCREEN_OFF`/keyguard relock and short external-picker grace period, synchronous `FLAG_SECURE` when `secureScreen` or `biometricLock` is enabled, redacted `VISIBILITY_PRIVATE` notifications with authenticated actions, Android Keystore AES-256-GCM secrets (per-field AAD), and expanded risky-file open warnings |
 
 ---

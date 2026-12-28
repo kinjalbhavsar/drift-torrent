@@ -103,4 +103,40 @@ class TorznabParserTest {
         assertTrue(parsed[0].allowPrivateIps)
         org.junit.Assert.assertFalse(parsed[1].allowPrivateIps)
     }
+
+    @Test
+    fun handlesSearchTermsLanTemplatesAndRejectsPortZero() {
+        val template = "http://192.168.1.10:9696/search?q={searchTerms}"
+        assertTrue(TorznabClient.isPrivateHostUrl(template))
+
+        val xml = """
+            <rss><channel>
+              <item>
+                <title>SameOriginTemplate</title>
+                <enclosure url="http://192.168.1.10:9696/dl/2.torrent" />
+              </item>
+              <item>
+                <title>PortZeroRejected</title>
+                <enclosure url="http://192.168.1.10:0/dl.torrent" />
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val parsed = TorznabClient.parseTorznabXml(
+            xml = xml,
+            indexerName = "LAN",
+            allowPrivateIps = true,
+            indexerBaseUrl = template
+        )
+        assertEquals(2, parsed.size)
+        assertTrue(parsed[0].allowPrivateIps)
+        org.junit.Assert.assertFalse(parsed[1].allowPrivateIps)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsDoctypeXmlInTorznabResponse() {
+        TorznabClient.parseTorznabXml(
+            """<!DOCTYPE rss [<!ENTITY xxe "bad">]><rss><channel><item><title>&xxe;</title><enclosure url="magnet:?xt=urn:btih:1234"/></item></channel></rss>""",
+            "LAN"
+        )
+    }
 }

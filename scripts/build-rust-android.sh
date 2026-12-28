@@ -83,4 +83,8 @@ echo "Verifying generated outputs:"
 if [[ "${BINDINGS_ONLY}" == "false" ]]; then
   ls -lh "${JNILIBS_DIR}"/*/libdrift_core.so
 fi
+if [[ ! -s "${KT_FILE}" ]]; then
+  echo "ERROR: Expected non-empty UniFFI bindings at ${KT_FILE}"
+  exit 1
+fi
 find "${KOTLIN_OUT}/uniffi/drift_core" -maxdepth 2 -name "*.kt"

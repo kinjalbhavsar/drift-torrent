@@ -14,7 +14,7 @@ check_so() {
   local so_path="$1"
   echo "Checking 16 KB ELF LOAD alignment: ${so_path}"
   local aligns
-  aligns="$("${READELF}" -lW "${so_path}" | awk '/LOAD/ {print $NF}')"
+  aligns="$("${READELF}" -lW "${so_path}" | awk '$1 == "LOAD" {print $NF}')"
   if [[ -z "${aligns}" ]]; then
     echo "ERROR: No LOAD segments found in ${so_path}"
     exit 1
@@ -67,6 +67,11 @@ PY
     echo "Running zipalign -c -P 16 4: ${apk}"
     "${zipalign_bin}" -c -P 16 4 "${apk}"
     echo "  zipalign OK"
+  elif [[ "${CI:-}" == "true" ]]; then
+    echo "ERROR: zipalign binary not found in CI environment"
+    exit 1
+  else
+    echo "WARNING: zipalign binary not found; skipped zipalign check"
   fi
 }
 
@@ -92,6 +97,16 @@ if [[ $# -gt 0 ]]; then
         exit 1
       fi
       unzip -o -q "${target}" "${zip_entries[@]}" -d "${apk_dir}"
+      for abi in arm64-v8a x86_64; do
+        if [[ -d "${apk_dir}/lib/${abi}" ]]; then
+          for req_so in libdrift_core.so libjnidispatch.so; do
+            if [[ ! -f "${apk_dir}/lib/${abi}/${req_so}" ]]; then
+              echo "ERROR: ${target} is missing required ${abi}/${req_so}"
+              exit 1
+            fi
+          done
+        fi
+      done
       mapfile -t sos < <(find "${apk_dir}/lib" -type f -name "*.so" 2>/dev/null | sort)
       if [[ ${#sos[@]} -eq 0 ]]; then
         echo "ERROR: No arm64-v8a/x86_64 .so libraries extracted from ${target}"
