@@ -309,7 +309,7 @@ async fn handle_client(
     expected_token: &str,
     scope_lock: Option<(InfoHash, usize)>,
     targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>>,
-    stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
     expires_at: Option<Instant>,
     gate: Option<Arc<crate::proxy::NetworkGate>>,
 ) -> std::io::Result<()> {
@@ -418,9 +418,14 @@ async fn handle_client(
         None => (0, total - 1, false),
     };
 
-    // Trigger auto-unskip before sending headers so materialization starts early.
+    // Ensure auto-unskip completes before sending headers so materialization finishes cleanly.
     if method != "HEAD" {
-        (target.ensure_unskipped_fn)(file_idx);
+        let cb = target.ensure_unskipped_fn.clone();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || (cb)(file_idx)),
+        )
+        .await;
     }
 
     let content_len = end - start + 1;
@@ -437,7 +442,11 @@ async fn handle_client(
         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }
     hdr.push_str("\r\n");
-    write_with_timeout(&mut stream, hdr.as_bytes()).await?;
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|v| *v) => return Ok(()),
+        r = write_with_timeout(&mut stream, hdr.as_bytes()) => r?,
+    }
 
     if method == "HEAD" {
         return Ok(());

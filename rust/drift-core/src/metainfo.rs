@@ -69,10 +69,10 @@ pub struct TorrentMeta {
     pub raw_info: Vec<u8>,
     pub name: String,
     pub piece_length: u64,
-    /// v1 SHA-1 piece hashes (empty for pure v2 torrents).
-    pub pieces: Vec<[u8; 20]>,
-    /// v2 SHA-256 piece hashes derived from `piece layers` / `pieces root`.
-    pub piece_hashes_v2: Vec<[u8; 32]>,
+    /// v1 SHA-1 piece hashes (empty for pure v2 torrents), shared via Arc to avoid 3x cloning.
+    pub pieces: std::sync::Arc<Vec<[u8; 20]>>,
+    /// v2 SHA-256 piece hashes derived from `piece layers` / `pieces root`, shared via Arc.
+    pub piece_hashes_v2: std::sync::Arc<Vec<[u8; 32]>>,
     /// Raw BEP 52 `piece layers` map (`pieces root` -> list of piece hashes).
     pub piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
     pub files: Vec<FileEntry>,
@@ -693,8 +693,8 @@ impl TorrentMeta {
             raw_info,
             name,
             piece_length,
-            pieces,
-            piece_hashes_v2,
+            pieces: std::sync::Arc::new(pieces),
+            piece_hashes_v2: std::sync::Arc::new(piece_hashes_v2),
             piece_layers,
             files,
             total_length,

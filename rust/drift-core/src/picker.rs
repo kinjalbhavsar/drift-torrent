@@ -83,8 +83,8 @@ pub struct PiecePicker {
     active: HashMap<u32, ActivePiece>,
     /// Pieces currently undergoing async hash verification / disk write so they are not re-downloaded.
     verifying: HashSet<usize>,
-    /// Peers implicated in multi-contributor corrupt pieces; isolated onto solo pieces until cleared.
-    parole_peers: HashSet<std::net::IpAddr>,
+    /// Peers implicated in multi-contributor corrupt pieces; decaying strikes (isolated onto solo pieces until 0).
+    parole_strikes: HashMap<std::net::IpAddr, u8>,
     availability: Vec<u32>,
     /// Shuffled index permutation used for unbiased tie-breaking without re-shuffling per block.
     tie_order: Vec<usize>,
@@ -154,7 +154,7 @@ impl PiecePicker {
             edge_pieces: HashSet::new(),
             active: HashMap::new(),
             verifying: HashSet::new(),
-            parole_peers: HashSet::new(),
+            parole_strikes: HashMap::new(),
             availability: vec![0; piece_count],
             tie_order,
             sequential: false,
@@ -209,23 +209,36 @@ impl PiecePicker {
     }
 
     pub fn active_bytes(&self) -> usize {
-        self.active.values().map(|ap| ap.piece_size as usize).sum()
+        self.active
+            .values()
+            .filter(|ap| ap.parole_owner.is_none())
+            .map(|ap| ap.piece_size as usize)
+            .sum()
+    }
+
+    fn normal_active_count(&self) -> usize {
+        self.active.values().filter(|ap| ap.parole_owner.is_none()).count()
+    }
+
+    fn parole_active_count(&self) -> usize {
+        self.active.values().filter(|ap| ap.parole_owner.is_some()).count()
     }
 
     fn can_open_active(&self, next_piece_size: usize) -> bool {
-        self.active.is_empty()
-            || (self.active.len() < self.max_active_pieces
+        self.normal_active_count() == 0
+            || (self.normal_active_count() < self.max_active_pieces
                 && self.active_bytes().saturating_add(next_piece_size) <= self.max_active_bytes)
     }
 
     fn evict_out_of_window_for(&mut self, needed_bytes: usize, win_start: usize, win_end: usize) {
-        while self.active.len() >= self.max_active_pieces
+        while self.normal_active_count() >= self.max_active_pieces
             || self.active_bytes().saturating_add(needed_bytes) > self.max_active_bytes
         {
             let candidate = self
                 .active
-                .keys()
-                .copied()
+                .iter()
+                .filter(|(_, ap)| ap.parole_owner.is_none())
+                .map(|(&pid, _)| pid)
                 .filter(|&pid| {
                     let p = pid as usize;
                     p < win_start || p >= win_end
@@ -249,19 +262,34 @@ impl PiecePicker {
     pub fn parole_contributors(&mut self, contributors: &HashSet<std::net::IpAddr>) {
         if contributors.len() > 1 {
             for &ip in contributors {
-                if self.parole_peers.len() < 1024 {
-                    self.parole_peers.insert(ip);
+                if self.parole_strikes.contains_key(&ip) || self.parole_strikes.len() < 1024 {
+                    self.parole_strikes.insert(ip, 2);
                 }
             }
         }
     }
 
     pub fn clear_parole(&mut self, ip: std::net::IpAddr) {
-        self.parole_peers.remove(&ip);
+        if let Some(strikes) = self.parole_strikes.get_mut(&ip) {
+            if *strikes <= 1 {
+                self.parole_strikes.remove(&ip);
+            } else {
+                *strikes -= 1;
+            }
+        }
+    }
+
+    pub fn remove_parole(&mut self, ip: std::net::IpAddr) {
+        self.parole_strikes.remove(&ip);
     }
 
     pub fn is_paroled(&self, ip: std::net::IpAddr) -> bool {
-        self.parole_peers.contains(&ip)
+        self.parole_strikes.contains_key(&ip)
+    }
+
+    /// Discard any active parole piece owned by `ip` so honest peers can pick it again.
+    pub fn release_parole_owner(&mut self, ip: std::net::IpAddr) {
+        self.active.retain(|_, ap| ap.parole_owner != Some(ip));
     }
 
     pub fn set_stream_window(&mut self, start_piece: usize, window_len: usize) {
@@ -507,16 +535,28 @@ impl PiecePicker {
 
     pub fn expire_stale_requests(&mut self, max_age_secs: u64) {
         let now = Instant::now();
-        for piece in self.active.values_mut() {
+        let mut abandoned_parole = Vec::new();
+        for (&pid, piece) in self.active.iter_mut() {
+            let mut any_pending = false;
+            let mut expired_any = false;
             for i in 0..piece.block_count {
                 if !piece.received[i] {
                     if let Some(ts) = piece.requested[i] {
                         if now.duration_since(ts).as_secs() >= max_age_secs {
                             piece.requested[i] = None;
+                            expired_any = true;
+                        } else {
+                            any_pending = true;
                         }
                     }
                 }
             }
+            if piece.parole_owner.is_some() && expired_any && !any_pending {
+                abandoned_parole.push(pid);
+            }
+        }
+        for pid in abandoned_parole {
+            self.active.remove(&pid);
         }
     }
 
@@ -538,7 +578,9 @@ impl PiecePicker {
     ) -> Vec<BlockReq> {
         let mut out = Vec::new();
         let now = Instant::now();
-        let is_paroled = peer_ip.map(|ip| self.parole_peers.contains(&ip)).unwrap_or(false);
+        let is_paroled = peer_ip
+            .map(|ip| self.parole_strikes.contains_key(&ip))
+            .unwrap_or(false);
 
         // Paroled peer: only allow blocks on a single piece exclusively owned by this IP
         // so poisoners are isolated onto solo pieces and banned cleanly.
@@ -553,14 +595,37 @@ impl PiecePicker {
                 self.pick_from_piece(pid, max_requests, now, &mut out, Some(ip));
                 return out;
             }
-            let next_pid = (0..self.piece_count).find(|&p| {
-                self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32))
-            });
-            if let Some(p) = next_pid {
-                let sz = self.piece_size(p) as usize;
-                if self.can_open_active(sz) {
-                    self.pick_from_piece(p as u32, max_requests, now, &mut out, Some(ip));
+            // Keep at most 2 concurrent parole pieces across the swarm (outside normal active budget).
+            if self.parole_active_count() >= 2 {
+                return out;
+            }
+            let ram_range = self.active_ram_range();
+            let mut next_pid = None;
+            if let Some((rs, re)) = ram_range {
+                next_pid = (rs..re).find(|&p| {
+                    self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32))
+                });
+            } else {
+                if let Some((sw_start, sw_end)) = self.stream_window {
+                    next_pid = (sw_start..sw_end.min(self.piece_count)).find(|&p| {
+                        self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32))
+                    });
                 }
+                if next_pid.is_none() {
+                    next_pid = (0..self.piece_count)
+                        .filter(|&p| {
+                            self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32))
+                        })
+                        .min_by_key(|&p| match self.piece_priority[p] {
+                            FilePriority::High => 0u8,
+                            FilePriority::Normal => 1,
+                            FilePriority::Low => 2,
+                            FilePriority::Skip => 3,
+                        });
+                }
+            }
+            if let Some(p) = next_pid {
+                self.pick_from_piece(p as u32, max_requests, now, &mut out, Some(ip));
             }
             return out;
         }
@@ -608,7 +673,8 @@ impl PiecePicker {
         }
 
         // 3. Open new pieces only up to max_active_pieces AND max_active_bytes to cap RAM on mobile.
-        if self.active.len() < self.max_active_pieces && self.active_bytes() < self.max_active_bytes
+        if self.normal_active_count() < self.max_active_pieces
+            && self.active_bytes() < self.max_active_bytes
         {
             let ram_range = self.active_ram_range();
             let mut candidates: Vec<usize> = if let Some((rs, re)) = ram_range {
@@ -719,8 +785,9 @@ impl PiecePicker {
             .active
             .entry(pid)
             .or_insert_with(|| ActivePiece::new(size, parole_owner));
+        let mut added = 0usize;
         for bi in 0..ap.block_count {
-            if out.len() >= limit {
+            if added >= limit {
                 break;
             }
             if !ap.received[bi] && ap.requested[bi].is_none() {
@@ -731,6 +798,7 @@ impl PiecePicker {
                     begin,
                     length,
                 });
+                added += 1;
             }
         }
     }
@@ -792,10 +860,8 @@ impl PiecePicker {
         if bi >= ap.block_count || ap.received[bi] {
             return (false, None, Vec::new());
         }
-        // Reject unsolicited blocks that were never requested from any peer.
-        if ap.requested[bi].is_none() && !ap.dup_requested.contains(&bi) {
-            return (false, None, Vec::new());
-        }
+        // Per-peer solicitation is enforced via `inflight.remove(&req)` in session.rs so an
+        // unvalidated RejectRequest or slow-peer timeout cannot discard an honest peer's reply.
         let (expected_begin, expected_len) = ap.block_bounds(bi);
         if begin != expected_begin || block.len() != expected_len as usize {
             return (false, None, Vec::new());
@@ -840,26 +906,25 @@ impl PiecePicker {
     }
 }
 
-/// Simple token-bucket rate limiter (bytes per second; `0` = unlimited).
+/// GCRA-paced rate limiter (bytes per second; `0` = unlimited).
+/// Preserves exact spacing across concurrent callers without discarding debt.
 pub struct RateLimiter {
     limit_bps: u64,
-    tokens: f64,
-    last_refill: Instant,
+    next_free_at: Instant,
 }
 
 impl RateLimiter {
     pub fn new(limit_bps: u64) -> Self {
         Self {
             limit_bps,
-            tokens: limit_bps as f64,
-            last_refill: Instant::now(),
+            next_free_at: Instant::now(),
         }
     }
 
     pub fn set_limit(&mut self, limit_bps: u64) {
         self.limit_bps = limit_bps;
-        if limit_bps > 0 {
-            self.tokens = self.tokens.min(limit_bps as f64);
+        if limit_bps == 0 {
+            self.next_free_at = Instant::now();
         }
     }
 
@@ -868,25 +933,22 @@ impl RateLimiter {
     }
 
     pub fn consume(&mut self, bytes: u64) -> std::time::Duration {
-        if self.limit_bps == 0 {
+        if self.limit_bps == 0 || bytes == 0 {
             return std::time::Duration::ZERO;
         }
         let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-        let max_burst = (self.limit_bps as f64).max(32_768.0);
-        self.tokens = (self.tokens + elapsed * self.limit_bps as f64).min(max_burst);
-        let need = bytes as f64;
-        if self.tokens >= need {
-            self.tokens -= need;
-            std::time::Duration::ZERO
-        } else {
-            let deficit = need - self.tokens;
-            // Clamp negative debt so low-rate caps enforce spacing without starving peers indefinitely.
-            self.tokens = (self.tokens - need).max(-max_burst);
-            let wait_secs = deficit / self.limit_bps as f64;
-            std::time::Duration::from_secs_f64(wait_secs.clamp(0.0, 10.0))
-        }
+        // Allow at most 1 second of burst (minimum 16 KiB block) without dropping accumulated debt.
+        let burst_bytes = self.limit_bps.max(16_384);
+        let burst_dur =
+            std::time::Duration::from_secs_f64((burst_bytes as f64 / self.limit_bps as f64).min(1.0));
+        let earliest = now.checked_sub(burst_dur).unwrap_or(now);
+        let base = self.next_free_at.max(earliest);
+        let cost = std::time::Duration::from_secs_f64(bytes as f64 / self.limit_bps as f64);
+        // Reserve from `base` and keep `next_free_at` advancing cleanly so concurrent peers pace accurately.
+        self.next_free_at = base + cost;
+        // Return wait until the start of this caller's slot (capped at 10s to remain responsive to config changes).
+        base.saturating_duration_since(now)
+            .min(std::time::Duration::from_secs(10))
     }
 }
 
@@ -994,9 +1056,9 @@ mod tests {
         let r0 = pk.next_requests_for_peer(&[true, true], 1, &HashSet::new(), Some(ip1));
         assert_eq!(r0.len(), 1);
         assert_eq!(r0[0].piece, 0);
-        // Unsolicited block 1 must be rejected.
-        let (acc_unsol, _, _) = pk.record_block_from_peer(0, 16_384, &[0u8; 16_384], Some(ip2));
-        assert!(!acc_unsol);
+        // Unsolicited block on an inactive piece must be rejected.
+        let (acc_inactive, _, _) = pk.record_block_from_peer(1, 0, &[0u8; 16_384], Some(ip2));
+        assert!(!acc_inactive);
         // Skipping file 0 must evict piece 0 from active so file 1 (piece 1) can start immediately.
         pk.recompute_priorities(&[FilePriority::Skip, FilePriority::Normal]);
         let r1 = pk.next_requests_for_peer(&[true, true], 1, &HashSet::new(), Some(ip1));
@@ -1015,6 +1077,21 @@ mod tests {
         let owned = r_par1[0].piece;
         let r_par2 = pk.next_requests_for_peer(&[true, true], 2, &HashSet::new(), Some(ip2));
         assert!(r_par2.iter().all(|r| r.piece != owned));
+        // Wrong peer cannot deliver blocks to a parole-owned piece.
+        let (acc_wrong_owner, _, _) =
+            pk.record_block_from_peer(owned, 0, &[0u8; 16_384], Some(ip2));
+        assert!(!acc_wrong_owner);
+        // Disconnecting parole owner releases the piece so honest peers can immediately pick it.
+        pk.release_parole_owner(ip1);
+        pk.remove_parole(ip2);
+        let r_after_release = pk.next_requests_for_peer(&[true, true], 2, &HashSet::new(), Some(ip2));
+        assert!(r_after_release.iter().any(|r| r.piece == owned));
+        // Decaying strikes: 2 solo good pieces required to clear parole.
+        assert!(pk.is_paroled(ip1));
+        pk.clear_parole(ip1);
+        assert!(pk.is_paroled(ip1));
+        pk.clear_parole(ip1);
+        assert!(!pk.is_paroled(ip1));
 
         // Active byte cap prevents opening a second 32 KiB piece when budget is 32 KiB.
         let mut pk2 = PiecePicker::new(&meta, vec![false; 2], &[FilePriority::Normal, FilePriority::Normal]);
@@ -1023,5 +1100,23 @@ mod tests {
         pk2.set_stream_window(0, 2);
         let capped = pk2.next_requests(&[true, true], 8, &HashSet::new());
         assert!(capped.iter().all(|r| r.piece == 0));
+
+        // RejectRequest / release_request must not cause honest peer replies to be discarded.
+        pk2.release_request(&capped[0]);
+        let (acc_honest, _, _) =
+            pk2.record_block_from_peer(capped[0].piece, capped[0].begin, &[0u8; 16_384], Some(ip1));
+        assert!(acc_honest);
+    }
+
+    #[test]
+    fn rate_limiter_gcra_paces_concurrent_callers_accurately() {
+        // 16 KiB/s cap: burst allows ~16 KiB immediately; each subsequent 16 KiB advances slot by ~1s.
+        let mut rl = RateLimiter::new(16_384);
+        let w0 = rl.consume(16_384);
+        let w1 = rl.consume(16_384);
+        let w2 = rl.consume(16_384);
+        assert_eq!(w0, std::time::Duration::ZERO);
+        assert!(w1.as_secs_f64() >= 0.9 && w1.as_secs_f64() <= 1.2);
+        assert!(w2.as_secs_f64() >= 1.9 && w2.as_secs_f64() <= 2.2);
     }
 }
