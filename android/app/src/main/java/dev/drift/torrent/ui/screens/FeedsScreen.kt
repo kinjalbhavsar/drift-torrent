@@ -242,11 +242,15 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(folder.label, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "${if (folder.isSafUri) "SAF" else folder.uriOrPath} · ${if (folder.autoStart) "Auto-start" else "Paused"}${if (folder.deleteSourceAfterAdd) " · Delete .torrent" else ""}",
+                                "${if (folder.enabled) "Enabled" else "Disabled"} · ${if (folder.isSafUri) "SAF" else folder.uriOrPath} · ${if (folder.autoStart) "Auto-start" else "Paused"}${if (folder.deleteSourceAfterAdd) " · Delete .torrent" else ""}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (folder.enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                             )
                         }
+                        Switch(
+                            checked = folder.enabled,
+                            onCheckedChange = { enabled -> viewModel.toggleWatchedFolder(folder, enabled) }
+                        )
                         IconButton(onClick = { pendingDeleteFolder = folder }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove watched folder")
                         }

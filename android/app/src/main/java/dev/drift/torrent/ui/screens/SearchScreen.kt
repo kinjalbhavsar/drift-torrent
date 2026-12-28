@@ -313,6 +313,15 @@ fun SearchScreen(viewModel: DriftViewModel) {
                         label = { Text(if (kind == "TORZNAB") "Torznab URL (e.g. http://nas:9696/1/api)" else "URL template ({searchTerms})") },
                         singleLine = true
                     )
+                    if (baseUrl.trim().startsWith("http://", ignoreCase = true) &&
+                        !dev.drift.torrent.platform.TorznabClient.isPrivateHostUrl(baseUrl)
+                    ) {
+                        Text(
+                            "Warning: Public http:// transmits search queries and API keys in cleartext. Use https:// when possible.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                     if (kind == "TORZNAB") {
                         OutlinedTextField(
                             value = apiKey,
@@ -326,9 +335,9 @@ fun SearchScreen(viewModel: DriftViewModel) {
             },
             confirmButton = {
                 Button(
-                    enabled = name.isNotBlank() && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")),
+                    enabled = name.isNotBlank() && (baseUrl.trim().startsWith("http://", true) || baseUrl.trim().startsWith("https://", true)),
                     onClick = {
-                        viewModel.addSearchIndexer(name, baseUrl, kind, apiKey)
+                        viewModel.addSearchIndexer(name, baseUrl.trim(), kind, apiKey)
                         showAddIndexer = false
                     }
                 ) { Text("Save") }

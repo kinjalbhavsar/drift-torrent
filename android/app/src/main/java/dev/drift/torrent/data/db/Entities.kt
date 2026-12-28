@@ -81,6 +81,26 @@ data class ExportedTorrentEntity(
 )
 
 @Entity(
+    tableName = "exported_files",
+    primaryKeys = ["infoHash", "treeUri", "relativePath"]
+)
+data class ExportedFileEntity(
+    val infoHash: String,
+    val treeUri: String,
+    val relativePath: String,
+    val exportedAtEpochMs: Long
+)
+
+@Entity(tableName = "saf_export_attempts")
+data class SafExportAttemptEntity(
+    @PrimaryKey val infoHash: String,
+    val treeUri: String,
+    val attempts: Int,
+    val nextRetryEpochMs: Long,
+    val lastError: String? = null
+)
+
+@Entity(
     tableName = "torrent_tags",
     primaryKeys = ["infoHash", "tag"]
 )

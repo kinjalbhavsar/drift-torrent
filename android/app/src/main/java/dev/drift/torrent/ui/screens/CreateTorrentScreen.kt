@@ -106,10 +106,29 @@ fun CreateTorrentScreen(
 
     fun sanitizeSafSegment(raw: String, fallback: String): String {
         val cleaned = raw
-            .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .replace(Regex("""[/\\:*?"<>|\u0000-\u001F]"""), "_")
             .replace("..", "_")
             .trim { it == '.' || it.isWhitespace() }
         return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") fallback else cleaned
+    }
+
+    fun allocateUniqueFile(parent: File, requestedName: String, cacheRoot: File): File {
+        val dot = requestedName.lastIndexOf('.')
+        val stem = if (dot > 0) requestedName.substring(0, dot) else requestedName
+        val ext = if (dot > 0) requestedName.substring(dot) else ""
+        var candidate = File(parent, requestedName)
+        var suffix = 1
+        while (true) {
+            if (!StorageHelper.isWithinDir(cacheRoot, candidate)) {
+                error("Unsafe destination path outside staging directory")
+            }
+            if (!candidate.exists() && candidate.createNewFile()) {
+                return candidate
+            }
+            if (suffix > 999) error("Too many filename collisions for '$requestedName'")
+            candidate = File(parent, "$stem ($suffix)$ext")
+            suffix++
+        }
     }
 
     fun copyStreamCheckingSpace(input: java.io.InputStream, dst: File, cacheRoot: File) {
@@ -162,36 +181,42 @@ fun CreateTorrentScreen(
         scope.launch {
             busy = true
             busyStatus = "Copying source file…"
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val cacheDir = File(context.cacheDir, "create_src").apply {
-                        deleteRecursively()
-                        mkdirs()
-                    }
+            val cacheDir = File(context.cacheDir, "create_src")
+            var succeeded = false
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    cacheDir.deleteRecursively()
+                    cacheDir.mkdirs()
                     val rawName = StorageHelper.queryDisplayName(context, uri)
                         ?: uri.lastPathSegment?.substringAfterLast('/')
                         ?: "payload.bin"
                     val safeName = sanitizeSafSegment(rawName, "payload.bin")
-                    val dst = File(cacheDir, safeName)
-                    if (!StorageHelper.isWithinDir(cacheDir, dst)) {
-                        error("Unsafe source filename")
-                    }
                     val free = StorageHelper.availableBytes(cacheDir.absolutePath)
                     if (free in 0L until (16L * 1024L * 1024L)) {
                         error("Not enough free space to stage source file")
                     }
+                    val dst = allocateUniqueFile(cacheDir, safeName, cacheDir)
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         copyStreamCheckingSpace(input, dst, cacheDir)
                     } ?: error("Cannot read selected file")
                     Triple(cacheDir, dst.absolutePath, rawName)
                 }
-            }.onSuccess { (cacheDir, path, label) ->
-                tempCacheRoot = cacheDir
-                sourcePath = path
-                sourceLabel = label
+                tempCacheRoot = res.first
+                sourcePath = res.second
+                sourceLabel = res.third
                 errorText = null
-            }.onFailure { errorText = it.message }
-            busy = false
+                succeeded = true
+            } catch (t: Throwable) {
+                errorText = t.message
+                if (t is kotlinx.coroutines.CancellationException) throw t
+            } finally {
+                if (!succeeded) {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { cacheDir.deleteRecursively() }
+                    }
+                }
+                busy = false
+            }
         }
     }
 
@@ -203,13 +228,13 @@ fun CreateTorrentScreen(
         scope.launch {
             busy = true
             busyStatus = "Copying folder contents…"
-            runCatching {
-                withContext(Dispatchers.IO) {
+            val cacheRoot = File(context.cacheDir, "create_src")
+            var succeeded = false
+            try {
+                val res = withContext(Dispatchers.IO) {
                     val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: error("Cannot open folder")
-                    val cacheRoot = File(context.cacheDir, "create_src").apply {
-                        deleteRecursively()
-                        mkdirs()
-                    }
+                    cacheRoot.deleteRecursively()
+                    cacheRoot.mkdirs()
                     val rawFolder = rootDoc.name ?: "folder"
                     val folderName = sanitizeSafSegment(rawFolder, "folder")
                     val targetDir = File(cacheRoot, folderName)
@@ -219,7 +244,7 @@ fun CreateTorrentScreen(
                     targetDir.mkdirs()
                     fun copyDoc(doc: DocumentFile, dstDir: File) {
                         doc.listFiles().forEach { child ->
-                            val rawChild = child.name ?: return@forEach
+                            val rawChild = child.name ?: error("Folder contains an unnamed unreadable entry")
                             val nm = sanitizeSafSegment(rawChild, "item")
                             val childDst = File(dstDir, nm)
                             if (!StorageHelper.isWithinDir(cacheRoot, childDst)) {
@@ -229,22 +254,32 @@ fun CreateTorrentScreen(
                                 childDst.mkdirs()
                                 copyDoc(child, childDst)
                             } else if (child.isFile) {
-                                context.contentResolver.openInputStream(child.uri)?.use { input ->
-                                    copyStreamCheckingSpace(input, childDst, cacheRoot)
-                                }
+                                val uniqueDst = allocateUniqueFile(dstDir, nm, cacheRoot)
+                                val input = context.contentResolver.openInputStream(child.uri)
+                                    ?: error("Cannot read '$rawChild' in selected folder")
+                                input.use { copyStreamCheckingSpace(it, uniqueDst, cacheRoot) }
                             }
                         }
                     }
                     copyDoc(rootDoc, targetDir)
                     Triple(cacheRoot, targetDir.absolutePath, rawFolder)
                 }
-            }.onSuccess { (cacheRoot, path, label) ->
-                tempCacheRoot = cacheRoot
-                sourcePath = path
-                sourceLabel = "Folder: $label"
+                tempCacheRoot = res.first
+                sourcePath = res.second
+                sourceLabel = "Folder: ${res.third}"
                 errorText = null
-            }.onFailure { errorText = it.message }
-            busy = false
+                succeeded = true
+            } catch (t: Throwable) {
+                errorText = t.message
+                if (t is kotlinx.coroutines.CancellationException) throw t
+            } finally {
+                if (!succeeded) {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { cacheRoot.deleteRecursively() }
+                    }
+                }
+                busy = false
+            }
         }
     }
 
@@ -474,8 +509,13 @@ fun CreateTorrentScreen(
                                                 if (free in 0L until (res.totalBytes + 16L * 1024L * 1024L)) {
                                                     error("Not enough free space to copy source for seeding")
                                                 }
-                                                if (srcFile.isDirectory) srcFile.copyRecursively(dst, overwrite = false)
-                                                else srcFile.copyTo(dst, overwrite = false)
+                                                if (srcFile.isDirectory) {
+                                                    if (!srcFile.copyRecursively(dst, overwrite = false)) {
+                                                        error("Failed to copy directory contents for seeding")
+                                                    }
+                                                } else {
+                                                    srcFile.copyTo(dst, overwrite = false)
+                                                }
                                                 outDir.absolutePath
                                             } else {
                                                 srcFile.parentFile?.absolutePath ?: outDir.absolutePath

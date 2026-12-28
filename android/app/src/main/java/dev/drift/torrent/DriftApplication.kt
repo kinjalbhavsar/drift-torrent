@@ -46,16 +46,19 @@ class DriftApplication : Application(), Configuration.Provider {
     lateinit var engineRepo: DriftEngineRepository
         private set
 
-    private val _needsRelock = MutableStateFlow(false)
-    val needsRelock: StateFlow<Boolean> = _needsRelock.asStateFlow()
-
     private val _isUnlocked = MutableStateFlow(false)
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
+
+    private val _biometricLockEnabled = MutableStateFlow(false)
+    val biometricLockEnabled: StateFlow<Boolean> = _biometricLockEnabled.asStateFlow()
 
     @Volatile
     private var suppressRelockUntilElapsedMs: Long = 0L
     @Volatile
     private var backgroundedWhileSuppressedAtMs: Long = 0L
+    @Volatile
+    private var startedActivityCount: Int = 0
+    private val activityCountLock = Any()
 
     private val lockCachePrefs by lazy {
         getSharedPreferences(LOCK_CACHE_PREFS, Context.MODE_PRIVATE)
@@ -75,6 +78,7 @@ class DriftApplication : Application(), Configuration.Provider {
         database = DriftDatabase.getInstance(this)
         settingsRepo = SettingsRepository(this)
         networkGuard = NetworkGuard(this)
+        _biometricLockEnabled.value = isBiometricLockEnabledSync()
 
         runCatching {
             registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
@@ -100,16 +104,7 @@ class DriftApplication : Application(), Configuration.Provider {
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                val now = SystemClock.elapsedRealtime()
-                val bgAt = backgroundedWhileSuppressedAtMs
-                backgroundedWhileSuppressedAtMs = 0L
-                val km = getSystemService(KeyguardManager::class.java)
-                val deviceLocked = km?.isDeviceLocked == true
-                if (deviceLocked || (bgAt > 0L && now - bgAt > EXTERNAL_PICKER_GRACE_MS)) {
-                    forceRelock()
-                } else {
-                    clearRelockSuppression()
-                }
+                checkAndEnforceRelockSync()
             }
 
             override fun onStop(owner: LifecycleOwner) {
@@ -134,14 +129,40 @@ class DriftApplication : Application(), Configuration.Provider {
     fun isBiometricLockEnabledSync(): Boolean =
         lockCachePrefs.getBoolean(KEY_BIOMETRIC_LOCK, false)
 
+    fun isLockedNow(): Boolean = _biometricLockEnabled.value && !_isUnlocked.value
+
     fun updateSecureScreenCache(secureScreen: Boolean, biometricLock: Boolean) {
+        _biometricLockEnabled.value = biometricLock
         lockCachePrefs.edit()
             .putBoolean(KEY_SECURE_OR_BIOMETRIC, secureScreen || biometricLock)
             .putBoolean(KEY_BIOMETRIC_LOCK, biometricLock)
             .apply()
     }
 
+    fun checkAndEnforceRelockSync() {
+        val now = SystemClock.elapsedRealtime()
+        val bgAt = backgroundedWhileSuppressedAtMs
+        val km = getSystemService(KeyguardManager::class.java)
+        val deviceLocked = km?.isDeviceLocked == true
+        if (deviceLocked || (bgAt > 0L && now - bgAt > EXTERNAL_PICKER_GRACE_MS)) {
+            forceRelock()
+        } else if (bgAt > 0L) {
+            clearRelockSuppression()
+        }
+    }
+
+    fun onActivityStarted() {
+        synchronized(activityCountLock) {
+            startedActivityCount++
+        }
+        checkAndEnforceRelockSync()
+    }
+
     fun onActivityStoppedNonConfig() {
+        val becameZero = synchronized(activityCountLock) {
+            if (startedActivityCount > 0) startedActivityCount--
+            startedActivityCount == 0
+        }
         val now = SystemClock.elapsedRealtime()
         if (now < suppressRelockUntilElapsedMs) {
             if (backgroundedWhileSuppressedAtMs == 0L) {
@@ -150,8 +171,14 @@ class DriftApplication : Application(), Configuration.Provider {
             return
         }
         val km = getSystemService(KeyguardManager::class.java)
-        if (km?.isDeviceLocked == true) {
+        if (becameZero || km?.isDeviceLocked == true) {
             forceRelock()
+        }
+    }
+
+    fun onActivityStoppedConfigChange() {
+        synchronized(activityCountLock) {
+            if (startedActivityCount > 0) startedActivityCount--
         }
     }
 
@@ -168,17 +195,11 @@ class DriftApplication : Application(), Configuration.Provider {
     fun forceRelock() {
         clearRelockSuppression()
         _isUnlocked.value = false
-        _needsRelock.value = true
     }
 
     fun markUnlocked() {
         clearRelockSuppression()
         _isUnlocked.value = true
-        _needsRelock.value = false
-    }
-
-    fun clearRelockFlag() {
-        _needsRelock.value = false
     }
 
     fun viewModelFactory(): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -200,7 +221,14 @@ class DriftApplication : Application(), Configuration.Provider {
                 database = database,
                 defaultSaveDir = engineRepo.defaultSaveDir,
                 stateDir = engineRepo.engineStateDir,
-                engineInitErrorFlow = engineRepo.engineInitError
+                engineInitErrorFlow = engineRepo.engineInitError,
+                activeTvPairingPinFlow = engineRepo.activeTvPairingPin,
+                safExportFailuresFlow = engineRepo.safExportFailures,
+                onStartTvPairingPinFn = { pin, port, user, useTls, bindLanOnly, ttlMs ->
+                    engineRepo.startTvPairingPin(pin, port, user, useTls, bindLanOnly, ttlMs)
+                },
+                onStopTvPairingPinFn = { engineRepo.stopTvPairingPin() },
+                onRetrySafExportFn = { ih -> engineRepo.retrySafExport(ih) }
             ) as T
         }
     }

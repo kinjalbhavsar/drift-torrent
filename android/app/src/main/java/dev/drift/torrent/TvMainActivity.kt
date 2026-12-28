@@ -59,6 +59,7 @@ class TvMainActivity : AppCompatActivity() {
             applyLocale(s.appLanguageTag)
             app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
             applySecureFlag(s.secureScreen || s.biometricLock)
+            app.checkAndEnforceRelockSync()
             if (s.biometricLock && !app.isUnlocked.value) {
                 lockedState = true
                 lockStateLoaded = true
@@ -70,8 +71,10 @@ class TvMainActivity : AppCompatActivity() {
             }
         }
         lifecycleScope.launch {
-            app.isUnlocked.collect { isOpen ->
-                lockedState = !isOpen && app.settingsRepo.current().biometricLock
+            kotlinx.coroutines.flow.combine(app.isUnlocked, app.biometricLockEnabled) { isOpen, lockEnabled ->
+                lockEnabled && !isOpen
+            }.collect { shouldLock ->
+                lockedState = shouldLock
             }
         }
         lifecycleScope.launch {
@@ -83,35 +86,40 @@ class TvMainActivity : AppCompatActivity() {
 
         setContent {
             DriftTheme(themeMode = dev.drift.torrent.data.prefs.ThemeMode.DARK, dynamicColor = false, amoledBlack = true) {
-                when {
-                    !lockStateLoaded -> Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) { }
-                    lockedState -> TvTheme(colorScheme = DriftTvColors) {
-                        Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) {
-                            val unlockFocus = remember { FocusRequester() }
-                            LaunchedEffect(Unit) { runCatching { unlockFocus.requestFocus() } }
-                            Column(
-                                Modifier
-                                    .fillMaxSize()
-                                    .padding(48.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                TvText(stringResource(R.string.biometric_locked_message), color = Color(0xFFE6ECF4))
-                                lockError?.let {
-                                    Spacer(Modifier.height(8.dp))
-                                    TvText(it, color = Color(0xFFFF8A80))
-                                }
-                                Spacer(Modifier.height(16.dp))
-                                TvButton(
-                                    onClick = { promptUnlock() },
-                                    modifier = Modifier.focusRequester(unlockFocus)
+                androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+                    if (lockStateLoaded) {
+                        DriftTvApp(viewModel = viewModel)
+                    }
+                    if (!lockStateLoaded) {
+                        Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) { }
+                    } else if (lockedState) {
+                        TvTheme(colorScheme = DriftTvColors) {
+                            Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) {
+                                val unlockFocus = remember { FocusRequester() }
+                                LaunchedEffect(Unit) { runCatching { unlockFocus.requestFocus() } }
+                                Column(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .padding(48.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
                                 ) {
-                                    TvText(stringResource(R.string.biometric_unlock_button))
+                                    TvText(stringResource(R.string.biometric_locked_message), color = Color(0xFFE6ECF4))
+                                    lockError?.let {
+                                        Spacer(Modifier.height(8.dp))
+                                        TvText(it, color = Color(0xFFFF8A80))
+                                    }
+                                    Spacer(Modifier.height(16.dp))
+                                    TvButton(
+                                        onClick = { promptUnlock() },
+                                        modifier = Modifier.focusRequester(unlockFocus)
+                                    ) {
+                                        TvText(stringResource(R.string.biometric_unlock_button))
+                                    }
                                 }
                             }
                         }
                     }
-                    else -> DriftTvApp(viewModel = viewModel)
                 }
             }
         }
@@ -119,6 +127,10 @@ class TvMainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        app.onActivityStarted()
+        if (app.isLockedNow()) {
+            lockedState = true
+        }
         if (lockStateLoaded && lockedState) {
             promptUnlock()
         }
@@ -130,7 +142,9 @@ class TvMainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && app.isBiometricLockEnabledSync()) {
+        if (isChangingConfigurations) {
+            app.onActivityStoppedConfigChange()
+        } else {
             app.onActivityStoppedNonConfig()
         }
         super.onStop()

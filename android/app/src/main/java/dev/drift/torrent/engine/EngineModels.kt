@@ -11,6 +11,7 @@ enum class TorrentStatus {
     SEEDING,
     COMPLETED,
     PAUSED,
+    CONSTRAINT_PAUSED,
     BLOCKED_BY_VPN,
     ERROR;
 
@@ -26,6 +27,7 @@ enum class TorrentStatus {
             SEEDING -> "Seeding"
             COMPLETED -> "Completed"
             PAUSED -> "Paused"
+            CONSTRAINT_PAUSED -> "Paused (Constraint)"
             BLOCKED_BY_VPN -> "VPN Blocked"
             ERROR -> "Error"
         }
@@ -64,6 +66,7 @@ data class TorrentSummaryUi(
     val infoHash: String,
     val name: String,
     val state: TorrentStatus,
+    val userPaused: Boolean = false,
     val progress: Float,
     val totalBytes: Long,
     val completedBytes: Long,

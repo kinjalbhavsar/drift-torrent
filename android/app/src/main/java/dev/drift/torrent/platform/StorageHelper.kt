@@ -63,15 +63,20 @@ object StorageHelper {
 
     fun isInternalAppPrivatePath(context: Context, path: String): Boolean = runCatching {
         val target = File(path).canonicalFile.toPath()
-        val dataRoot = context.dataDir.canonicalFile
-        val forbidden = listOf(
-            File(dataRoot, "databases"),
-            File(dataRoot, "shared_prefs"),
-            File(dataRoot, "code_cache"),
-            File(dataRoot, "files/datastore"),
-            File(dataRoot, "files/engine_state")
-        )
-        forbidden.any { target.startsWith(it.canonicalFile.toPath()) }
+        val allowedDownloads = File(context.filesDir, "downloads").canonicalFile.toPath()
+        if (target.startsWith(allowedDownloads)) {
+            return@runCatching false
+        }
+        val forbidden = buildList {
+            add(context.dataDir.canonicalFile.toPath())
+            runCatching {
+                context.createDeviceProtectedStorageContext().dataDir.canonicalFile.toPath()
+            }.getOrNull()?.let { add(it) }
+            context.noBackupFilesDir?.let { add(it.canonicalFile.toPath()) }
+            add(context.cacheDir.canonicalFile.toPath())
+            add(context.codeCacheDir.canonicalFile.toPath())
+        }
+        forbidden.any { f -> target.startsWith(f) || f.startsWith(target) }
     }.getOrDefault(true)
 
     fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
@@ -148,8 +153,9 @@ object StorageHelper {
 
     /**
      * Copy a completed file to a SAF directory tree, preserving subdirectory hierarchy.
-     * Never deletes or overwrites pre-existing user files or directories — collisions are
-     * resolved to unique sibling names (`name (1).ext`, `name (2).ext`, ...).
+     * Writes to a sibling `.drift-part` document first, performs a best-effort `Os.fstatvfs`
+     * space check on the destination FD, then renames to the final unique sibling name so
+     * interrupted copies never leave truncated final files or create duplicate `(1)` retries.
      */
     fun exportToSafTree(
         context: Context,
@@ -172,7 +178,6 @@ object StorageHelper {
             }
         }
         val requestedName = segments.last()
-        val mime = guessMimeType(requestedName)
         val dot = requestedName.lastIndexOf('.')
         val stem = if (dot > 0) requestedName.substring(0, dot) else requestedName
         val ext = if (dot > 0) requestedName.substring(dot) else ""
@@ -183,31 +188,73 @@ object StorageHelper {
             finalName = "$stem ($suffix)$ext"
             suffix++
         }
-        val target = dir.createFile(mime, finalName) ?: return false
-        if (!target.isFile) {
-            runCatching { target.delete() }
+        val tempName = ".$finalName.drift-part"
+        runCatching { dir.findFile(tempName)?.takeIf { it.isFile }?.delete() }
+        val tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
+        if (!tempDoc.isFile) {
+            runCatching { tempDoc.delete() }
             return false
         }
-        var copyCompleted = false
+        val expectedLen = sourceFile.length()
+        var finalized = false
         return runCatching {
-            val out = context.contentResolver.openOutputStream(target.uri) ?: error("Output stream unavailable")
-            out.use { stream ->
-                sourceFile.inputStream().use { input -> input.copyTo(stream) }
+            val pfd = context.contentResolver.openFileDescriptor(tempDoc.uri, "w")
+                ?: error("Output descriptor unavailable")
+            pfd.use { fd ->
+                val st = runCatching { android.system.Os.fstatvfs(fd.fileDescriptor) }.getOrNull()
+                if (st != null && expectedLen > 0L && st.f_bavail > 0L && st.f_bsize > 0L &&
+                    st.f_bavail <= Long.MAX_VALUE / st.f_bsize
+                ) {
+                    val availBytes = st.f_bavail * st.f_bsize
+                    if (availBytes < expectedLen) {
+                        error("Insufficient space on SAF destination")
+                    }
+                }
+                java.io.FileOutputStream(fd.fileDescriptor).use { out ->
+                    sourceFile.inputStream().use { input -> input.copyTo(out) }
+                    out.flush()
+                    runCatching { fd.fileDescriptor.sync() }
+                }
             }
-            copyCompleted = true
-            true
+            val renamed = runCatching {
+                android.provider.DocumentsContract.renameDocument(
+                    context.contentResolver,
+                    tempDoc.uri,
+                    finalName
+                )
+            }.getOrNull()
+            if (renamed != null) {
+                finalized = true
+                true
+            } else {
+                false
+            }
         }.getOrElse {
-            if (!copyCompleted) {
-                runCatching { target.delete() }
-            }
             false
+        }.also {
+            if (!finalized) {
+                runCatching { tempDoc.delete() }
+            }
         }
     }
 
-    fun openLocalFile(context: Context, file: File): Boolean {
-        if (!file.exists()) return false
+    enum class OpenFileResult {
+        OPENED,
+        NOT_FOUND,
+        OUTSIDE_FILE_PROVIDER_ROOT,
+        FAILED
+    }
+
+    fun openLocalFileResult(context: Context, file: File): OpenFileResult {
+        if (!file.exists()) return OpenFileResult.NOT_FOUND
+        val uri = try {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (_: IllegalArgumentException) {
+            return OpenFileResult.OUTSIDE_FILE_PROVIDER_ROOT
+        } catch (_: Throwable) {
+            return OpenFileResult.FAILED
+        }
         return runCatching {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, guessMimeType(file.name))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -215,9 +262,12 @@ object StorageHelper {
             context.startActivity(Intent.createChooser(intent, "Open with").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             })
-            true
-        }.getOrDefault(false)
+            OpenFileResult.OPENED
+        }.getOrDefault(OpenFileResult.FAILED)
     }
+
+    fun openLocalFile(context: Context, file: File): Boolean =
+        openLocalFileResult(context, file) == OpenFileResult.OPENED
 
     fun openStreamUrl(context: Context, streamUrl: String, filename: String): Boolean {
         return runCatching {

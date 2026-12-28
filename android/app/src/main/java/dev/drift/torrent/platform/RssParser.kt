@@ -26,6 +26,21 @@ object RssParser {
         val trimmed = pattern.trim()
         if (trimmed.isEmpty()) return null
         if (trimmed.length > MAX_REGEX_LEN) return "Exceeds $MAX_REGEX_LEN characters"
+        val ffiRes = try {
+            Result.success(uniffi.drift_core.validateRssRegex(trimmed))
+        } catch (_: LinkageError) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (ffiRes != null) {
+            return ffiRes.getOrNull()
+        }
+        return validateRegexJvmFallback(trimmed)
+    }
+
+    internal fun validateRegexJvmFallback(trimmed: String): String? {
+        if (trimmed.length > MAX_REGEX_LEN) return "Exceeds $MAX_REGEX_LEN characters"
         if (Regex("""\\[1-9]|\\k<""").containsMatchIn(trimmed)) {
             return "Backreferences not allowed"
         }
@@ -37,14 +52,16 @@ object RssParser {
         }
         val stack = ArrayDeque<GroupState>()
         var inCharClass = false
-        var prevAtomUnbounded = false
+        var prevUnboundedToken: String? = null
+        var currentAtomToken = ""
         var currentAtomCanQuantify = false
         var branchUnboundedCount = 0
         var i = 0
         while (i < trimmed.length) {
             val c = trimmed[i]
             if (c == '\\') {
-                if (currentAtomCanQuantify) prevAtomUnbounded = false
+                if (currentAtomCanQuantify) prevUnboundedToken = null
+                currentAtomToken = if (i + 1 < trimmed.length) "\\${trimmed[i + 1]}" else "\\"
                 currentAtomCanQuantify = true
                 i += 2
                 continue
@@ -52,6 +69,7 @@ object RssParser {
             if (inCharClass) {
                 if (c == ']') {
                     inCharClass = false
+                    currentAtomToken = "class"
                     currentAtomCanQuantify = true
                 }
                 i++
@@ -59,13 +77,15 @@ object RssParser {
             }
             when (c) {
                 '[' -> {
-                    if (currentAtomCanQuantify) prevAtomUnbounded = false
+                    if (currentAtomCanQuantify) prevUnboundedToken = null
                     inCharClass = true
+                    currentAtomToken = "class"
                     currentAtomCanQuantify = false
                 }
                 '(' -> {
-                    if (currentAtomCanQuantify) prevAtomUnbounded = false
+                    if (currentAtomCanQuantify) prevUnboundedToken = null
                     stack.addLast(GroupState())
+                    currentAtomToken = ""
                     currentAtomCanQuantify = false
                     if (i + 1 < trimmed.length && trimmed[i + 1] == '?') {
                         i += 2
@@ -88,25 +108,29 @@ object RssParser {
                             parent.hasQuantifier = parent.hasQuantifier || group.hasQuantifier || groupQuantified
                             parent.hasAlternation = parent.hasAlternation || group.hasAlternation
                         }
-                        prevAtomUnbounded = next == '*' || next == '+' || next == '{'
-                        currentAtomCanQuantify = !groupQuantified
+                        // Do NOT mark prevUnboundedToken before visiting the group's quantifier token itself,
+                        // otherwise valid expressions like `(ab)+` or `(ep)+` falsely fail as adjacent quantifiers.
+                        prevUnboundedToken = null
+                        currentAtomToken = "group"
+                        currentAtomCanQuantify = true
                     }
                 }
                 '|' -> {
                     stack.lastOrNull()?.hasAlternation = true
-                    prevAtomUnbounded = false
+                    prevUnboundedToken = null
+                    currentAtomToken = ""
                     currentAtomCanQuantify = false
-                    branchUnboundedCount = 0
+                    if (stack.isEmpty()) branchUnboundedCount = 0
                 }
                 '*', '+' -> {
-                    if (prevAtomUnbounded) {
+                    if (prevUnboundedToken != null && prevUnboundedToken == currentAtomToken) {
                         return "Adjacent unbounded quantifiers not allowed"
                     }
                     branchUnboundedCount++
                     if (branchUnboundedCount > 3) {
                         return "Too many unbounded quantifiers in one branch (max 3)"
                     }
-                    prevAtomUnbounded = true
+                    prevUnboundedToken = currentAtomToken.ifEmpty { null }
                     currentAtomCanQuantify = false
                     stack.lastOrNull()?.hasQuantifier = true
                 }
@@ -120,16 +144,16 @@ object RssParser {
                         val body = trimmed.substring(i + 1, close)
                         val isUnbounded = body.contains(',') && (body.endsWith(',') || body.substringAfter(',').trim().isEmpty())
                         if (isUnbounded) {
-                            if (prevAtomUnbounded) {
+                            if (prevUnboundedToken != null && prevUnboundedToken == currentAtomToken) {
                                 return "Adjacent unbounded quantifiers not allowed"
                             }
                             branchUnboundedCount++
                             if (branchUnboundedCount > 3) {
                                 return "Too many unbounded quantifiers in one branch (max 3)"
                             }
-                            prevAtomUnbounded = true
+                            prevUnboundedToken = currentAtomToken.ifEmpty { null }
                         } else {
-                            prevAtomUnbounded = false
+                            prevUnboundedToken = null
                         }
                         currentAtomCanQuantify = false
                         stack.lastOrNull()?.hasQuantifier = true
@@ -137,7 +161,8 @@ object RssParser {
                     }
                 }
                 else -> {
-                    if (currentAtomCanQuantify) prevAtomUnbounded = false
+                    if (currentAtomCanQuantify) prevUnboundedToken = null
+                    currentAtomToken = c.toString()
                     currentAtomCanQuantify = true
                 }
             }
@@ -150,43 +175,67 @@ object RssParser {
         val sb = StringBuilder()
         var depth = 1
         while (depth > 0) {
-            when (parser.next()) {
+            when (parser.nextToken()) {
                 XmlPullParser.TEXT, XmlPullParser.CDSECT -> sb.append(parser.text.orEmpty())
                 XmlPullParser.START_TAG -> depth++
                 XmlPullParser.END_TAG -> depth--
                 XmlPullParser.DOCDECL -> throw IllegalArgumentException("XML DOCTYPE is not allowed")
+                XmlPullParser.ENTITY_REF -> {
+                    val name = parser.name
+                    val resolved = parser.text
+                    if (resolved == null) {
+                        throw IllegalArgumentException("External or unresolved XML entity '&$name;' is not allowed")
+                    }
+                    sb.append(resolved)
+                }
                 XmlPullParser.END_DOCUMENT -> break
             }
         }
         return sb.toString().trim()
     }
 
-    class CompiledFilter(includeRegex: String, excludeRegex: String) {
-        private val inc: Regex? = compileSafe(includeRegex)
-        private val incInvalid: Boolean = includeRegex.isNotBlank() && inc == null
-        private val exc: Regex? = compileSafe(excludeRegex)
-        private val excInvalid: Boolean = excludeRegex.isNotBlank() && exc == null
+    class CompiledFilter(private val includeRegex: String, private val excludeRegex: String) {
+        val validationError: String? =
+            validateRegex(includeRegex)?.let { "Invalid include regex: $it" }
+                ?: validateRegex(excludeRegex)?.let { "Invalid exclude regex: $it" }
+
+        private val useRustFfi: Boolean by lazy {
+            try {
+                uniffi.drift_core.validateRssRegex("")
+                true
+            } catch (_: LinkageError) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private val inc: Regex? by lazy { if (useRustFfi) null else compileSafeJvm(includeRegex) }
+        private val exc: Regex? by lazy { if (useRustFfi) null else compileSafeJvm(excludeRegex) }
 
         fun matches(title: String): Boolean {
-            if (incInvalid || excInvalid) return false // fail closed on invalid regex
+            if (validationError != null) return false // fail closed on invalid regex
             val bounded = if (title.length > MAX_MATCH_TITLE_LEN) title.substring(0, MAX_MATCH_TITLE_LEN) else title
+            if (useRustFfi) {
+                return try {
+                    uniffi.drift_core.matchesRssFilter(bounded, includeRegex.trim(), excludeRegex.trim())
+                } catch (_: Throwable) {
+                    false
+                }
+            }
             val incOk = inc?.containsMatchIn(bounded) ?: true
             val excBlocked = exc?.containsMatchIn(bounded) ?: false
             return incOk && !excBlocked
         }
 
-        private fun compileSafe(pattern: String): Regex? {
+        private fun compileSafeJvm(pattern: String): Regex? {
             val trimmed = pattern.trim()
-            if (trimmed.isEmpty() || validateRegex(trimmed) != null) return null
+            if (trimmed.isEmpty() || validateRegexJvmFallback(trimmed) != null) return null
             return runCatching { Regex(trimmed, RegexOption.IGNORE_CASE) }.getOrNull()
         }
     }
 
     fun parse(xml: String): List<ParsedRssEntry> {
-        val withoutCdata = xml.replace(Regex("""<!\[CDATA\[.*?]]>""", RegexOption.DOT_MATCHES_ALL), "")
-        if (withoutCdata.contains("<!DOCTYPE", ignoreCase = true)) {
-            throw IllegalArgumentException("XML DOCTYPE is not allowed")
-        }
         val entries = mutableListOf<ParsedRssEntry>()
         val factory = XmlPullParserFactory.newInstance().apply {
             isNamespaceAware = false
@@ -204,6 +253,11 @@ object RssParser {
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.DOCDECL -> throw IllegalArgumentException("XML DOCTYPE is not allowed")
+                XmlPullParser.ENTITY_REF -> {
+                    if (parser.text == null) {
+                        throw IllegalArgumentException("XML entity reference is not allowed")
+                    }
+                }
                 XmlPullParser.START_TAG -> {
                     val tag = parser.name.lowercase()
                     if (tag == "item" || tag == "entry") {
@@ -255,7 +309,7 @@ object RssParser {
                     }
                 }
             }
-            event = parser.next()
+            event = parser.nextToken()
         }
         return entries
     }

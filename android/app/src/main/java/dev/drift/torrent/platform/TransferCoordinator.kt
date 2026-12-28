@@ -163,33 +163,50 @@ object TransferCoordinator {
     @Volatile
     private var fgsStarted = false
 
+    fun hasUserWantedTransfers(snap: dev.drift.torrent.engine.SessionSnapshotUi): Boolean =
+        snap.torrents.any {
+            !it.userPaused &&
+                it.state != dev.drift.torrent.engine.TorrentStatus.PAUSED &&
+                it.state != dev.drift.torrent.engine.TorrentStatus.ERROR
+        }
+
+    fun needsBackground(
+        snap: dev.drift.torrent.engine.SessionSnapshotUi,
+        webUiRunning: Boolean
+    ): Boolean = hasUserWantedTransfers(snap) || webUiRunning
+
     fun ensureBackgroundActive(
         context: Context,
         estimatedRemainingBytes: Long,
         wifiOnly: Boolean,
         webUiRunning: Boolean,
-        hasUserActiveTransfers: Boolean = true
+        hasUserActiveTransfers: Boolean = true,
+        allowUidtStart: Boolean = true
     ): Boolean {
         NotificationChannels.ensureCreated(context)
-        var ok = true
+        var uidtOk = true
+        var fgsOk = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             if (hasUserActiveTransfers) {
-                val uidtOk = scheduleUidtIfNeeded(context, estimatedRemainingBytes, wifiOnly)
-                ok = ok && uidtOk
+                uidtOk = if (allowUidtStart) {
+                    scheduleUidtIfNeeded(context, estimatedRemainingBytes, wifiOnly)
+                } else {
+                    hasValidPendingUidt(context, wifiOnly)
+                }
             } else {
                 val js = context.getSystemService(JobScheduler::class.java)
                 js?.cancel(UIDT_JOB_ID)
             }
             if (webUiRunning) {
-                ok = ok && startFgsIfNeeded(context)
+                fgsOk = startFgsIfNeeded(context)
             } else if (fgsStarted) {
                 runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
                 fgsStarted = false
             }
         } else {
-            ok = startFgsIfNeeded(context)
+            fgsOk = startFgsIfNeeded(context)
         }
-        return ok
+        return uidtOk && fgsOk
     }
 
     private fun startFgsIfNeeded(context: Context): Boolean {
@@ -216,21 +233,24 @@ object TransferCoordinator {
         }
     }
 
+    private fun hasValidPendingUidt(context: Context, wifiOnly: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val js = context.getSystemService(JobScheduler::class.java) ?: return false
+        val existing = js.getPendingJob(UIDT_JOB_ID) ?: return false
+        val existingReq = existing.requiredNetwork ?: return false
+        val existingWifiOnly = existingReq.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val allowsVpn = !existingReq.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        return existingWifiOnly == wifiOnly && allowsVpn
+    }
+
     private fun scheduleUidtIfNeeded(context: Context, remainingBytes: Long, wifiOnly: Boolean): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
         val js = context.getSystemService(JobScheduler::class.java) ?: return false
-        val existing = js.getPendingJob(UIDT_JOB_ID)
-        if (existing != null) {
-            val existingReq = existing.requiredNetwork
-            val existingWifiOnly = existingReq?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
-            val allowsVpn = existingReq != null && !existingReq.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            if (existingWifiOnly == wifiOnly && allowsVpn) {
-                return true // avoid 1s JobScheduler thrashing and post-restart reschedule failures
-            }
+        if (hasValidPendingUidt(context, wifiOnly)) {
+            return true // avoid 1s JobScheduler thrashing and post-restart reschedule failures
         }
         val netReq = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .apply {
                 if (wifiOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)

@@ -516,6 +516,7 @@ private fun TorrentSummaryFfi.toUi() = TorrentSummaryUi(
     infoHash = infoHash,
     name = name,
     state = state.toUi(),
+    userPaused = userPaused,
     progress = progress,
     totalBytes = totalBytes.toLong(),
     completedBytes = completedBytes.toLong(),
@@ -595,6 +596,7 @@ private fun TorrentStateFfi.toUi() = when (this) {
     TorrentStateFfi.SEEDING -> TorrentStatus.SEEDING
     TorrentStateFfi.COMPLETED -> TorrentStatus.COMPLETED
     TorrentStateFfi.PAUSED -> TorrentStatus.PAUSED
+    TorrentStateFfi.CONSTRAINT_PAUSED -> TorrentStatus.CONSTRAINT_PAUSED
     TorrentStateFfi.BLOCKED_BY_VPN -> TorrentStatus.BLOCKED_BY_VPN
     TorrentStateFfi.ERROR -> TorrentStatus.ERROR
 }

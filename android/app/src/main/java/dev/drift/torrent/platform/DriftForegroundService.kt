@@ -23,18 +23,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Fallback foreground service for API 31–33 and active LAN WebUI sessions.
- * Stays alive on `BLOCKED_BY_VPN`, stops immediately on API 35 `onTimeout()` via an independent
- * main-thread timer so blocking FFI calls can never trigger `ForegroundServiceDidNotStopInTimeException`,
- * and synchronizes WifiLock/WakeLock access across threads.
+ * Stays alive on `BLOCKED_BY_VPN` / `CONSTRAINT_PAUSED`, stops immediately on API 35 `onTimeout()`
+ * via an independent main-thread timer guarded by a monotonic [runGeneration] + `stopSelf(startId)`
+ * so stale handlers can never kill a restarted instance, and synchronizes WifiLock/WakeLock access.
  */
 class DriftForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val stopped = AtomicBoolean(false)
+    private val runGeneration = AtomicLong(0L)
     private val lockGuard = Any()
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -43,7 +43,7 @@ class DriftForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        stopped.set(false)
+        val gen = runGeneration.incrementAndGet()
         val app = application as DriftApplication
         val initialNotif = NotificationChannels.buildTransferNotification(
             this, "Drift is active", "Starting transfer monitor...", null
@@ -57,7 +57,7 @@ class DriftForegroundService : Service() {
             )
         }.isSuccess
         if (!fgOk) {
-            stopSelfSafely()
+            stopSelfSafely(gen, startId)
             return START_NOT_STICKY
         }
 
@@ -72,7 +72,7 @@ class DriftForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_STOP -> {
-                val forceStop = Runnable { stopSelfSafely() }
+                val forceStop = Runnable { stopSelfSafely(gen, startId) }
                 mainHandler.postDelayed(forceStop, TIMEOUT_STOP_DELAY_MS)
                 app.engineRepo.backgroundScopeLaunch {
                     try {
@@ -82,7 +82,7 @@ class DriftForegroundService : Service() {
                         }
                     } finally {
                         mainHandler.removeCallbacks(forceStop)
-                        mainHandler.post { stopSelfSafely() }
+                        mainHandler.post { stopSelfSafely(gen, startId) }
                     }
                 }
                 return START_NOT_STICKY
@@ -91,80 +91,89 @@ class DriftForegroundService : Service() {
 
         app.engineRepo.ensureStarted()
 
-        if (monitorJob?.isActive != true) {
-            monitorJob = scope.launch {
-                app.engineRepo.awaitReady()
-                app.engineRepo.refreshNowOnce()
-                val nm = getSystemService(NotificationManager::class.java)
-                var lastWakeRenewMs = 0L
-                while (isActive && !stopped.get()) {
-                    val snap = app.engineRepo.snapshot.value
-                    val webUi = app.engineRepo.webUiStatus.value
-                    val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
-                    val active = snap.torrents.filter { it.state.isActive }
-                    val webUiOnlyMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                    if (active.isNotEmpty()) {
-                        val nowMs = android.os.SystemClock.elapsedRealtime()
-                        if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
-                            acquireLocks()
-                            lastWakeRenewMs = nowMs
-                        }
-                    } else {
-                        releaseLocks()
-                        lastWakeRenewMs = 0L
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            app.engineRepo.awaitReady()
+            app.engineRepo.refreshNowOnce()
+            val nm = getSystemService(NotificationManager::class.java)
+            var lastWakeRenewMs = 0L
+            while (isActive && runGeneration.get() == gen) {
+                val snap = app.engineRepo.snapshot.value
+                val webUi = app.engineRepo.webUiStatus.value
+                val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
+                val active = snap.torrents.filter { it.state.isActive }
+                val webUiOnlyMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                if (active.isNotEmpty()) {
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+                        acquireLocks()
+                        lastWakeRenewMs = nowMs
                     }
-                    val shouldStayAlive = if (webUiOnlyMode) {
-                        webUi.running
-                    } else {
-                        active.isNotEmpty() || webUi.running || vpnBlocked
-                    }
-                    if (!shouldStayAlive) {
-                        mainHandler.post { stopSelfSafely() }
-                        break
-                    }
-                    val notif = when {
-                        vpnBlocked && !webUiOnlyMode -> NotificationChannels.buildTransferNotification(
-                            this@DriftForegroundService,
-                            getString(R.string.alert_vpn_disconnected),
-                            "Kill switch active — waiting for VPN",
-                            null,
-                            pauseAction = false
-                        )
-                        active.isNotEmpty() && !webUiOnlyMode -> {
-                            val pct = (active.map { it.progress }.average() * 100).toInt()
-                            NotificationChannels.buildTransferNotification(
-                                this@DriftForegroundService,
-                                "${active.size} active transfer${if (active.size == 1) "" else "s"}",
-                                "↓ ${StorageHelper.formatSpeed(snap.downloadSpeedBps)} · ↑ ${StorageHelper.formatSpeed(snap.uploadSpeedBps)}",
-                                pct,
-                                pauseAction = true
-                            )
-                        }
-                        else -> {
-                            val scheme = if (webUi.useTls) "https" else "http"
-                            NotificationChannels.buildTransferNotification(
-                                this@DriftForegroundService,
-                                "Drift WebUI running",
-                                "$scheme://LAN:${webUi.port}",
-                                null,
-                                pauseAction = true
-                            )
-                        }
-                    }
-                    if (!stopped.get()) {
-                        nm?.notify(NotificationChannels.TRANSFER_NOTIFICATION_ID, notif)
-                    }
-                    delay(2_000L)
+                } else {
+                    releaseLocks()
+                    lastWakeRenewMs = 0L
                 }
+                val shouldStayAlive = if (webUiOnlyMode) {
+                    webUi.running
+                } else {
+                    TransferCoordinator.needsBackground(snap, webUi.running)
+                }
+                if (!shouldStayAlive) {
+                    mainHandler.post { stopSelfSafely(gen, startId) }
+                    break
+                }
+                val notif = when {
+                    vpnBlocked && !webUiOnlyMode -> NotificationChannels.buildTransferNotification(
+                        this@DriftForegroundService,
+                        getString(R.string.alert_vpn_disconnected),
+                        "Kill switch active — waiting for VPN",
+                        null,
+                        pauseAction = false
+                    )
+                    active.isNotEmpty() && !webUiOnlyMode -> {
+                        val pct = (active.map { it.progress }.average() * 100).toInt()
+                        NotificationChannels.buildTransferNotification(
+                            this@DriftForegroundService,
+                            "${active.size} active transfer${if (active.size == 1) "" else "s"}",
+                            "↓ ${StorageHelper.formatSpeed(snap.downloadSpeedBps)} · ↑ ${StorageHelper.formatSpeed(snap.uploadSpeedBps)}",
+                            pct,
+                            pauseAction = true
+                        )
+                    }
+                    !webUiOnlyMode && TransferCoordinator.hasUserWantedTransfers(snap) -> {
+                        NotificationChannels.buildTransferNotification(
+                            this@DriftForegroundService,
+                            "Drift is active",
+                            "Waiting to resume transfers",
+                            null,
+                            pauseAction = true
+                        )
+                    }
+                    else -> {
+                        val scheme = if (webUi.useTls) "https" else "http"
+                        NotificationChannels.buildTransferNotification(
+                            this@DriftForegroundService,
+                            "Drift WebUI running",
+                            "$scheme://LAN:${webUi.port}",
+                            null,
+                            pauseAction = true
+                        )
+                    }
+                }
+                if (runGeneration.get() == gen) {
+                    nm?.notify(NotificationChannels.TRANSFER_NOTIFICATION_ID, notif)
+                }
+                delay(2_000L)
             }
         }
         return START_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        val gen = runGeneration.get()
         val app = application as DriftApplication
         // Guarantee stopSelfSafely() runs before Android 15+'s ~3s deadline even if FFI blocks.
-        val forceStop = Runnable { stopSelfSafely() }
+        val forceStop = Runnable { stopSelfSafely(gen, startId) }
         mainHandler.postDelayed(forceStop, TIMEOUT_STOP_DELAY_MS)
         app.engineRepo.backgroundScopeLaunch {
             try {
@@ -174,7 +183,7 @@ class DriftForegroundService : Service() {
                 app.engineRepo.stopWebUiIfRunning()
             } finally {
                 mainHandler.removeCallbacks(forceStop)
-                mainHandler.post { stopSelfSafely() }
+                mainHandler.post { stopSelfSafely(gen, startId) }
             }
         }
     }
@@ -212,17 +221,17 @@ class DriftForegroundService : Service() {
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
     }
 
-    private fun stopSelfSafely() {
-        if (!stopped.compareAndSet(false, true)) return
+    private fun stopSelfSafely(expectedGen: Long, startId: Int) {
+        if (!runGeneration.compareAndSet(expectedGen, expectedGen + 1L)) return
         monitorJob?.cancel()
         releaseLocks()
         TransferCoordinator.markFgsStopped()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        runCatching { stopSelf() }
+        runCatching { stopSelf(startId) }
     }
 
     override fun onDestroy() {
-        stopped.set(true)
+        runGeneration.incrementAndGet()
         mainHandler.removeCallbacksAndMessages(null)
         monitorJob?.cancel()
         releaseLocks()

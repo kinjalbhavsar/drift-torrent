@@ -16,27 +16,29 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android 14+ User-Initiated Data Transfer (UIDT) JobService.
  * Uses `JOB_END_NOTIFICATION_POLICY_REMOVE`, stays alive on `BLOCKED_BY_VPN`, transient constraint
- * pauses, and 0-peer seeding (user-intent keep-alive), guards JobService callbacks with an
- * [AtomicBoolean], and synchronizes WifiLock/WakeLock access.
+ * pauses, and 0-peer seeding (user-intent keep-alive), guards JobService callbacks with a
+ * monotonic [runGeneration] so stale runs never call `jobFinished` on a newer restart,
+ * and synchronizes WifiLock/WakeLock access.
  */
 class DriftUidtJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val jobStopped = AtomicBoolean(false)
+    private val runGeneration = AtomicLong(0L)
     private val lockGuard = Any()
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
-        jobStopped.set(false)
+        val gen = runGeneration.incrementAndGet()
         val app = application as DriftApplication
         app.engineRepo.ensureStarted()
         updateNotif(
+            gen,
             params,
             "Drift is active",
             "Monitoring transfers...",
@@ -51,13 +53,11 @@ class DriftUidtJobService : JobService() {
                 app.engineRepo.awaitReady()
                 app.engineRepo.refreshNowOnce()
                 var lastWakeRenewMs = 0L
-                while (isActive && !jobStopped.get()) {
+                while (isActive && runGeneration.get() == gen) {
                     val snap = app.engineRepo.snapshot.value
                     val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
                     val active = snap.torrents.filter { it.state.isActive }
-                    val userWanted = snap.torrents.any {
-                        it.state != TorrentStatus.PAUSED && it.state != TorrentStatus.ERROR
-                    }
+                    val webUiRunning = app.engineRepo.webUiStatus.value.running
                     if (active.isNotEmpty()) {
                         val nowMs = android.os.SystemClock.elapsedRealtime()
                         if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
@@ -68,12 +68,13 @@ class DriftUidtJobService : JobService() {
                         releaseLocks()
                         lastWakeRenewMs = 0L
                     }
-                    if (!userWanted && !vpnBlocked && !app.engineRepo.webUiStatus.value.running) {
+                    if (!TransferCoordinator.needsBackground(snap, webUiRunning)) {
                         completedNaturally = true
                         break
                     }
                     if (vpnBlocked) {
                         updateNotif(
+                            gen,
                             params,
                             getString(R.string.alert_vpn_disconnected),
                             "Kill switch active — waiting for VPN",
@@ -92,6 +93,7 @@ class DriftUidtJobService : JobService() {
                             "Waiting to resume transfers"
                         }
                         updateNotif(
+                            gen,
                             params,
                             title,
                             "↓ $dl · ↑ $ul",
@@ -103,7 +105,7 @@ class DriftUidtJobService : JobService() {
                 }
             } finally {
                 releaseLocks()
-                if (completedNaturally && !jobStopped.getAndSet(true)) {
+                if (completedNaturally && runGeneration.compareAndSet(gen, gen + 1L)) {
                     runCatching { jobFinished(params, false) }
                 }
             }
@@ -112,17 +114,18 @@ class DriftUidtJobService : JobService() {
     }
 
     private fun updateNotif(
+        gen: Long,
         params: JobParameters,
         title: String,
         subtitle: String,
         progress: Int?,
         pauseAction: Boolean
     ) {
-        if (jobStopped.get()) return
+        if (runGeneration.get() != gen) return
         val notif = NotificationChannels.buildTransferNotification(
             this, title, subtitle, progress, pauseAction
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !jobStopped.get()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && runGeneration.get() == gen) {
             runCatching {
                 setNotification(
                     params,
@@ -169,7 +172,7 @@ class DriftUidtJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        jobStopped.set(true)
+        runGeneration.incrementAndGet()
         monitorJob?.cancel()
         releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -184,7 +187,7 @@ class DriftUidtJobService : JobService() {
     }
 
     override fun onDestroy() {
-        jobStopped.set(true)
+        runGeneration.incrementAndGet()
         monitorJob?.cancel()
         releaseLocks()
         scope.cancel()

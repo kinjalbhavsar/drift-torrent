@@ -96,12 +96,15 @@ class SettingsRepository(private val context: Context) {
         context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
     }
 
+    private data class ProxyPasswordCache(
+        val enc: String,
+        val plain: String,
+        val decryptFailed: Boolean,
+        val usedLegacyFallback: Boolean
+    )
+
     @Volatile
-    private var cachedProxyEnc: String? = null
-    @Volatile
-    private var cachedProxyPlain: String = ""
-    @Volatile
-    private var cachedProxyDecryptFailed: Boolean = false
+    private var proxyCache: ProxyPasswordCache? = null
 
     private object Keys {
         val themeMode = stringPreferencesKey("theme_mode")
@@ -162,20 +165,27 @@ class SettingsRepository(private val context: Context) {
 
     private fun readProxyPasswordCached(enc: String?): Pair<String, Boolean> {
         if (enc.isNullOrEmpty()) return "" to false
-        if (enc == cachedProxyEnc && !cachedProxyDecryptFailed) {
-            return cachedProxyPlain to false
+        val cached = proxyCache
+        if (cached != null && cached.enc == enc && !cached.decryptFailed) {
+            return cached.plain to false
         }
-        val res = KeystoreCrypto.decryptResult(enc, aad = PROXY_PASSWORD_AAD)
+        val res = KeystoreCrypto.decryptWithLegacyFlag(enc, aad = PROXY_PASSWORD_AAD)
         return if (res.isSuccess) {
-            val plain = res.getOrDefault("")
-            cachedProxyEnc = enc
-            cachedProxyPlain = plain
-            cachedProxyDecryptFailed = false
-            plain to false
+            val outcome = res.getOrThrow()
+            proxyCache = ProxyPasswordCache(
+                enc = enc,
+                plain = outcome.plaintext,
+                decryptFailed = false,
+                usedLegacyFallback = outcome.usedLegacyFallback
+            )
+            outcome.plaintext to false
         } else {
-            cachedProxyEnc = enc
-            cachedProxyPlain = ""
-            cachedProxyDecryptFailed = true
+            proxyCache = ProxyPasswordCache(
+                enc = enc,
+                plain = "",
+                decryptFailed = true,
+                usedLegacyFallback = false
+            )
             "" to true
         }
     }
@@ -272,22 +282,26 @@ class SettingsRepository(private val context: Context) {
                 if (next.proxyPassword.isEmpty()) {
                     if (!next.hasSavedProxyPassword) {
                         p.remove(Keys.proxyPasswordEnc)
-                        cachedProxyEnc = null
-                        cachedProxyPlain = ""
-                        cachedProxyDecryptFailed = false
+                        proxyCache = null
                     }
                 } else {
                     val enc = KeystoreCrypto.encryptResult(next.proxyPassword, aad = PROXY_PASSWORD_AAD).getOrThrow()
                     p[Keys.proxyPasswordEnc] = enc
-                    cachedProxyEnc = enc
-                    cachedProxyPlain = next.proxyPassword
-                    cachedProxyDecryptFailed = false
+                    proxyCache = ProxyPasswordCache(enc, next.proxyPassword, decryptFailed = false, usedLegacyFallback = false)
                 }
             } else if (!next.hasSavedProxyPassword && current.hasSavedProxyPassword) {
                 p.remove(Keys.proxyPasswordEnc)
-                cachedProxyEnc = null
-                cachedProxyPlain = ""
-                cachedProxyDecryptFailed = false
+                proxyCache = null
+            } else {
+                val cached = proxyCache
+                val existingEnc = p[Keys.proxyPasswordEnc]
+                if (cached != null && cached.usedLegacyFallback && cached.enc == existingEnc && cached.plain.isNotEmpty()) {
+                    runCatching {
+                        val enc = KeystoreCrypto.encryptResult(cached.plain, aad = PROXY_PASSWORD_AAD).getOrThrow()
+                        p[Keys.proxyPasswordEnc] = enc
+                        proxyCache = ProxyPasswordCache(enc, cached.plain, decryptFailed = false, usedLegacyFallback = false)
+                    }
+                }
             }
             p[Keys.proxyPeers] = next.proxyPeers
             p[Keys.proxyTrackers] = next.proxyTrackers
@@ -318,7 +332,14 @@ class SettingsRepository(private val context: Context) {
             p[Keys.schedulerDaysMask] = next.schedulerDaysMask
             p[Keys.schedulerAltDlKbps] = next.schedulerAltDlKbps
             p[Keys.schedulerAltUlKbps] = next.schedulerAltUlKbps
-            p[Keys.customSaveDir] = next.customSaveDir
+            val safeCustomDir = next.customSaveDir.trim().let { dir ->
+                if (dir.isNotEmpty() && dev.drift.torrent.platform.StorageHelper.isInternalAppPrivatePath(context, dir)) {
+                    current.customSaveDir
+                } else {
+                    dir
+                }
+            }
+            p[Keys.customSaveDir] = safeCustomDir
             p[Keys.safExportTreeUri] = next.safExportTreeUri
             p[Keys.webUiEnabled] = next.webUiEnabled
             p[Keys.webUiPort] = next.webUiPort

@@ -24,8 +24,11 @@ data class SearchResultItem(
  * endpoints. Zero hardcoded piracy sites; routes all HTTP through Rust `fetchUrlGated`.
  */
 object TorznabClient {
+    private fun normalizeTemplateUrl(url: String): String =
+        url.trim().replace("{searchTerms}", "test")
+
     fun isPrivateHostUrl(url: String): Boolean {
-        val host = runCatching { URI(url.trim()).host }.getOrNull()
+        val host = runCatching { URI(normalizeTemplateUrl(url)).host }.getOrNull()
             ?.trim()
             ?.trimEnd('.')
             ?.removeSurrounding("[", "]")
@@ -68,8 +71,9 @@ object TorznabClient {
     }
 
     fun isSameOrigin(baseUrl: String, targetUrl: String): Boolean {
-        val a = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
-        val b = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
+        val a = runCatching { URI(normalizeTemplateUrl(baseUrl)) }.getOrNull() ?: return false
+        val b = runCatching { URI(normalizeTemplateUrl(targetUrl)) }.getOrNull() ?: return false
+        if (a.port == 0 || b.port == 0) return false
         val sa = a.scheme?.lowercase() ?: return false
         val sb = b.scheme?.lowercase() ?: return false
         if (sa != sb || (sa != "http" && sa != "https")) return false
@@ -130,10 +134,6 @@ object TorznabClient {
         allowPrivateIps: Boolean = false,
         indexerBaseUrl: String = ""
     ): List<SearchResultItem> {
-        val withoutCdata = xml.replace(Regex("""<!\[CDATA\[.*?]]>""", RegexOption.DOT_MATCHES_ALL), "")
-        if (withoutCdata.contains("<!DOCTYPE", ignoreCase = true)) {
-            throw IllegalArgumentException("XML DOCTYPE is not allowed")
-        }
         val results = mutableListOf<SearchResultItem>()
         val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
         val parser = factory.newPullParser()
@@ -151,6 +151,11 @@ object TorznabClient {
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.DOCDECL -> throw IllegalArgumentException("XML DOCTYPE is not allowed")
+                XmlPullParser.ENTITY_REF -> {
+                    if (parser.text == null) {
+                        throw IllegalArgumentException("XML entity reference is not allowed")
+                    }
+                }
                 XmlPullParser.START_TAG -> {
                     val tag = parser.name.lowercase()
                     if (tag == "item" || tag == "entry") {
@@ -211,7 +216,7 @@ object TorznabClient {
                     }
                 }
             }
-            event = parser.next()
+            event = parser.nextToken()
         }
         return results
     }

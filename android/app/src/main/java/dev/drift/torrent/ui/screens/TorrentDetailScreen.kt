@@ -427,6 +427,21 @@ fun TorrentDetailScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("Export completed to Downloads/Drift")
                                     }
+                                    val safFailures by viewModel.safExportFailures.collectAsStateWithLifecycle()
+                                    val safErr = safFailures[infoHash]
+                                    if (!safErr.isNullOrBlank()) {
+                                        Text(
+                                            "Auto-export failed: $safErr",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        OutlinedButton(
+                                            onClick = { viewModel.retrySafExport(infoHash) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Retry SAF Export")
+                                        }
+                                    }
                                 }
                             }
 
@@ -553,8 +568,16 @@ fun TorrentDetailScreen(
                                                 viewModel.notifyMessage("Blocked unsafe file path")
                                             } else if (StorageHelper.isHighRiskFile(local.name)) {
                                                 pendingRiskyFile = local
-                                            } else if (!StorageHelper.openLocalFile(context, local)) {
-                                                viewModel.notifyMessage("File not found on disk yet")
+                                            } else {
+                                                when (StorageHelper.openLocalFileResult(context, local)) {
+                                                    StorageHelper.OpenFileResult.OPENED -> {}
+                                                    StorageHelper.OpenFileResult.NOT_FOUND ->
+                                                        viewModel.notifyMessage("File not found on disk yet")
+                                                    StorageHelper.OpenFileResult.OUTSIDE_FILE_PROVIDER_ROOT ->
+                                                        viewModel.notifyMessage("Cannot open directly: folder is outside app FileProvider roots. Export to Downloads or open from a file manager.")
+                                                    StorageHelper.OpenFileResult.FAILED ->
+                                                        viewModel.notifyMessage("Could not open file with an external app")
+                                                }
                                             }
                                         },
                                         modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
@@ -821,7 +844,15 @@ fun TorrentDetailScreen(
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     onClick = {
-                        StorageHelper.openLocalFile(context, risky)
+                        when (StorageHelper.openLocalFileResult(context, risky)) {
+                            StorageHelper.OpenFileResult.OPENED -> {}
+                            StorageHelper.OpenFileResult.NOT_FOUND ->
+                                viewModel.notifyMessage("File not found on disk yet")
+                            StorageHelper.OpenFileResult.OUTSIDE_FILE_PROVIDER_ROOT ->
+                                viewModel.notifyMessage("Cannot open directly: folder is outside app FileProvider roots.")
+                            StorageHelper.OpenFileResult.FAILED ->
+                                viewModel.notifyMessage("Could not open file with an external app")
+                        }
                         pendingRiskyFile = null
                     }
                 ) { Text("Open anyway") }

@@ -268,10 +268,26 @@ fun SettingsScreen(
                 subtitle = "Require fingerprint/face or PIN on launch & resume",
                 checked = s.biometricLock,
                 onCheckedChange = { v ->
-                    if (v && !BiometricLockHelper.canAuthenticate(context)) {
+                    if (!v) {
+                        viewModel.updateSettings { it.copy(biometricLock = false) }
+                    } else if (!BiometricLockHelper.canAuthenticate(context)) {
                         viewModel.notifyMessage("Set up a device PIN, pattern, or biometric first")
                     } else {
-                        viewModel.updateSettings { it.copy(biometricLock = v) }
+                        val activity = context as? androidx.fragment.app.FragmentActivity
+                        if (activity == null) {
+                            viewModel.notifyMessage("Open Settings on the main screen to enable biometric lock")
+                        } else {
+                            BiometricLockHelper.authenticate(
+                                activity = activity,
+                                onSuccess = {
+                                    (context.applicationContext as? DriftApplication)?.markUnlocked()
+                                    viewModel.updateSettings { it.copy(biometricLock = true) }
+                                },
+                                onError = { err ->
+                                    viewModel.notifyMessage(err)
+                                }
+                            )
+                        }
                     }
                 }
             )

@@ -39,7 +39,7 @@ object RemoteClient {
     }
 
     private fun requireValidEndpoint(profile: RemoteProfileEntity): Pair<String, String?> {
-        val base = profile.baseUrl.trimEnd('/')
+        val base = profile.baseUrl.trim().trimEnd('/')
         val pin = profile.pinnedCertSha256.trim().takeIf { it.isNotBlank() }
         validateBaseUrlSecurity(base, pin.orEmpty())?.let { throw IllegalArgumentException(it) }
         return base to pin

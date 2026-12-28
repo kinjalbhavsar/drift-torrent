@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 data class NetworkState(
     val isConnected: Boolean = false,
     val isVpnActive: Boolean = false,
+    val isVpnPresent: Boolean = false,
     val isUnmetered: Boolean = false,
     val isCharging: Boolean = false,
     val batteryPercent: Int = 100,
@@ -25,9 +26,9 @@ data class NetworkState(
 /**
  * Monitors Android ConnectivityManager (`activeNetwork` VPN check) and power/battery broadcasts.
  *
- * State transitions are serialized under [stateLock]. Network state (updated exclusively from
- * ConnectivityManager callbacks or explicit [refreshAndGet]) is strictly decoupled from battery
- * state ([powerReceiver] never reads `cm.activeNetwork` and can never overwrite `isVpnActive`).
+ * State transitions are serialized under [stateLock]. Once the [ConnectivityManager.NetworkCallback]
+ * is registered, it is the sole writer of network/VPN state so [refreshAndGet] cannot overwrite a
+ * concurrent VPN drop or defeat fail-closed behavior if callback registration failed.
  *
  * Note: Android's `TRANSPORT_VPN` reports interface presence (including split-tunnel or local
  * DNS-filtering VPNs), not guaranteed end-to-end tunnel routing of every app socket.
@@ -44,6 +45,7 @@ class NetworkGuard(private val context: Context) {
     private var onStateChanged: ((NetworkState) -> Unit)? = null
     @Volatile
     private var onVpnDroppedImmediate: (() -> Unit)? = null
+    @Volatile
     private var networkRegistered = false
     private var powerRegistered = false
 
@@ -101,10 +103,20 @@ class NetworkGuard(private val context: Context) {
         if (registrationFailed) {
             // Fail closed if we cannot observe network transitions.
             applyTransition { prev ->
-                prev.copy(isConnected = false, isVpnActive = false, isUnmetered = false)
+                prev.copy(
+                    isConnected = false,
+                    isVpnActive = false,
+                    isVpnPresent = false,
+                    isUnmetered = false
+                )
             }
         } else {
-            refreshAndGet()
+            // Seed initial snapshot once via the callback's own update path; thereafter callbacks own network state.
+            val caps = runCatching {
+                cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            }.getOrNull()
+            updateNetworkState(caps)
+            updateBatteryState(null)
         }
     }
 
@@ -122,22 +134,26 @@ class NetworkGuard(private val context: Context) {
     }
 
     /**
-     * Queries current ConnectivityManager and BatteryManager state, updates [_state] under
-     * [stateLock], and dispatches [onStateChanged] / [onVpnDroppedImmediate] if relevant fields
-     * changed so callers never swallow a VPN drop before NetworkCallback fires.
+     * Refreshes battery state without overwriting network/VPN state owned by [NetworkCallback].
+     * When network callback registration has failed, stays strictly fail-closed.
      */
     fun refreshAndGet(): NetworkState {
-        val caps = runCatching {
-            val active = cm.activeNetwork
-            active?.let { cm.getNetworkCapabilities(it) }
-        }.getOrNull()
-        val (connected, unmetered, vpnActive) = parseNetworkCaps(caps)
         val (charging, pct, hasBattery) = readBatteryFromIntentOrManager(null)
-        return applyTransition {
-            NetworkState(
-                isConnected = connected,
-                isVpnActive = vpnActive,
-                isUnmetered = unmetered,
+        if (!networkRegistered) {
+            return applyTransition { prev ->
+                prev.copy(
+                    isConnected = false,
+                    isVpnActive = false,
+                    isVpnPresent = false,
+                    isUnmetered = false,
+                    isCharging = charging,
+                    batteryPercent = pct,
+                    hasBattery = hasBattery
+                )
+            }
+        }
+        return applyTransition { prev ->
+            prev.copy(
                 isCharging = charging,
                 batteryPercent = pct,
                 hasBattery = hasBattery
@@ -146,12 +162,13 @@ class NetworkGuard(private val context: Context) {
     }
 
     private fun updateNetworkState(caps: NetworkCapabilities?) {
-        val (connected, unmetered, vpnActive) = parseNetworkCaps(caps)
+        val parsed = parseNetworkCaps(caps)
         applyTransition { prev ->
             prev.copy(
-                isConnected = connected,
-                isVpnActive = vpnActive,
-                isUnmetered = unmetered
+                isConnected = parsed.connected,
+                isVpnActive = parsed.vpnActive,
+                isVpnPresent = parsed.vpnPresent,
+                isUnmetered = parsed.unmetered
             )
         }
     }
@@ -182,6 +199,7 @@ class NetworkGuard(private val context: Context) {
             relevantChanged =
                 prev.isConnected != next.isConnected ||
                     prev.isVpnActive != next.isVpnActive ||
+                    prev.isVpnPresent != next.isVpnPresent ||
                     prev.isUnmetered != next.isUnmetered ||
                     prev.isCharging != next.isCharging ||
                     prev.hasBattery != next.hasBattery ||
@@ -201,27 +219,35 @@ class NetworkGuard(private val context: Context) {
             val active = cm.activeNetwork
             active?.let { cm.getNetworkCapabilities(it) }
         }.getOrNull()
-        val (connected, unmetered, vpnActive) = parseNetworkCaps(caps)
+        val parsed = parseNetworkCaps(caps)
         val (charging, pct, hasBattery) = readBatteryFromIntentOrManager(null)
         return NetworkState(
-            isConnected = connected,
-            isVpnActive = vpnActive,
-            isUnmetered = unmetered,
+            isConnected = parsed.connected,
+            isVpnActive = parsed.vpnActive,
+            isVpnPresent = parsed.vpnPresent,
+            isUnmetered = parsed.unmetered,
             isCharging = charging,
             batteryPercent = pct,
             hasBattery = hasBattery
         )
     }
 
-    private fun parseNetworkCaps(caps: NetworkCapabilities?): Triple<Boolean, Boolean, Boolean> {
-        if (caps == null) return Triple(false, false, false)
+    internal data class ParsedNetworkCaps(
+        val connected: Boolean,
+        val unmetered: Boolean,
+        val vpnPresent: Boolean,
+        val vpnActive: Boolean
+    )
+
+    private fun parseNetworkCaps(caps: NetworkCapabilities?): ParsedNetworkCaps {
+        if (caps == null) return ParsedNetworkCaps(false, false, false, false)
         val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         val notSuspended = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
-        val connected = hasInternet && isValidated && notSuspended
+        val connected = hasInternet && notSuspended
         val unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        val vpnActive = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && connected
-        return Triple(connected, unmetered, vpnActive)
+        val vpnPresent = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val vpnActive = vpnPresent && connected
+        return ParsedNetworkCaps(connected, unmetered, vpnPresent, vpnActive)
     }
 
     private fun readBatteryFromIntentOrManager(intent: Intent?): Triple<Boolean, Int, Boolean> {
@@ -237,8 +263,10 @@ class NetworkGuard(private val context: Context) {
             val level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
             val status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val plugged = batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
+                status == BatteryManager.BATTERY_STATUS_FULL ||
+                plugged != 0
             val pct = if (level in 0..1000 && scale > 0) {
                 ((level * 100L) / scale).toInt().coerceIn(0, 100)
             } else {

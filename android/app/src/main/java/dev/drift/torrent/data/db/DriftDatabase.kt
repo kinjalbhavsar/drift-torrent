@@ -126,6 +126,33 @@ interface ExportedTorrentDao {
 }
 
 @Dao
+interface ExportedFileDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM exported_files WHERE infoHash = :infoHash AND treeUri = :treeUri AND relativePath = :relativePath)")
+    suspend fun exists(infoHash: String, treeUri: String, relativePath: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: ExportedFileEntity)
+
+    @Query("DELETE FROM exported_files WHERE infoHash = :infoHash")
+    suspend fun deleteForHash(infoHash: String)
+}
+
+@Dao
+interface SafExportAttemptDao {
+    @Query("SELECT * FROM saf_export_attempts")
+    fun observeAll(): Flow<List<SafExportAttemptEntity>>
+
+    @Query("SELECT * FROM saf_export_attempts WHERE infoHash = :infoHash LIMIT 1")
+    suspend fun get(infoHash: String): SafExportAttemptEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SafExportAttemptEntity)
+
+    @Query("DELETE FROM saf_export_attempts WHERE infoHash = :infoHash")
+    suspend fun deleteForHash(infoHash: String)
+}
+
+@Dao
 interface TorrentTagDao {
     @Query("SELECT * FROM torrent_tags")
     fun observeAll(): Flow<List<TorrentTagEntity>>
@@ -201,12 +228,14 @@ interface RemoteProfileDao {
         WatchedFolderEntity::class,
         WatchedImportedEntity::class,
         ExportedTorrentEntity::class,
+        ExportedFileEntity::class,
+        SafExportAttemptEntity::class,
         TorrentTagEntity::class,
         TransferLogEntity::class,
         SearchIndexerEntity::class,
         RemoteProfileEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class DriftDatabase : RoomDatabase() {
@@ -215,12 +244,42 @@ abstract class DriftDatabase : RoomDatabase() {
     abstract fun watchedFolderDao(): WatchedFolderDao
     abstract fun watchedImportedDao(): WatchedImportedDao
     abstract fun exportedTorrentDao(): ExportedTorrentDao
+    abstract fun exportedFileDao(): ExportedFileDao
+    abstract fun safExportAttemptDao(): SafExportAttemptDao
     abstract fun torrentTagDao(): TorrentTagDao
     abstract fun transferLogDao(): TransferLogDao
     abstract fun searchIndexerDao(): SearchIndexerDao
     abstract fun remoteProfileDao(): RemoteProfileDao
 
     companion object {
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `exported_files` (
+                        `infoHash` TEXT NOT NULL,
+                        `treeUri` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `exportedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`infoHash`, `treeUri`, `relativePath`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `saf_export_attempts` (
+                        `infoHash` TEXT NOT NULL,
+                        `treeUri` TEXT NOT NULL,
+                        `attempts` INTEGER NOT NULL,
+                        `nextRetryEpochMs` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        PRIMARY KEY(`infoHash`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -334,7 +393,7 @@ abstract class DriftDatabase : RoomDatabase() {
                     DriftDatabase::class.java,
                     "drift.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

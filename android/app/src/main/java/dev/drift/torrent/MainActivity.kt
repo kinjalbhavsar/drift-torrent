@@ -16,6 +16,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,7 +43,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import dev.drift.torrent.data.prefs.AppSettings
 import dev.drift.torrent.data.prefs.ThemeMode
 import dev.drift.torrent.platform.BiometricLockHelper
 import dev.drift.torrent.platform.StorageHelper
@@ -50,6 +50,7 @@ import dev.drift.torrent.ui.screens.DriftApp
 import dev.drift.torrent.ui.theme.DriftTheme
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,7 +64,6 @@ class MainActivity : AppCompatActivity() {
     private var unlocked by mutableStateOf(false)
     private var lockError by mutableStateOf<String?>(null)
     private var promptInFlight = false
-    private var pendingIntent: Intent? = null
     private var isFreshLaunch = false
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -87,12 +87,11 @@ class MainActivity : AppCompatActivity() {
         }
         app.engineRepo.ensureStarted()
 
-        // Fail-closed: hold any incoming intent until lock status is verified & unlocked.
-        // Only enqueue on fresh launch not coming from Recents history.
+        // Fail-closed: hold any incoming intent in ViewModel until lock status is verified & unlocked.
         isFreshLaunch = savedInstanceState == null &&
             (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
         if (isFreshLaunch) {
-            pendingIntent = intent
+            viewModel.setPendingIntent(intent)
         }
 
         lifecycleScope.launch {
@@ -100,6 +99,7 @@ class MainActivity : AppCompatActivity() {
             applyLocale(s.appLanguageTag)
             app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
             applySecureFlag(s.secureScreen || s.biometricLock)
+            app.checkAndEnforceRelockSync()
             if (s.biometricLock && !app.isUnlocked.value) {
                 lockedState = true
                 unlocked = false
@@ -115,14 +115,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            app.isUnlocked.collect { isOpen ->
-                if (!isOpen && app.settingsRepo.current().biometricLock) {
-                    lockedState = true
-                    unlocked = false
-                } else if (isOpen) {
-                    lockedState = false
-                    unlocked = true
-                }
+            combine(app.isUnlocked, app.biometricLockEnabled) { isOpen, lockEnabled ->
+                lockEnabled && !isOpen
+            }.collect { shouldLock ->
+                lockedState = shouldLock
+                unlocked = !shouldLock
             }
         }
 
@@ -158,7 +155,7 @@ class MainActivity : AppCompatActivity() {
                 onDispose { }
             }
 
-            LaunchedEffect(unlocked, lockedState) {
+            LaunchedEffect(unlocked, lockedState, lockStateLoaded) {
                 if (unlocked && !lockedState && lockStateLoaded) consumePendingIntent()
             }
 
@@ -180,15 +177,21 @@ class MainActivity : AppCompatActivity() {
                 dynamicColor = settings.dynamicColor,
                 amoledBlack = settings.amoledBlack
             ) {
-                when {
-                    !lockStateLoaded -> {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Keep DriftApp composed once lockStateLoaded so transient 15s picker relock never loses form state.
+                    if (lockStateLoaded) {
+                        DriftApp(viewModel = viewModel)
+                    }
+                    if (!lockStateLoaded) {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background
                         ) { }
-                    }
-                    lockedState -> {
-                        Surface(Modifier.fillMaxSize()) {
+                    } else if (lockedState) {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.background
+                        ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -217,7 +220,6 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    else -> DriftApp(viewModel = viewModel)
                 }
             }
         }
@@ -225,6 +227,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        app.onActivityStarted()
+        if (app.isLockedNow()) {
+            lockedState = true
+            unlocked = false
+        }
         if (lockStateLoaded && lockedState) {
             promptUnlock()
         }
@@ -236,7 +243,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && app.isBiometricLockEnabledSync()) {
+        if (isChangingConfigurations) {
+            app.onActivityStoppedConfigChange()
+        } else {
             app.onActivityStoppedNonConfig()
         }
         super.onStop()
@@ -244,9 +253,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        app.checkAndEnforceRelockSync()
+        if (app.isLockedNow()) {
+            lockedState = true
+            unlocked = false
+        }
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         setIntent(intent)
-        pendingIntent = intent
+        viewModel.setPendingIntent(intent)
         if (unlocked && !lockedState && lockStateLoaded) {
             consumePendingIntent()
         }
@@ -297,16 +311,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun isDisallowedExternalUri(uri: Uri): Boolean {
         val selfAuthority = "${packageName}.fileprovider"
+        val cleanAuthority = uri.authority?.substringAfterLast('@')
         if (uri.scheme.equals("content", ignoreCase = true) &&
-            uri.authority.equals(selfAuthority, ignoreCase = true)
+            cleanAuthority.equals(selfAuthority, ignoreCase = true)
         ) {
             return true
         }
         if (uri.scheme.equals("file", ignoreCase = true)) {
             val path = uri.path ?: return true
             val targetCanon = runCatching { java.io.File(path).canonicalPath }.getOrNull() ?: return true
-            val dataCanon = runCatching { dataDir.canonicalPath }.getOrNull()
-            if (dataCanon != null && (targetCanon == dataCanon || targetCanon.startsWith("$dataCanon/"))) {
+            val dataCanon = runCatching { dataDir.canonicalPath }.getOrNull() ?: return true
+            if (targetCanon == dataCanon || targetCanon.startsWith("$dataCanon/")) {
                 return true
             }
         }
@@ -314,8 +329,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun consumePendingIntent() {
-        val intent = pendingIntent ?: return
-        pendingIntent = null
+        val intent = viewModel.takePendingIntent() ?: return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val action = intent.action ?: return
         when (action) {
@@ -328,16 +342,23 @@ class MainActivity : AppCompatActivity() {
                         viewModel.showMessage("Blocked unsupported internal URI")
                         return
                     }
-                    // Read .torrent URI off main thread with strict 16 MB cap and 10s timeout.
+                    // Read .torrent URI off main thread with strict 16 MB cap and interruptible 10s timeout.
                     lifecycleScope.launch {
-                        val bytes = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                            withContext(Dispatchers.IO) {
-                                runCatching {
-                                    contentResolver.openInputStream(uri)?.use {
-                                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                                    }
-                                }.getOrNull()
+                        val streamRef = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
+                        val bytes = try {
+                            kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val s = contentResolver.openInputStream(uri) ?: return@runCatching null
+                                        streamRef.set(s)
+                                        s.use {
+                                            StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                        }
+                                    }.getOrNull()
+                                }
                             }
+                        } finally {
+                            runCatching { streamRef.getAndSet(null)?.close() }
                         }
                         if (bytes != null && bytes.isNotEmpty()) {
                             viewModel.inspectTorrentBytes(bytes)

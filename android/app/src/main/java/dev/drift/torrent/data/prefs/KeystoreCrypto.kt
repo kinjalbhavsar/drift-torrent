@@ -53,8 +53,13 @@ object KeystoreCrypto {
         }
     }
 
-    fun decryptResult(encoded: String, aad: String = ""): Result<String> {
-        if (encoded.isEmpty()) return Result.success("")
+    data class DecryptOutcome(
+        val plaintext: String,
+        val usedLegacyFallback: Boolean
+    )
+
+    fun decryptWithLegacyFlag(encoded: String, aad: String = ""): Result<DecryptOutcome> {
+        if (encoded.isEmpty()) return Result.success(DecryptOutcome("", false))
         if (!encoded.contains(':')) {
             return Result.failure(IllegalArgumentException("Malformed keystore ciphertext"))
         }
@@ -69,10 +74,21 @@ object KeystoreCrypto {
             }
             String(cipher.doFinal(ct), Charsets.UTF_8)
         }
-        if (primary.isSuccess || aad.isEmpty()) return primary
-        // Legacy fallback for ciphertexts written before per-field AAD was introduced.
-        return decryptResult(encoded, aad = "")
+        if (primary.isSuccess) {
+            return Result.success(DecryptOutcome(primary.getOrThrow(), usedLegacyFallback = false))
+        }
+        val err = primary.exceptionOrNull()
+        if (aad.isEmpty() || err !is javax.crypto.AEADBadTagException) {
+            return Result.failure(err ?: IllegalStateException("Decryption failed"))
+        }
+        // Legacy fallback strictly on AEADBadTagException for ciphertexts written before per-field AAD.
+        return decryptWithLegacyFlag(encoded, aad = "").map {
+            DecryptOutcome(it.plaintext, usedLegacyFallback = true)
+        }
     }
+
+    fun decryptResult(encoded: String, aad: String = ""): Result<String> =
+        decryptWithLegacyFlag(encoded, aad).map { it.plaintext }
 
     fun encrypt(plaintext: String, aad: String = ""): String = encryptResult(plaintext, aad).getOrDefault("")
     fun decrypt(encoded: String, aad: String = ""): String = decryptResult(encoded, aad).getOrDefault("")
