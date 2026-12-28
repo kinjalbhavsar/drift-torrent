@@ -49,6 +49,41 @@ pub async fn map_tcp_port(
     upnp_discover_and_map(internal_port, MAP_LIFETIME_SECS, gate).await
 }
 
+pub async fn renew_tcp_port(
+    mapping: &PortMapping,
+    gateway_hint: Option<Ipv4Addr>,
+    gate: &NetworkGate,
+) -> Result<PortMapping> {
+    if gate.is_lan_discovery_blocked() {
+        return Err(DriftError::Network(
+            "port mapping renewal skipped while VPN or proxy is active".into(),
+        ));
+    }
+    match &mapping.protocol {
+        MappingProtocol::NatPmp => {
+            let gw = gateway_hint.ok_or_else(|| DriftError::Network("missing gateway for NAT-PMP renewal".into()))?;
+            natpmp_map(gw, mapping.internal_port, MAP_LIFETIME_SECS, gate).await
+        }
+        MappingProtocol::Pcp { nonce } => {
+            let gw = gateway_hint.ok_or_else(|| DriftError::Network("missing gateway for PCP renewal".into()))?;
+            pcp_map(gw, mapping.internal_port, MAP_LIFETIME_SECS, Some(*nonce), gate).await
+        }
+        MappingProtocol::UpnpIgd {
+            control_url,
+            service_type,
+            responder_ip,
+        } => {
+            upnp_discover_and_map(mapping.internal_port, MAP_LIFETIME_SECS, gate)
+                .await
+                .map_err(|_| {
+                    DriftError::Network(format!(
+                        "UPnP renewal failed for {control_url} ({service_type}@{responder_ip})"
+                    ))
+                })
+        }
+    }
+}
+
 pub async fn unmap_tcp_port(mapping: &PortMapping, gateway_hint: Option<Ipv4Addr>, gate: &NetworkGate) {
     if gate.is_lan_discovery_blocked() {
         return;

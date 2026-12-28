@@ -29,6 +29,8 @@ const SESSION_TTL_SECS: u64 = 3600;
 const PBKDF2_ITERS: u32 = 100_000;
 const MAX_TRACKED_IPS: usize = 2048;
 const MAX_SESSIONS: usize = 128;
+const MAX_CONNS_PER_IP: usize = 8;
+const MAX_QBT_ADD_ITEMS: usize = 64;
 
 trait AsyncWebIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWebIo for T {}
@@ -68,7 +70,7 @@ pub fn hash_password(password: &str) -> String {
     format!("pbkdf2${}${}", hex::encode(salt), hex::encode(derived))
 }
 
-/// Constant-time PBKDF2 password verification.
+/// Constant-time PBKDF2 password verification (enforces salt >= 16 bytes, hash == 32 bytes).
 pub fn verify_password(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
     if parts.len() != 3 || parts[0] != "pbkdf2" {
@@ -80,7 +82,10 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     let Ok(expected) = hex::decode(parts[2]) else {
         return false;
     };
-    let mut derived = vec![0u8; expected.len()];
+    if salt.len() < 16 || expected.len() != 32 {
+        return false;
+    }
+    let mut derived = [0u8; 32];
     if pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, PBKDF2_ITERS, &mut derived)
         .is_err()
     {
@@ -89,10 +94,43 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     derived.ct_eq(&expected).into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LockoutKey {
+    Loopback,
+    V4(std::net::Ipv4Addr),
+    V6Prefix64(u64),
+}
+
+fn lockout_key(ip: IpAddr) -> LockoutKey {
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => LockoutKey::Loopback,
+        IpAddr::V4(v4) => LockoutKey::V4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return LockoutKey::Loopback;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return if mapped.is_loopback() {
+                    LockoutKey::Loopback
+                } else {
+                    LockoutKey::V4(mapped)
+                };
+            }
+            let segs = v6.segments();
+            let prefix = ((segs[0] as u64) << 48)
+                | ((segs[1] as u64) << 32)
+                | ((segs[2] as u64) << 16)
+                | (segs[3] as u64);
+            LockoutKey::V6Prefix64(prefix)
+        }
+    }
+}
+
 struct AuthState {
-    failures: HashMap<IpAddr, (u32, Instant)>,
-    in_flight: HashMap<IpAddr, u32>,
-    locked_until: HashMap<IpAddr, Instant>,
+    failures: HashMap<LockoutKey, (u32, Instant)>,
+    in_flight: HashMap<LockoutKey, u32>,
+    locked_until: HashMap<LockoutKey, Instant>,
+    global_backoff_until: Option<Instant>,
     sessions: HashMap<String, Instant>,
 }
 
@@ -102,6 +140,7 @@ impl AuthState {
             failures: HashMap::new(),
             in_flight: HashMap::new(),
             locked_until: HashMap::new(),
+            global_backoff_until: None,
             sessions: HashMap::new(),
         }
     }
@@ -112,40 +151,48 @@ impl AuthState {
         self.failures
             .retain(|_, &mut (_, ts)| now.duration_since(ts) <= Duration::from_secs(LOCKOUT_SECS));
         self.sessions.retain(|_, &mut exp| exp > now);
+        if self.global_backoff_until.is_some_and(|u| u <= now) {
+            self.global_backoff_until = None;
+        }
     }
 
-    fn is_locked(&mut self, ip: IpAddr) -> bool {
-        if let Some(&until) = self.locked_until.get(&ip) {
+    fn is_locked(&mut self, key: LockoutKey) -> bool {
+        if self.global_backoff_until.is_some_and(|u| Instant::now() < u) {
+            return true;
+        }
+        if let Some(&until) = self.locked_until.get(&key) {
             if Instant::now() < until {
                 return true;
             }
-            self.locked_until.remove(&ip);
-            self.failures.remove(&ip);
+            self.locked_until.remove(&key);
+            self.failures.remove(&key);
         }
         false
     }
 
     fn try_begin_login(&mut self, ip: IpAddr) -> bool {
+        let key = lockout_key(ip);
         self.prune();
-        if self.is_locked(ip) {
+        if self.is_locked(key) {
             return false;
         }
-        let fails = self.failures.get(&ip).map(|(c, _)| *c).unwrap_or(0);
-        let inflight = self.in_flight.get(&ip).copied().unwrap_or(0);
+        let fails = self.failures.get(&key).map(|(c, _)| *c).unwrap_or(0);
+        let inflight = self.in_flight.get(&key).copied().unwrap_or(0);
         if fails.saturating_add(inflight) >= MAX_FAILED_ATTEMPTS {
             return false;
         }
-        if self.in_flight.len() >= MAX_TRACKED_IPS && !self.in_flight.contains_key(&ip) {
+        if self.in_flight.len() >= MAX_TRACKED_IPS && !self.in_flight.contains_key(&key) {
             return false;
         }
-        *self.in_flight.entry(ip).or_insert(0) += 1;
+        *self.in_flight.entry(key).or_insert(0) += 1;
         true
     }
 
     fn end_login(&mut self, ip: IpAddr) {
-        if let Some(c) = self.in_flight.get_mut(&ip) {
+        let key = lockout_key(ip);
+        if let Some(c) = self.in_flight.get_mut(&key) {
             if *c <= 1 {
-                self.in_flight.remove(&ip);
+                self.in_flight.remove(&key);
             } else {
                 *c -= 1;
             }
@@ -153,38 +200,44 @@ impl AuthState {
     }
 
     fn record_failure(&mut self, ip: IpAddr) {
+        let key = lockout_key(ip);
         self.prune();
-        if self.failures.len() >= MAX_TRACKED_IPS && !self.failures.contains_key(&ip) {
-            if let Some(oldest_ip) = self
+        if self.failures.len() >= MAX_TRACKED_IPS && !self.failures.contains_key(&key) {
+            if let Some(oldest_k) = self
                 .failures
                 .iter()
+                .filter(|(k, _)| !self.locked_until.contains_key(*k))
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| *k)
             {
-                self.failures.remove(&oldest_ip);
+                self.failures.remove(&oldest_k);
+            } else {
+                // Never evict active locks; engage brief global backoff instead.
+                self.global_backoff_until = Some(Instant::now() + Duration::from_secs(30));
+                return;
             }
         }
         let now = Instant::now();
-        let entry = self.failures.entry(ip).or_insert((0, now));
+        let entry = self.failures.entry(key).or_insert((0, now));
         if now.duration_since(entry.1) > Duration::from_secs(LOCKOUT_SECS) {
             *entry = (0, now);
         }
         entry.0 += 1;
         if entry.0 >= MAX_FAILED_ATTEMPTS {
-            if self.locked_until.len() >= MAX_TRACKED_IPS {
-                if let Some(k) = self.locked_until.keys().next().copied() {
-                    self.locked_until.remove(&k);
-                }
+            if self.locked_until.len() >= MAX_TRACKED_IPS && !self.locked_until.contains_key(&key) {
+                self.global_backoff_until = Some(now + Duration::from_secs(60));
+                return;
             }
             self.locked_until
-                .insert(ip, now + Duration::from_secs(LOCKOUT_SECS));
+                .insert(key, now + Duration::from_secs(LOCKOUT_SECS));
         }
     }
 
     fn record_success(&mut self, ip: IpAddr) -> String {
+        let key = lockout_key(ip);
         self.prune();
-        self.failures.remove(&ip);
-        self.locked_until.remove(&ip);
+        self.failures.remove(&key);
+        self.locked_until.remove(&key);
         if self.sessions.len() >= MAX_SESSIONS {
             if let Some(evict) = self
                 .sessions
@@ -229,6 +282,24 @@ impl Drop for LoginGuard {
     }
 }
 
+struct IpConnGuard {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut m = self.map.lock();
+        if let Some(c) = m.get_mut(&self.ip) {
+            if *c <= 1 {
+                m.remove(&self.ip);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
+
 pub struct WebUiServer {
     pub bound_port: u16,
     pub use_tls: bool,
@@ -245,8 +316,9 @@ impl WebUiServer {
             ));
         }
 
+        let state_dir = session.config().state_dir;
         let (tls_acceptor, cert_fingerprint) = if settings.use_tls {
-            let (acc, fp) = build_self_signed_tls(&settings.bind_addr)?;
+            let (acc, fp) = build_or_load_self_signed_tls(&settings.bind_addr, Some(&state_dir))?;
             (Some(acc), Some(fp))
         } else {
             (None, None)
@@ -264,6 +336,7 @@ impl WebUiServer {
         let bound_port = listener.local_addr()?.port();
         let auth = Arc::new(Mutex::new(AuthState::new()));
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let conns_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let login_sem = Arc::new(tokio::sync::Semaphore::new(4));
         let (tx, mut rx) = oneshot::channel::<()>();
         let bound_ip = settings.bind_addr.clone();
@@ -275,12 +348,30 @@ impl WebUiServer {
                     _ = &mut rx => break,
                     res = listener.accept() => {
                         let Ok((tcp, peer_addr)) = res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
                         let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
                             drop(tcp);
                             continue;
                         };
+                        let ip = peer_addr.ip();
+                        let ip_ok = {
+                            let mut m = conns_per_ip.lock();
+                            let c = m.entry(ip).or_insert(0);
+                            if *c >= MAX_CONNS_PER_IP {
+                                false
+                            } else {
+                                *c += 1;
+                                true
+                            }
+                        };
+                        if !ip_ok {
+                            drop(conn_permit);
+                            drop(tcp);
+                            continue;
+                        }
+                        let ip_guard = IpConnGuard { map: conns_per_ip.clone(), ip };
                         let sess = session.clone();
                         let auth_c = auth.clone();
                         let login_c = login_sem.clone();
@@ -289,6 +380,7 @@ impl WebUiServer {
                         let bip = bound_ip.clone();
                         tokio::spawn(async move {
                             let _conn_permit = conn_permit;
+                            let _ip_guard = ip_guard;
                             let io_stream: Box<dyn AsyncWebIo> = if let Some(acc) = acc_opt {
                                 match tokio::time::timeout(Duration::from_secs(8), acc.accept(tcp)).await {
                                     Ok(Ok(tls)) => Box::new(tls),
@@ -299,7 +391,7 @@ impl WebUiServer {
                             };
                             let _ = handle_http(
                                 io_stream,
-                                peer_addr.ip(),
+                                ip,
                                 &bip,
                                 bound_port,
                                 sess,
@@ -344,17 +436,8 @@ impl Drop for WebUiServer {
     }
 }
 
-fn build_self_signed_tls(bind_addr: &str) -> Result<(TlsAcceptor, String)> {
-    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    if !bind_addr.is_empty() && bind_addr != "0.0.0.0" && !sans.contains(&bind_addr.to_string()) {
-        sans.push(bind_addr.to_string());
-    }
-    let cert_key = rcgen::generate_simple_self_signed(sans)
-        .map_err(|e| DriftError::Crypto(format!("TLS cert generation failed: {e}")))?;
-    let der_bytes = cert_key.cert.der().to_vec();
+fn tls_acceptor_from_der(der_bytes: Vec<u8>, key_der: Vec<u8>) -> Result<(TlsAcceptor, String)> {
     let fp = hex::encode(sha256_bytes(&der_bytes));
-    let key_der = cert_key.signing_key.serialize_der();
-
     let certs = vec![CertificateDer::from(der_bytes)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
     #[allow(deprecated)]
@@ -366,6 +449,63 @@ fn build_self_signed_tls(bind_addr: &str) -> Result<(TlsAcceptor, String)> {
         .with_single_cert(certs, key)
         .map_err(|e| DriftError::Crypto(e.to_string()))?;
     Ok((TlsAcceptor::from(Arc::new(cfg)), fp))
+}
+
+fn build_or_load_self_signed_tls(bind_addr: &str, state_dir: Option<&Path>) -> Result<(TlsAcceptor, String)> {
+    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    let clean_bind = bind_addr.trim().trim_start_matches('[').trim_end_matches(']');
+    if !clean_bind.is_empty() && clean_bind != "0.0.0.0" && clean_bind != "::" && !sans.iter().any(|s| s == clean_bind) {
+        sans.push(clean_bind.to_string());
+    }
+    let sans_key = sans.join(",");
+    if let Some(dir) = state_dir {
+        let tls_dir = dir.join("webui_tls");
+        let cert_path = tls_dir.join("cert.der");
+        let key_path = tls_dir.join("key.der");
+        let sans_path = tls_dir.join("sans.txt");
+        if let (Ok(saved_sans), Ok(c), Ok(k)) = (
+            std::fs::read_to_string(&sans_path),
+            std::fs::read(&cert_path),
+            std::fs::read(&key_path),
+        ) {
+            if saved_sans.trim() == sans_key && !c.is_empty() && !k.is_empty() {
+                if let Ok(loaded) = tls_acceptor_from_der(c, k) {
+                    return Ok(loaded);
+                }
+            }
+        }
+        let cert_key = rcgen::generate_simple_self_signed(sans)
+            .map_err(|e| DriftError::Crypto(format!("TLS cert generation failed: {e}")))?;
+        let der_bytes = cert_key.cert.der().to_vec();
+        let key_der = cert_key.signing_key.serialize_der();
+        if std::fs::create_dir_all(&tls_dir).is_ok() {
+            let _ = std::fs::write(&cert_path, &der_bytes);
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&key_path)
+                {
+                    let _ = f.write_all(&key_der);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(&key_path, &key_der);
+            }
+            let _ = std::fs::write(&sans_path, sans_key.as_bytes());
+        }
+        return tls_acceptor_from_der(der_bytes, key_der);
+    }
+
+    let cert_key = rcgen::generate_simple_self_signed(sans)
+        .map_err(|e| DriftError::Crypto(format!("TLS cert generation failed: {e}")))?;
+    tls_acceptor_from_der(cert_key.cert.der().to_vec(), cert_key.signing_key.serialize_der())
 }
 
 fn split_host_and_port(raw_host: &str) -> (&str, Option<u16>) {
@@ -400,13 +540,13 @@ fn is_loopback_host(lower: &str) -> bool {
     false
 }
 
-fn is_allowed_host(raw_host: &str, bound_addr: &str, bound_port: u16) -> bool {
+fn is_allowed_host_tls(raw_host: &str, bound_addr: &str, bound_port: u16, use_tls: bool) -> bool {
     let (host_part, port_opt) = split_host_and_port(raw_host);
     if bound_port > 0 {
-        if let Some(p) = port_opt {
-            if p != bound_port {
-                return false;
-            }
+        let default_port = if use_tls { 443 } else { 80 };
+        let effective = port_opt.unwrap_or(default_port);
+        if effective != bound_port {
+            return false;
         }
     }
     let lower = host_part.trim().to_ascii_lowercase();
@@ -450,7 +590,7 @@ fn is_allowed_host(raw_host: &str, bound_addr: &str, bound_port: u16) -> bool {
     false
 }
 
-fn is_allowed_origin(origin: &str, bound_addr: &str, bound_port: u16, use_tls: bool) -> bool {
+fn is_allowed_origin(origin: &str, request_host: &str, bound_addr: &str, bound_port: u16, use_tls: bool) -> bool {
     if origin.is_empty() || origin == "null" {
         return false;
     }
@@ -461,13 +601,26 @@ fn is_allowed_origin(origin: &str, bound_addr: &str, bound_port: u16, use_tls: b
     if url.scheme() != expected_scheme {
         return false;
     }
-    if bound_port > 0 && url.port_or_known_default() != Some(bound_port) {
+    let default_port = if use_tls { 443 } else { 80 };
+    let origin_port = url.port_or_known_default().unwrap_or(default_port);
+    if bound_port > 0 && origin_port != bound_port {
         return false;
     }
-    match url.host_str() {
-        Some(h) => is_allowed_host(h, bound_addr, 0),
-        None => false,
+    let (req_host_part, req_port_opt) = split_host_and_port(request_host);
+    let req_port = req_port_opt.unwrap_or(default_port);
+    let origin_host = match url.host_str() {
+        Some(h) => h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(),
+        None => return false,
+    };
+    let req_host_norm = req_host_part
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if origin_host != req_host_norm || origin_port != req_port {
+        return false;
     }
+    is_allowed_host_tls(request_host, bound_addr, bound_port, use_tls)
 }
 
 fn resolve_jailed_save_dir(default_dir: &Path, requested: Option<&str>) -> Result<Option<String>> {
@@ -583,6 +736,7 @@ async fn handle_http(
     };
 
     let mut content_len = 0usize;
+    let mut saw_content_len = false;
     let mut content_type = String::new();
     let mut cookie_token = None;
     let mut host_hdr: Option<String> = None;
@@ -593,6 +747,10 @@ async fn handle_http(
         if let Some((k, v)) = line.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
+                if saw_content_len {
+                    return send_json(&mut *stream, "400 Bad Request", r#"{"error":"duplicate Content-Length"}"#).await;
+                }
+                saw_content_len = true;
                 match val.parse::<usize>() {
                     Ok(n) => content_len = n,
                     Err(_) => {
@@ -600,12 +758,13 @@ async fn handle_http(
                     }
                 }
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                if val.to_ascii_lowercase().contains("chunked") {
-                    return send_json(&mut *stream, "501 Not Implemented", r#"{"error":"chunked request bodies not supported"}"#).await;
-                }
+                return send_json(&mut *stream, "501 Not Implemented", r#"{"error":"Transfer-Encoding not supported"}"#).await;
             } else if k.eq_ignore_ascii_case("content-type") {
                 content_type = val.to_string();
             } else if k.eq_ignore_ascii_case("host") {
+                if host_hdr.is_some() {
+                    return send_json(&mut *stream, "400 Bad Request", r#"{"error":"duplicate Host header"}"#).await;
+                }
                 host_hdr = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_hdr = Some(val.to_string());
@@ -626,53 +785,40 @@ async fn handle_http(
     }
 
     // Anti-DNS-rebinding & CSRF protection.
-    match host_hdr.as_deref() {
-        Some(h) if is_allowed_host(h, bound_addr, bound_port) => {}
+    let req_host = match host_hdr.as_deref() {
+        Some(h) if is_allowed_host_tls(h, bound_addr, bound_port, cfg.use_tls) => h,
         _ => {
             return send_json(&mut *stream, "403 Forbidden", r#"{"error":"missing or disallowed Host header"}"#).await;
         }
-    }
+    };
     if let Some(ref sfs) = sec_fetch_site {
         if sfs != "same-origin" && sfs != "none" {
             return send_json(&mut *stream, "403 Forbidden", r#"{"error":"cross-site request blocked"}"#).await;
         }
     }
     if let Some(ref o) = origin_hdr {
-        if !is_allowed_origin(o, bound_addr, bound_port, cfg.use_tls) {
+        if !is_allowed_origin(o, req_host, bound_addr, bound_port, cfg.use_tls) {
             return send_json(&mut *stream, "403 Forbidden", r#"{"error":"disallowed Origin header"}"#).await;
         }
     } else if let Some(ref r) = referer_hdr {
-        if !is_allowed_origin(r, bound_addr, bound_port, cfg.use_tls) {
+        if !is_allowed_origin(r, req_host, bound_addr, bound_port, cfg.use_tls) {
             return send_json(&mut *stream, "403 Forbidden", r#"{"error":"disallowed Referer header"}"#).await;
         }
     }
 
-    if content_len > 8 * 1024 * 1024 {
-        return send_json(&mut *stream, "413 Payload Too Large", r#"{"error":"body too large"}"#).await;
-    }
-    let mut body = buf[header_end + 4..].to_vec();
-    let body_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while body.len() < content_len {
-        let n = match tokio::time::timeout_at(body_deadline, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return Ok(()),
-        };
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_len);
-
+    let initial_body = &buf[header_end + 4..];
     let secure_attr = if cfg.use_tls { "; Secure" } else { "" };
 
     // Public asset: embedded SPA dashboard (zero external CDN dependencies).
     if method == "GET" && (path == "/" || path == "/index.html") {
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{INDEX_HTML}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{INDEX_HTML}",
             INDEX_HTML.len()
         );
         return stream.write_all(resp.as_bytes()).await;
     }
 
-    // Native login & qBittorrent v2 login.
+    // Native login & qBittorrent v2 login (lockout & semaphore checked BEFORE reading body).
     if method == "POST" && (path == "/api/login" || path == "/api/v2/auth/login") {
         let Ok(_login_permit) = login_sem.clone().try_acquire_owned() else {
             return send_json(
@@ -693,6 +839,9 @@ async fn handle_http(
         let _login_guard = LoginGuard {
             auth: auth.clone(),
             ip: client_ip,
+        };
+        let Some(body) = read_body_capped(&mut *stream, initial_body, content_len, 4 * 1024, &mut tmp).await? else {
+            return send_json(&mut *stream, "413 Payload Too Large", r#"{"error":"login body too large"}"#).await;
         };
         let is_qbt = path.starts_with("/api/v2/");
         let (username, password) = if is_qbt {
@@ -751,7 +900,7 @@ async fn handle_http(
         return stream.write_all(resp.as_bytes()).await;
     }
 
-    // All remaining /api/* endpoints require an authenticated session cookie.
+    // All remaining /api/* endpoints require an authenticated session cookie BEFORE reading body.
     let authed = cookie_token
         .as_deref()
         .map(|t| auth.lock().valid_session(t))
@@ -759,6 +908,26 @@ async fn handle_http(
     if !authed {
         return send_json(&mut *stream, "401 Unauthorized", r#"{"error":"authentication required"}"#).await;
     }
+
+    // Tight per-route body caps: 8 MiB only for authenticated torrent upload, 64 KiB for control POSTs, 0 for GET/DELETE.
+    let body_cap = if method == "POST" && (path == "/api/torrents/add" || path == "/api/v2/torrents/add") {
+        8 * 1024 * 1024
+    } else if method == "POST" {
+        64 * 1024
+    } else {
+        0
+    };
+    let body = if body_cap == 0 {
+        if content_len > 0 {
+            return send_json(&mut *stream, "413 Payload Too Large", r#"{"error":"unexpected request body"}"#).await;
+        }
+        Vec::new()
+    } else {
+        let Some(b) = read_body_capped(&mut *stream, initial_body, content_len, body_cap, &mut tmp).await? else {
+            return send_json(&mut *stream, "413 Payload Too Large", r#"{"error":"body too large"}"#).await;
+        };
+        b
+    };
 
     // qBittorrent v2 API compatibility shim (Sonar/Radarr/Transdrone/qBittorrent remotes).
     if path.starts_with("/api/v2/") {
@@ -974,10 +1143,18 @@ async fn handle_qbt_v2(
                             return send_text(&mut *stream, "403 Forbidden", &e.to_string()).await;
                         }
                     };
-                    for (name, filename, data) in parts {
+                    let mut total_items = 0usize;
+                    for (name, filename, data) in parts.into_iter().take(MAX_QBT_ADD_ITEMS) {
+                        if total_items >= MAX_QBT_ADD_ITEMS {
+                            break;
+                        }
                         if name == "urls" {
                             if let Ok(txt) = std::str::from_utf8(&data) {
                                 for line in txt.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                                    if total_items >= MAX_QBT_ADD_ITEMS {
+                                        break;
+                                    }
+                                    total_items += 1;
                                     let ok = if line.starts_with("http://") || line.starts_with("https://") {
                                         match session.fetch_url_gated(line, 16 * 1024 * 1024, true).await {
                                             Ok(bytes) => session.add_torrent_bytes(&bytes, jailed.clone(), None, false, true).await.is_ok(),
@@ -991,13 +1168,15 @@ async fn handle_qbt_v2(
                                     }
                                 }
                             }
-                        } else if (name == "torrents" || filename.ends_with(".torrent"))
-                            && session
+                        } else if name == "torrents" || filename.ends_with(".torrent") {
+                            total_items += 1;
+                            if session
                                 .add_torrent_bytes(&data, jailed.clone(), None, false, true)
                                 .await
                                 .is_ok()
-                        {
-                            added += 1;
+                            {
+                                added += 1;
+                            }
                         }
                     }
                 }
@@ -1008,7 +1187,12 @@ async fn handle_qbt_v2(
                     Err(e) => return send_text(&mut *stream, "403 Forbidden", &e.to_string()).await,
                 };
                 if let Some(urls) = form.get("urls") {
-                    for line in urls.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                    for line in urls
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .take(MAX_QBT_ADD_ITEMS)
+                    {
                         let ok = if line.starts_with("http://") || line.starts_with("https://") {
                             match session.fetch_url_gated(line, 16 * 1024 * 1024, true).await {
                                 Ok(bytes) => session.add_torrent_bytes(&bytes, jailed.clone(), None, false, true).await.is_ok(),
@@ -1298,6 +1482,39 @@ refresh();setInterval(refresh,2000);
 </html>
 "#;
 
+async fn read_body_capped<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    initial: &[u8],
+    content_len: usize,
+    cap: usize,
+    tmp: &mut [u8],
+) -> std::io::Result<Option<Vec<u8>>> {
+    if content_len > cap {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    if body.try_reserve(content_len.min(cap)).is_err() {
+        return Ok(None);
+    }
+    let take_init = initial.len().min(content_len);
+    body.extend_from_slice(&initial[..take_init]);
+    let body_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while body.len() < content_len {
+        let n = match tokio::time::timeout_at(body_deadline, stream.read(tmp)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "incomplete request body",
+                ));
+            }
+        };
+        let need = (content_len - body.len()).min(n);
+        body.extend_from_slice(&tmp[..need]);
+    }
+    Ok(Some(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,18 +1524,36 @@ mod tests {
         let h = hash_password("s3cr3t-drift!");
         assert!(verify_password("s3cr3t-drift!", &h));
         assert!(!verify_password("wrong", &h));
+        // Short salt or wrong-length hash must be rejected.
+        assert!(!verify_password("pw", "pbkdf2$00112233$00112233"));
 
-        assert!(is_allowed_host("127.0.0.1:8080", "127.0.0.1", 8080));
-        assert!(!is_allowed_host("127.0.0.1:9090", "127.0.0.1", 8080));
-        assert!(!is_allowed_host("192.168.1.10:8080", "127.0.0.1", 8080));
-        assert!(is_allowed_host("[::ffff:127.0.0.1]:8080", "127.0.0.1", 8080));
-        assert!(is_allowed_host("localhost:8080", "0.0.0.0", 8080));
-        assert!(is_allowed_host("192.168.1.10:8080", "0.0.0.0", 8080));
-        assert!(!is_allowed_host("evil-rebind.example.com:8080", "0.0.0.0", 8080));
+        assert!(is_allowed_host_tls("127.0.0.1:8080", "127.0.0.1", 8080, false));
+        assert!(!is_allowed_host_tls("127.0.0.1", "127.0.0.1", 8080, false));
+        assert!(!is_allowed_host_tls("127.0.0.1:9090", "127.0.0.1", 8080, false));
+        assert!(!is_allowed_host_tls("192.168.1.10:8080", "127.0.0.1", 8080, false));
+        assert!(is_allowed_host_tls("[::ffff:127.0.0.1]:8080", "127.0.0.1", 8080, false));
+        assert!(is_allowed_host_tls("localhost:8080", "0.0.0.0", 8080, false));
+        assert!(is_allowed_host_tls("192.168.1.10:8080", "0.0.0.0", 8080, false));
+        assert!(!is_allowed_host_tls("evil-rebind.example.com:8080", "0.0.0.0", 8080, false));
 
-        assert!(is_allowed_origin("http://127.0.0.1:8080", "127.0.0.1", 8080, false));
-        assert!(!is_allowed_origin("http://127.0.0.1:9999", "127.0.0.1", 8080, false));
-        assert!(!is_allowed_origin("https://127.0.0.1:8080", "127.0.0.1", 8080, false));
+        assert!(is_allowed_origin("http://127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1", 8080, false));
+        assert!(!is_allowed_origin("http://192.168.1.50:8080", "192.168.1.10:8080", "0.0.0.0", 8080, false));
+        assert!(!is_allowed_origin("http://127.0.0.1:9999", "127.0.0.1:8080", "127.0.0.1", 8080, false));
+        assert!(!is_allowed_origin("https://127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1", 8080, false));
+
+        // Lockout key unifies loopback variants and IPv6 /64 prefixes.
+        assert_eq!(
+            lockout_key("127.0.0.1".parse().unwrap()),
+            lockout_key("127.0.0.2".parse().unwrap())
+        );
+        assert_eq!(
+            lockout_key("127.0.0.1".parse().unwrap()),
+            lockout_key("::1".parse().unwrap())
+        );
+        assert_eq!(
+            lockout_key("2001:db8:1:2::1".parse().unwrap()),
+            lockout_key("2001:db8:1:2::9999".parse().unwrap())
+        );
 
         // Empty multipart part must not panic.
         assert!(parse_multipart(b"--B\r\n--B--", "B").is_empty());

@@ -332,7 +332,9 @@ pub async fn initiate_mse_io(
     info_hash: &InfoHash,
     allow_plaintext: bool,
 ) -> Result<PeerStream> {
-    let (xa, ya) = dh_keypair();
+    let (xa, ya) = tokio::task::spawn_blocking(dh_keypair)
+        .await
+        .map_err(|e| DriftError::Crypto(format!("DH worker failed: {e}")))?;
     let pad_a = random_pad(64); // compact random pad for fast handshake
     let mut msg1 = Vec::with_capacity(DH_KEY_LEN + pad_a.len());
     msg1.extend_from_slice(&ya);
@@ -346,7 +348,9 @@ pub async fn initiate_mse_io(
         .await
         .map_err(|e| DriftError::Crypto(format!("MSE read Yb failed: {e}")))?;
 
-    let secret = dh_shared(&yb, &xa)?;
+    let secret = tokio::task::spawn_blocking(move || dh_shared(&yb, &xa))
+        .await
+        .map_err(|e| DriftError::Crypto(format!("DH worker failed: {e}")))??;
     let req1 = sha1_concat(&[b"req1", &secret]);
     let req2 = sha1_concat(&[b"req2", info_hash]);
     let req3 = sha1_concat(&[b"req3", &secret]);
@@ -488,14 +492,21 @@ pub async fn accept_incoming(
     ya[..20].copy_from_slice(&first20);
     stream.read_exact(&mut ya[20..]).await?;
 
-    let (xb, yb) = dh_keypair();
+    // Offload 768-bit DH keygen/modpow and validate Ya BEFORE sending Yb.
+    let (secret, yb) = tokio::task::spawn_blocking(move || -> Result<([u8; DH_KEY_LEN], [u8; DH_KEY_LEN])> {
+        let (xb, yb) = dh_keypair();
+        let secret = dh_shared(&ya, &xb)?;
+        Ok((secret, yb))
+    })
+    .await
+    .map_err(|e| DriftError::Crypto(format!("DH worker failed: {e}")))??;
+
     let pad_b = random_pad(32);
     let mut msg2 = Vec::with_capacity(DH_KEY_LEN + pad_b.len());
     msg2.extend_from_slice(&yb);
     msg2.extend_from_slice(&pad_b);
     stream.write_all(&msg2).await?;
 
-    let secret = dh_shared(&ya, &xb)?;
     let req1 = sha1_concat(&[b"req1", &secret]);
     let req3 = sha1_concat(&[b"req3", &secret]);
 
@@ -600,8 +611,11 @@ pub async fn accept_incoming(
     rc4_enc.apply(&mut reply);
     stream.write_all(&reply).await?;
 
-    if crypto_select == CRYPTO_RC4 {
+    // Per MSE spec, IA is always RC4-encrypted under A's stream key regardless of crypto_select.
+    if !ia.is_empty() {
         rc4_dec.apply(&mut ia);
+    }
+    if crypto_select == CRYPTO_RC4 {
         if !leftover.is_empty() {
             rc4_dec.apply(&mut leftover);
         }

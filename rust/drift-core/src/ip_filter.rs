@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub struct IpFilter {
     v4_ranges: Vec<(u32, u32)>,
     v6_ranges: Vec<(u128, u128)>,
+    rejected_lines: usize,
 }
 
 impl IpFilter {
@@ -17,7 +18,10 @@ impl IpFilter {
 
     /// Auto-detect gzip magic (`0x1f 0x8b`) and parse rules (capped at 64 MiB decompressed).
     pub fn from_rules_bytes(bytes: &[u8]) -> Self {
-        Self::from_rules_bytes_checked(bytes).unwrap_or_else(|_| Self::empty())
+        Self::from_rules_bytes_checked(bytes).unwrap_or_else(|e| {
+            log::warn!("Failed to parse IP filter bytes: {e}");
+            Self::empty()
+        })
     }
 
     /// Strict variant that fails closed on corrupt gzip or decompressed payloads exceeding 64 MiB.
@@ -44,6 +48,7 @@ impl IpFilter {
     pub fn from_rules_text(text: &str) -> Self {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
+        let mut rejected_lines = 0usize;
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -82,15 +87,20 @@ impl IpFilter {
             }
 
             // 3. Bare range or CIDR ("start-end" or "192.0.2.0/24" or "2001:db8::/32").
-            if parse_range_into(line, &mut v4, &mut v6) {
+            if parse_range_into(line, &mut v4, &mut v6) || parse_cidr_into(line, &mut v4, &mut v6) {
                 continue;
             }
-            parse_cidr_into(line, &mut v4, &mut v6);
+            rejected_lines += 1;
+        }
+
+        if rejected_lines > 0 {
+            log::warn!("IP filter ignored {rejected_lines} unrecognized line(s)");
         }
 
         Self {
             v4_ranges: merge_u32(v4),
             v6_ranges: merge_u128(v6),
+            rejected_lines,
         }
     }
 
@@ -111,6 +121,35 @@ impl IpFilter {
     pub fn rule_count(&self) -> usize {
         self.v4_ranges.len() + self.v6_ranges.len()
     }
+
+    pub fn rejected_count(&self) -> usize {
+        self.rejected_lines
+    }
+}
+
+/// Parse an IPv4 address allowing standard eMule `.dat` zero-padded decimal octets
+/// (e.g. `064.094.089.000`). Octets are strictly decimal `0..=255` (never octal).
+fn parse_ipv4_lenient(s: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = s.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    let mut parts = s.split('.');
+    let mut octets = [0u8; 4];
+    for slot in &mut octets {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let val = p.parse::<u16>().ok()?;
+        if val > 255 {
+            return None;
+        }
+        *slot = val as u8;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ipv4Addr::from(octets))
 }
 
 fn parse_range_into(range_part: &str, v4: &mut Vec<(u32, u32)>, v6: &mut Vec<(u128, u128)>) -> bool {
@@ -119,7 +158,7 @@ fn parse_range_into(range_part: &str, v4: &mut Vec<(u32, u32)>, v6: &mut Vec<(u1
     };
     let start_s = start_s.trim();
     let end_s = end_s.trim();
-    if let (Ok(a), Ok(b)) = (start_s.parse::<Ipv4Addr>(), end_s.parse::<Ipv4Addr>()) {
+    if let (Some(a), Some(b)) = (parse_ipv4_lenient(start_s), parse_ipv4_lenient(end_s)) {
         v4.push((u32::from(a).min(u32::from(b)), u32::from(a).max(u32::from(b))));
         return true;
     }
@@ -137,7 +176,7 @@ fn parse_cidr_into(s: &str, v4: &mut Vec<(u32, u32)>, v6: &mut Vec<(u128, u128)>
     let Ok(prefix) = prefix_s.trim().parse::<u32>() else {
         return false;
     };
-    if let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>() {
+    if let Some(ip) = parse_ipv4_lenient(ip_s.trim()) {
         if prefix > 32 {
             return false;
         }
@@ -223,16 +262,21 @@ mod tests {
 BadCorp, LLC:192.0.2.1-192.0.2.10
 Overlap:192.0.2.5-192.0.2.20
 198.51.100.0 - 198.51.100.255 , 000 , Bogon range
+064.094.089.000 - 064.094.089.255 , 000 , Zero-padded eMule range
 203.0.113.0 - 203.0.113.255 , 200 , Allowed high level
 10.20.30.0/24
 2001:db8::/120
+not a valid line
 "#;
         let filter = IpFilter::from_rules_text(rules);
-        assert_eq!(filter.rule_count(), 4);
+        assert_eq!(filter.rule_count(), 5);
+        assert_eq!(filter.rejected_count(), 1);
         assert!(filter.is_blocked("192.0.2.15".parse().unwrap()));
         assert!(!filter.is_blocked("192.0.2.21".parse().unwrap()));
         assert!(filter.is_blocked("198.51.100.42".parse().unwrap()));
         assert!(filter.is_blocked("::ffff:198.51.100.42".parse().unwrap()));
+        assert!(filter.is_blocked("64.94.89.12".parse().unwrap()));
+        assert!(!filter.is_blocked("64.94.90.1".parse().unwrap()));
         assert!(!filter.is_blocked("203.0.113.5".parse().unwrap()));
         assert!(filter.is_blocked("10.20.30.99".parse().unwrap()));
         assert!(filter.is_blocked("2001:db8::10".parse().unwrap()));
@@ -242,7 +286,7 @@ Overlap:192.0.2.5-192.0.2.20
         enc.write_all(rules.as_bytes()).unwrap();
         let gz = enc.finish().unwrap();
         let filter_gz = IpFilter::from_rules_bytes(&gz);
-        assert_eq!(filter_gz.rule_count(), 4);
+        assert_eq!(filter_gz.rule_count(), 5);
         assert!(filter_gz.is_blocked("192.0.2.7".parse().unwrap()));
 
         let v6_p2p = "IPv6Test:2001:db8::1-2001:db8::10\n";

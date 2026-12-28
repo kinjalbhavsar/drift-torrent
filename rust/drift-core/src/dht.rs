@@ -54,6 +54,22 @@ pub struct DhtNodeEntry {
     pub id: [u8; 20],
     pub addr: SocketAddr,
     pub last_seen: Instant,
+    pub verified: bool,
+}
+
+pub fn is_bep42_valid(id: &[u8; 20], ip: Ipv4Addr) -> bool {
+    const V4_MASK: [u8; 4] = [0x03, 0x0f, 0x3f, 0xff];
+    let octets = ip.octets();
+    let r = id[19] & 0x07;
+    let mut masked = [0u8; 4];
+    for i in 0..4 {
+        masked[i] = octets[i] & V4_MASK[i];
+    }
+    masked[0] |= r << 5;
+    let crc = crc32c::crc32c(&masked);
+    id[0] == (crc >> 24) as u8
+        && id[1] == (crc >> 16) as u8
+        && (id[2] & 0xf8) == (((crc >> 8) as u8) & 0xf8)
 }
 
 fn xor_distance(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
@@ -95,7 +111,7 @@ impl RoutingTable {
         self.self_id = new_id;
         self.buckets = (0..160).map(|_| Vec::new()).collect();
         for e in entries {
-            self.insert(e.id, e.addr, true);
+            self.insert(e.id, e.addr, e.verified);
         }
     }
 
@@ -107,8 +123,9 @@ impl RoutingTable {
         let bucket = &mut self.buckets[idx];
         if let Some(pos) = bucket.iter().position(|n| n.id == id || n.addr == addr) {
             if !verified
-                && bucket[pos].addr != addr
-                && bucket[pos].last_seen.elapsed() <= Duration::from_secs(900)
+                && (bucket[pos].verified
+                    || (bucket[pos].addr != addr
+                        && bucket[pos].last_seen.elapsed() <= Duration::from_secs(900)))
             {
                 return;
             }
@@ -116,6 +133,7 @@ impl RoutingTable {
             bucket[pos].addr = addr;
             if verified {
                 bucket[pos].last_seen = Instant::now();
+                bucket[pos].verified = true;
             }
             return;
         }
@@ -124,9 +142,23 @@ impl RoutingTable {
                 id,
                 addr,
                 last_seen: Instant::now(),
+                verified,
             });
         } else if verified {
-            if let Some((oldest_i, _)) = bucket
+            // Verified nodes may immediately evict unverified entries (or stale entries >15m).
+            if let Some((evict_i, _)) = bucket
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.verified)
+                .min_by_key(|(_, e)| e.last_seen)
+            {
+                bucket[evict_i] = DhtNodeEntry {
+                    id,
+                    addr,
+                    last_seen: Instant::now(),
+                    verified: true,
+                };
+            } else if let Some((oldest_i, _)) = bucket
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, e)| e.last_seen)
@@ -136,6 +168,7 @@ impl RoutingTable {
                         id,
                         addr,
                         last_seen: Instant::now(),
+                        verified: true,
                     };
                 }
             }
@@ -148,7 +181,7 @@ impl RoutingTable {
             .iter()
             .flat_map(|b| b.iter().cloned())
             .collect();
-        all.sort_by_key(|n| xor_distance(&n.id, target));
+        all.sort_by_key(|n| (!n.verified, xor_distance(&n.id, target)));
         all.truncate(count);
         all
     }
@@ -219,7 +252,7 @@ impl DhtInner {
         }
         let voters = self.ext_ip_votes.entry(ip).or_default();
         voters.insert(voter_ip);
-        if voters.len() >= 2 {
+        if voters.len() >= 4 {
             let new_id = bep42_node_id(ip, OsRng.next_u32() as u8);
             self.self_id = new_id;
             self.table.rekey(new_id);
@@ -429,15 +462,26 @@ impl DhtHandle {
     }
 
     pub async fn bootstrap(&self, nodes: &[String]) {
-        if self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
+        let mut stop_rx = self.stop_tx.subscribe();
+        if *stop_rx.borrow() || self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
             return;
         }
         let target = self.current_node_id();
         let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel();
         let mut queried = HashSet::new();
         for entry in nodes {
-            if let Ok(addrs) = tokio::net::lookup_host(entry.as_str()).await {
+            if *stop_rx.borrow() || self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
+                return;
+            }
+            let lookup = tokio::select! {
+                _ = stop_rx.changed() => return,
+                r = tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(entry.as_str())) => r,
+            };
+            if let Ok(Ok(addrs)) = lookup {
                 for addr in addrs.filter(|a| a.is_ipv4() == self.is_ipv4).take(2) {
+                    if *stop_rx.borrow() || self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
+                        return;
+                    }
                     if !self.gate.is_ip_blocked(addr.ip()) && queried.insert(addr) {
                         self.send_find_node(addr, target, Some(nodes_tx.clone())).await;
                     }
@@ -448,11 +492,21 @@ impl DhtHandle {
         // Perform up to 2 iterative rounds to populate routing buckets around self_id.
         let mut rounds = 0;
         while rounds < 2 {
-            match tokio::time::timeout(Duration::from_millis(900), nodes_rx.recv()).await {
+            if *stop_rx.borrow() || self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
+                return;
+            }
+            let next_batch = tokio::select! {
+                _ = stop_rx.changed() => return,
+                b = tokio::time::timeout(Duration::from_millis(900), nodes_rx.recv()) => b,
+            };
+            match next_batch {
                 Ok(Some(batch)) => {
                     rounds += 1;
                     let target = self.current_node_id();
                     for (_, addr) in batch.into_iter().take(ALPHA) {
+                        if *stop_rx.borrow() || self.gate.is_vpn_blocked() || Self::dht_proxy_blocked(&self.gate) {
+                            return;
+                        }
                         if addr.is_ipv4() == self.is_ipv4
                             && !self.gate.is_ip_blocked(addr.ip())
                             && queried.insert(addr)
@@ -735,6 +789,12 @@ async fn run_recv_loop(
                 };
                 match msg.dict_get(b"y").and_then(|v| v.as_bytes()) {
                     Some(b"q") => {
+                        if tx.len() > 32 {
+                            continue;
+                        }
+                        if !inner.lock().allow_reply(src.ip()) {
+                            continue;
+                        }
                         let Some(q) = msg.dict_get(b"q").and_then(|v| v.as_bytes()) else {
                             continue;
                         };
@@ -748,11 +808,8 @@ async fn run_recv_loop(
                                 inner.lock().table.insert(id, src, false);
                             }
                         }
-                        let reply = handle_query(q, a, tx, src, &inner);
-                        if let Some(pkt) = reply {
-                            if inner.lock().allow_reply(src.ip()) {
-                                let _ = socket.send_to(&pkt, src).await;
-                            }
+                        if let Some(pkt) = handle_query(q, a, tx, src, &inner) {
+                            let _ = socket.send_to(&pkt, src).await;
                         }
                     }
                     Some(b"r") => {
@@ -776,8 +833,12 @@ async fn run_recv_loop(
                         let Some(pl) = pending else {
                             continue;
                         };
-                        // BEP 42: learn our external IPv4 from distinct verified responders' `"ip"` field.
-                        if let Some(ip_b) = r.dict_get(b"ip").and_then(|v| v.as_bytes()) {
+                        // BEP 42: learn our external IPv4 from top-level `"ip"` (with `"r.ip"` fallback).
+                        let ext_ip_bytes = msg
+                            .dict_get(b"ip")
+                            .or_else(|| r.dict_get(b"ip"))
+                            .and_then(|v| v.as_bytes());
+                        if let Some(ip_b) = ext_ip_bytes {
                             if ip_b.len() == 6 {
                                 let ext = Ipv4Addr::new(ip_b[0], ip_b[1], ip_b[2], ip_b[3]);
                                 inner.lock().record_external_ip_vote(ext, src.ip());
@@ -787,7 +848,14 @@ async fn run_recv_loop(
                             if id_b.len() == 20 && src.is_ipv4() == is_ipv4 {
                                 let mut id = [0u8; 20];
                                 id.copy_from_slice(id_b);
-                                inner.lock().table.insert(id, src, true);
+                                // Prefer BEP 42-compliant IDs for public IPv4 responders.
+                                let bep42_ok = match src.ip() {
+                                    IpAddr::V4(v4) if !crate::http_client::is_non_public_ip(IpAddr::V4(v4)) => {
+                                        is_bep42_valid(&id, v4)
+                                    }
+                                    _ => true,
+                                };
+                                inner.lock().table.insert(id, src, bep42_ok);
                             }
                         }
                         let responder_loopback = src.ip().is_loopback();
@@ -825,9 +893,17 @@ async fn run_recv_loop(
                             for v in values {
                                 if let Some(raw) = v.as_bytes() {
                                     if raw.len() == 6 {
-                                        found.extend(decode_compact_v4(raw));
+                                        found.extend(
+                                            decode_compact_v4(raw)
+                                                .into_iter()
+                                                .filter(|a| !gate.is_ip_blocked(a.ip())),
+                                        );
                                     } else if raw.len() == 18 {
-                                        found.extend(decode_compact_v6(raw));
+                                        found.extend(
+                                            decode_compact_v6(raw)
+                                                .into_iter()
+                                                .filter(|a| !gate.is_ip_blocked(a.ip())),
+                                        );
                                     }
                                 }
                             }

@@ -157,7 +157,7 @@ async fn loopback_e2e_plain_and_mse_require_magnet_vpn_recovery_and_webui_qbt() 
     let r_rebind = raw_http(wp, "GET /api/status HTTP/1.1\r\nHost: evil.attacker.example\r\n\r\n").await;
     assert!(r_rebind.starts_with("HTTP/1.1 403"));
 
-    let r = raw_http(wp, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    let r = raw_http(wp, &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{wp}\r\n\r\n")).await;
     assert!(r.starts_with("HTTP/1.1 401"));
 
     // qBittorrent v2 login
@@ -165,7 +165,7 @@ async fn loopback_e2e_plain_and_mse_require_magnet_vpn_recovery_and_webui_qbt() 
     let r_qbt = raw_http(
         wp,
         &format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{qbt_body}",
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{wp}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{qbt_body}",
             qbt_body.len()
         ),
     )
@@ -182,7 +182,7 @@ async fn loopback_e2e_plain_and_mse_require_magnet_vpn_recovery_and_webui_qbt() 
 
     let r_info = raw_http(
         wp,
-        &format!("GET /api/v2/torrents/info HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {qbt_cookie}\r\n\r\n"),
+        &format!("GET /api/v2/torrents/info HTTP/1.1\r\nHost: 127.0.0.1:{wp}\r\nCookie: {qbt_cookie}\r\n\r\n"),
     )
     .await;
     assert!(r_info.starts_with("HTTP/1.1 200"));
@@ -193,7 +193,7 @@ async fn loopback_e2e_plain_and_mse_require_magnet_vpn_recovery_and_webui_qbt() 
     let r_jail = raw_http(
         wp,
         &format!(
-            "POST /api/torrents/add HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {qbt_cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{jail_body}",
+            "POST /api/torrents/add HTTP/1.1\r\nHost: 127.0.0.1:{wp}\r\nCookie: {qbt_cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{jail_body}",
             jail_body.len()
         ),
     )
@@ -203,7 +203,7 @@ async fn loopback_e2e_plain_and_mse_require_magnet_vpn_recovery_and_webui_qbt() 
     // 5 failed logins -> 6th attempt gets 429 lockout
     let bad = r#"{"username":"admin","password":"nope"}"#;
     let bad_req = format!(
-        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{wp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
         bad.len()
     );
     for _ in 0..5 {

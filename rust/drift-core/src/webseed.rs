@@ -52,9 +52,17 @@ pub async fn fetch_piece(
                     .path_segments_mut()
                     .map_err(|_| DriftError::Network("webseed URL cannot be a base".into()))?;
                 segs.pop_if_empty();
-                for part in f.relative_path.split('/') {
-                    if !part.is_empty() {
-                        segs.push(part);
+                if !f.raw_path.is_empty() {
+                    for part in &f.raw_path {
+                        if !part.is_empty() {
+                            segs.push(part);
+                        }
+                    }
+                } else {
+                    for part in f.relative_path.split('/') {
+                        if !part.is_empty() {
+                            segs.push(part);
+                        }
                     }
                 }
             }

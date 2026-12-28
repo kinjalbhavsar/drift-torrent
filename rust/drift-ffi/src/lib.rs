@@ -802,7 +802,8 @@ impl DriftEngine {
         max_bytes: u64,
         block_private_ips: bool,
     ) -> Result<Vec<u8>, DriftFfiError> {
-        let cap = max_bytes.min(usize::MAX as u64) as usize;
+        const MAX_FFI_HTTP_BYTES: u64 = 64 * 1024 * 1024;
+        let cap = max_bytes.clamp(1, MAX_FFI_HTTP_BYTES) as usize;
         self.runtime
             .block_on(
                 self.session
@@ -840,8 +841,9 @@ impl DriftEngine {
         pinned_cert_sha256: Option<String>,
         max_bytes: u64,
     ) -> Result<RemoteHttpResponseFfi, DriftFfiError> {
+        const MAX_FFI_HTTP_BYTES: u64 = 64 * 1024 * 1024;
         let hdrs: Vec<(String, String)> = headers.into_iter().map(|h| (h.name, h.value)).collect();
-        let cap = max_bytes.min(usize::MAX as u64) as usize;
+        let cap = max_bytes.clamp(1, MAX_FFI_HTTP_BYTES) as usize;
         let resp = self
             .runtime
             .block_on(self.session.remote_http_request(
@@ -882,8 +884,8 @@ impl DriftEngine {
     }
 
     pub fn configure_webui(&self, cfg: WebUiConfigFfi) -> Result<WebUiStatusFfi, DriftFfiError> {
-        let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut existing) = guard.take() {
+        let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut existing) = existing {
             self.runtime.block_on(existing.stop_and_wait());
         }
         if !cfg.enabled {
@@ -919,6 +921,7 @@ impl DriftEngine {
             use_tls: server.use_tls,
             cert_fingerprint: server.cert_fingerprint.clone(),
         };
+        let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(server);
         Ok(status)
     }
@@ -941,8 +944,19 @@ impl DriftEngine {
     }
 
     pub fn shutdown(&self) {
-        if let Some(mut w) = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut w) = existing {
             self.runtime.block_on(w.stop_and_wait());
+        }
+        let _guard = self.runtime.enter();
+        self.session.shutdown();
+    }
+}
+
+impl Drop for DriftEngine {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            w.stop();
         }
         let _guard = self.runtime.enter();
         self.session.shutdown();
@@ -1010,6 +1024,7 @@ pub fn parse_magnet_uri(uri: String) -> Result<InspectedTorrentFfi, DriftFfiErro
 pub fn create_torrent_file(
     request: CreateTorrentRequestFfi,
 ) -> Result<CreateTorrentResultFfi, DriftFfiError> {
+    use std::io::Write;
     let (bytes, meta, magnet_uri) = create_torrent(
         std::path::Path::new(&request.source_path),
         CreateTorrentOptions {
@@ -1023,7 +1038,14 @@ pub fn create_torrent_file(
         |_| {},
     )
     .map_err(DriftFfiError::from)?;
-    std::fs::write(&request.output_path, &bytes).map_err(|e| DriftFfiError::Engine {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&request.output_path)
+        .map_err(|e| DriftFfiError::Engine {
+            message: format!("failed to create .torrent file: {e}"),
+        })?;
+    f.write_all(&bytes).map_err(|e| DriftFfiError::Engine {
         message: format!("failed to write .torrent file: {e}"),
     })?;
     Ok(CreateTorrentResultFfi {

@@ -26,6 +26,10 @@ const INITIAL_RTO: Duration = Duration::from_millis(500);
 const RECV_WINDOW_BYTES: u32 = 256 * 1024;
 const MAX_UTP_CONNS: usize = 256;
 const MAX_UTP_CONNS_PER_IP: usize = 8;
+const MAX_HALF_OPEN_CONNS: usize = 64;
+const MAX_HALF_OPEN_PER_IP: usize = 4;
+const MAX_SYN_PER_SEC: usize = 32;
+const HALF_OPEN_TTL: Duration = Duration::from_secs(10);
 const MAX_REORDER_PACKETS: usize = 128;
 const MAX_RETRIES: u8 = 8;
 
@@ -100,7 +104,7 @@ impl UtpPacket {
     }
 }
 
-/// LEDBAT delay-based congestion controller (BEP 29).
+/// LEDBAT delay-based congestion controller (BEP 29) with wrapping signed 32-bit microsecond math.
 #[derive(Debug, Clone)]
 pub struct LedbatController {
     pub cwnd: usize,
@@ -135,7 +139,9 @@ impl LedbatController {
             }
             if let Some((last_ts, last_min)) = self.delay_buckets.back_mut() {
                 if now.duration_since(*last_ts) < Duration::from_secs(10) {
-                    *last_min = (*last_min).min(sample_delay_us);
+                    if (sample_delay_us.wrapping_sub(*last_min) as i32) < 0 {
+                        *last_min = sample_delay_us;
+                    }
                 } else {
                     if self.delay_buckets.len() >= 12 {
                         self.delay_buckets.pop_front();
@@ -145,10 +151,20 @@ impl LedbatController {
             } else {
                 self.delay_buckets.push_back((now, sample_delay_us));
             }
-            self.base_delay_us = self.delay_buckets.iter().map(|&(_, v)| v).min();
+            // Select wrapping minimum across active buckets.
+            let mut min_opt: Option<u32> = None;
+            for &(_, v) in &self.delay_buckets {
+                min_opt = match min_opt {
+                    None => Some(v),
+                    Some(cur) if (v.wrapping_sub(cur) as i32) < 0 => Some(v),
+                    Some(cur) => Some(cur),
+                };
+            }
+            self.base_delay_us = min_opt;
         }
         let base = self.base_delay_us.unwrap_or(sample_delay_us);
-        let queueing_delay = sample_delay_us.saturating_sub(base) as i64;
+        // Signed wrapping difference prevents collapse on clock skew or 71.5-min u32 wraps.
+        let queueing_delay = (sample_delay_us.wrapping_sub(base) as i32).max(0) as i64;
         let off_target = (LEDBAT_TARGET_US - queueing_delay) as f64 / LEDBAT_TARGET_US as f64;
         let delta = (off_target * (bytes_acked as f64) * (MAX_PACKET_PAYLOAD as f64))
             / (self.cwnd.max(MIN_CWND) as f64);
@@ -169,6 +185,15 @@ impl LedbatController {
 struct ConnSlot {
     tx: mpsc::Sender<UtpPacket>,
     last_activity: Instant,
+    syn_seq: Option<u16>,
+    syn_ack_seq: u16,
+}
+
+struct HalfOpenSlot {
+    peer_init_seq: u16,
+    our_init_seq: u16,
+    send_id: u16,
+    created_at: Instant,
 }
 
 /// Shared UDP µTP endpoint demultiplexing connections by `(remote_addr, recv_conn_id)`.
@@ -177,6 +202,7 @@ pub struct UtpEndpoint {
     socket: Arc<UdpSocket>,
     gate: Arc<NetworkGate>,
     conns: Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>>,
+    half_open: Arc<Mutex<HashMap<(SocketAddr, u16), HalfOpenSlot>>>,
     accept_rx: Mutex<Option<mpsc::Receiver<UtpConnection>>>,
     stop_tx: watch::Sender<bool>,
 }
@@ -187,6 +213,8 @@ impl UtpEndpoint {
         let local_port = socket.local_addr()?.port();
         let conns: Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let half_open: Arc<Mutex<HashMap<(SocketAddr, u16), HalfOpenSlot>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (accept_tx, accept_rx) = mpsc::channel(64);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
@@ -195,11 +223,13 @@ impl UtpEndpoint {
             socket: socket.clone(),
             gate: gate.clone(),
             conns: conns.clone(),
+            half_open: half_open.clone(),
             accept_rx: Mutex::new(Some(accept_rx)),
             stop_tx,
         });
 
         let ep_weak = Arc::downgrade(&ep);
+        let mut syn_window: VecDeque<Instant> = VecDeque::new();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
@@ -217,49 +247,182 @@ impl UtpEndpoint {
                         let Some(pkt) = UtpPacket::decode(&buf[..n]) else {
                             continue;
                         };
-                        let existing_tx = conns
+                        let existing = conns
                             .lock()
                             .get_mut(&(src, pkt.connection_id))
                             .map(|c| {
                                 c.last_activity = Instant::now();
-                                c.tx.clone()
+                                (c.tx.clone(), c.syn_seq, c.syn_ack_seq)
                             });
-                        if let Some(tx) = existing_tx {
-                            let _ = tx.try_send(pkt);
-                        } else if pkt.packet_type == ST_SYN {
-                            if let Some(ep_arc) = ep_weak.upgrade() {
-                                let recv_id = pkt.connection_id.wrapping_add(1);
-                                let send_id = pkt.connection_id;
-                                let (tx, rx) = mpsc::channel(256);
+                        if let Some((tx, syn_seq, syn_ack_seq)) = existing {
+                            if pkt.packet_type == ST_SYN && syn_seq == Some(pkt.seq_nr) {
+                                // Re-ACK duplicate ST_SYN for established connections.
+                                let state_pkt = UtpPacket {
+                                    packet_type: ST_STATE,
+                                    version: UTP_VERSION,
+                                    extension: 0,
+                                    connection_id: pkt.connection_id.wrapping_sub(1),
+                                    timestamp_us: now_micros(),
+                                    timestamp_diff_us: now_micros().wrapping_sub(pkt.timestamp_us),
+                                    wnd_size: RECV_WINDOW_BYTES,
+                                    seq_nr: syn_ack_seq,
+                                    ack_nr: pkt.seq_nr,
+                                    payload: Vec::new(),
+                                };
+                                let _ = socket.send_to(&state_pkt.encode(), src).await;
+                            } else {
+                                let _ = tx.try_send(pkt);
+                            }
+                            continue;
+                        }
+
+                        if pkt.packet_type == ST_SYN {
+                            let recv_id = pkt.connection_id.wrapping_add(1);
+                            let send_id = pkt.connection_id;
+                            let now = Instant::now();
+                            // Check if duplicate ST_SYN matches an existing half-open entry (re-ACK it).
+                            let dup_our_seq = {
+                                let mut ho = half_open.lock();
+                                ho.retain(|_, s| now.duration_since(s.created_at) < HALF_OPEN_TTL);
+                                ho.get(&(src, recv_id)).and_then(|s| {
+                                    if s.peer_init_seq == pkt.seq_nr {
+                                        Some(s.our_init_seq)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if let Some(our_seq) = dup_our_seq {
+                                let state_pkt = UtpPacket {
+                                    packet_type: ST_STATE,
+                                    version: UTP_VERSION,
+                                    extension: 0,
+                                    connection_id: send_id,
+                                    timestamp_us: now_micros(),
+                                    timestamp_diff_us: now_micros().wrapping_sub(pkt.timestamp_us),
+                                    wnd_size: RECV_WINDOW_BYTES,
+                                    seq_nr: our_seq,
+                                    ack_nr: pkt.seq_nr,
+                                    payload: Vec::new(),
+                                };
+                                let _ = socket.send_to(&state_pkt.encode(), src).await;
+                                continue;
+                            }
+                            // Global incoming ST_SYN rate limit (P0-R5).
+                            while let Some(&ts) = syn_window.front() {
+                                if now.duration_since(ts) > Duration::from_secs(1) {
+                                    syn_window.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if syn_window.len() >= MAX_SYN_PER_SEC {
+                                continue;
+                            }
+                            let our_init_seq = OsRng.next_u32() as u16;
+                            let accepted = {
+                                let mut ho = half_open.lock();
+                                let per_ip = ho.keys().filter(|(a, _)| a.ip() == src.ip()).count();
+                                let total_conns = conns.lock().len();
+                                if total_conns >= MAX_UTP_CONNS
+                                    || ho.len() >= MAX_HALF_OPEN_CONNS
+                                    || per_ip >= MAX_HALF_OPEN_PER_IP
+                                    || ho.contains_key(&(src, recv_id))
                                 {
+                                    false
+                                } else {
+                                    ho.insert(
+                                        (src, recv_id),
+                                        HalfOpenSlot {
+                                            peer_init_seq: pkt.seq_nr,
+                                            our_init_seq,
+                                            send_id,
+                                            created_at: now,
+                                        },
+                                    );
+                                    true
+                                }
+                            };
+                            if accepted {
+                                syn_window.push_back(now);
+                                let state_pkt = UtpPacket {
+                                    packet_type: ST_STATE,
+                                    version: UTP_VERSION,
+                                    extension: 0,
+                                    connection_id: send_id,
+                                    timestamp_us: now_micros(),
+                                    timestamp_diff_us: now_micros().wrapping_sub(pkt.timestamp_us),
+                                    wnd_size: RECV_WINDOW_BYTES,
+                                    seq_nr: our_init_seq,
+                                    ack_nr: pkt.seq_nr,
+                                    payload: Vec::new(),
+                                };
+                                let _ = socket.send_to(&state_pkt.encode(), src).await;
+                            }
+                        } else if matches!(pkt.packet_type, ST_DATA | ST_STATE) {
+                            // Promote half-open only once peer proves source-IP reachability by sending a valid follow-up.
+                            let promoted = {
+                                let now = Instant::now();
+                                let mut ho = half_open.lock();
+                                ho.retain(|_, s| now.duration_since(s.created_at) < HALF_OPEN_TTL);
+                                if let Some(slot) = ho.get(&(src, pkt.connection_id)) {
+                                    let valid_followup = match pkt.packet_type {
+                                        ST_DATA => pkt.seq_nr == slot.peer_init_seq.wrapping_add(1),
+                                        ST_STATE => pkt.ack_nr == slot.our_init_seq,
+                                        _ => false,
+                                    };
+                                    if valid_followup {
+                                        ho.remove(&(src, pkt.connection_id))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let (Some(slot), Some(ep_arc)) = (promoted, ep_weak.upgrade()) {
+                                let (tx, rx) = mpsc::channel(256);
+                                let inserted = {
                                     let mut map = conns.lock();
                                     let now = Instant::now();
-                                    map.retain(|_, s| !s.tx.is_closed() && now.duration_since(s.last_activity) < Duration::from_secs(600));
+                                    map.retain(|_, s| {
+                                        !s.tx.is_closed()
+                                            && now.duration_since(s.last_activity)
+                                                < Duration::from_secs(600)
+                                    });
                                     let per_ip = map.keys().filter(|(a, _)| a.ip() == src.ip()).count();
                                     if map.len() >= MAX_UTP_CONNS
                                         || per_ip >= MAX_UTP_CONNS_PER_IP
-                                        || map.contains_key(&(src, recv_id))
+                                        || map.contains_key(&(src, pkt.connection_id))
                                     {
-                                        continue;
+                                        false
+                                    } else {
+                                        map.insert(
+                                            (src, pkt.connection_id),
+                                            ConnSlot {
+                                                tx: tx.clone(),
+                                                last_activity: now,
+                                                syn_seq: Some(slot.peer_init_seq),
+                                                syn_ack_seq: slot.our_init_seq,
+                                            },
+                                        );
+                                        true
                                     }
-                                    map.insert((src, recv_id), ConnSlot { tx, last_activity: now });
-                                }
-                                let conn = UtpConnection::new(
-                                    ep_arc.clone(),
-                                    src,
-                                    recv_id,
-                                    send_id,
-                                    pkt.seq_nr,
-                                    OsRng.next_u32() as u16,
-                                    rx,
-                                );
-                                // ACK the SYN immediately.
-                                if conn.send_state(pkt.timestamp_us).await.is_ok() {
+                                };
+                                if inserted {
+                                    let conn = UtpConnection::new(
+                                        ep_arc,
+                                        src,
+                                        pkt.connection_id,
+                                        slot.send_id,
+                                        slot.peer_init_seq,
+                                        slot.our_init_seq,
+                                        rx,
+                                    );
+                                    let _ = tx.try_send(pkt);
                                     if accept_tx.try_send(conn).is_err() {
-                                        conns.lock().remove(&(src, recv_id));
+                                        conns.lock().remove(&(src, slot.send_id.wrapping_add(1)));
                                     }
-                                } else {
-                                    conns.lock().remove(&(src, recv_id));
                                 }
                             }
                         }
@@ -291,7 +454,15 @@ impl UtpEndpoint {
             if map.len() >= MAX_UTP_CONNS {
                 return Err(DriftError::Network("uTP connection table full".into()));
             }
-            map.insert((addr, recv_id), ConnSlot { tx, last_activity: Instant::now() });
+            map.insert(
+                (addr, recv_id),
+                ConnSlot {
+                    tx,
+                    last_activity: Instant::now(),
+                    syn_seq: None,
+                    syn_ack_seq: init_seq,
+                },
+            );
         }
 
         let syn = UtpPacket {
@@ -307,21 +478,47 @@ impl UtpEndpoint {
             payload: Vec::new(),
         };
         let encoded = syn.encode();
-        if let Err(e) = self.socket.send_to(&encoded, addr).await {
-            self.conns.lock().remove(&(addr, recv_id));
-            return Err(e.into());
+        let deadline = tokio::time::Instant::now() + timeout;
+        let per_try = (timeout / 3).max(Duration::from_millis(400));
+        let mut ack_opt = None;
+        for attempt in 0..3 {
+            if self.gate.check_ip(addr.ip()).is_err()
+                || self.gate.proxy_config().blocks_direct_peers()
+            {
+                self.conns.lock().remove(&(addr, recv_id));
+                return Err(DriftError::Network("uTP connect blocked".into()));
+            }
+            if let Err(e) = self.socket.send_to(&encoded, addr).await {
+                self.conns.lock().remove(&(addr, recv_id));
+                return Err(e.into());
+            }
+            let wait = if attempt == 2 {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            } else {
+                per_try.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            };
+            if wait.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Some(p)) if p.packet_type == ST_STATE && p.ack_nr == init_seq => {
+                    ack_opt = Some(p);
+                    break;
+                }
+                Ok(Some(_)) => {
+                    self.conns.lock().remove(&(addr, recv_id));
+                    return Err(DriftError::Network("uTP SYN rejected".into()));
+                }
+                Ok(None) => {
+                    self.conns.lock().remove(&(addr, recv_id));
+                    return Err(DriftError::Network("uTP endpoint closed".into()));
+                }
+                Err(_) => continue,
+            }
         }
-
-        let ack = match tokio::time::timeout(timeout, rx.recv()).await {
-            Ok(Some(p)) if p.packet_type == ST_STATE && p.ack_nr == init_seq => p,
-            Ok(Some(_)) => {
-                self.conns.lock().remove(&(addr, recv_id));
-                return Err(DriftError::Network("uTP SYN rejected".into()));
-            }
-            _ => {
-                self.conns.lock().remove(&(addr, recv_id));
-                return Err(DriftError::Network("uTP connect timed out".into()));
-            }
+        let Some(ack) = ack_opt else {
+            self.conns.lock().remove(&(addr, recv_id));
+            return Err(DriftError::Network("uTP connect timed out".into()));
         };
         Ok(UtpConnection::new(
             self.clone(),
@@ -337,6 +534,7 @@ impl UtpEndpoint {
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
         self.conns.lock().clear();
+        self.half_open.lock().clear();
     }
 }
 
@@ -734,14 +932,27 @@ impl UtpConnection {
         let conn_r = conn.clone();
         let conn_w = conn;
         let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
+        let (deliver_tx, mut deliver_rx) = mpsc::channel::<Vec<u8>>(32);
+        // Separate writer task drains into app duplex without blocking uTP ACKs/retransmits.
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
+            while let Some(data) = deliver_rx.recv().await {
+                if bridge_w.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_w.shutdown().await;
+        });
+        tokio::spawn(async move {
             let mut idle_since = Instant::now();
             loop {
+                if deliver_tx.is_closed() {
+                    break;
+                }
                 match conn_r.recv_bytes(Duration::from_secs(5)).await {
                     Ok(data) if !data.is_empty() => {
                         idle_since = Instant::now();
-                        if bridge_w.write_all(&data).await.is_err() {
+                        if deliver_tx.send(data).await.is_err() {
                             break;
                         }
                     }
@@ -759,7 +970,6 @@ impl UtpConnection {
                     }
                 }
             }
-            let _ = bridge_w.shutdown().await;
         });
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;

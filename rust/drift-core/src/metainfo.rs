@@ -53,6 +53,9 @@ pub struct FileEntry {
     /// BEP 52 SHA-256 Merkle root of this file (non-empty files in v2/Hybrid torrents).
     #[serde(default)]
     pub pieces_root: Option<[u8; 32]>,
+    /// Unsanitized UTF-8 path segments from torrent metainfo (for BEP 19 WebSeed URLs).
+    #[serde(default)]
+    pub raw_path: Vec<String>,
 }
 
 /// Parsed BitTorrent v1, v2, or Hybrid metainfo (BEP 3 / BEP 52).
@@ -515,6 +518,7 @@ impl TorrentMeta {
                         offset: 0,
                         is_padding: false,
                         pieces_root: None,
+                        raw_path: vec![raw_name.to_string()],
                     });
                     total_length = length;
                 } else if let Some(file_list) = info.dict_get(b"files").and_then(|v| v.as_list()) {
@@ -537,11 +541,14 @@ impl TorrentMeta {
                             .ok_or_else(|| DriftError::Metainfo("file entry missing path".into()))?;
                         let mut parts: Vec<&str> = Vec::with_capacity(path_list.len() + 1);
                         parts.push(&name);
+                        let mut raw_path: Vec<String> = Vec::with_capacity(path_list.len() + 1);
+                        raw_path.push(raw_name.to_string());
                         for p in path_list {
                             let s = p
                                 .as_str()
                                 .ok_or_else(|| DriftError::Metainfo("non-utf8 path component".into()))?;
                             parts.push(s);
+                            raw_path.push(s.to_string());
                         }
                         let is_padding = f
                             .dict_get_str(b"attr")
@@ -562,6 +569,7 @@ impl TorrentMeta {
                             offset: total_length,
                             is_padding,
                             pieces_root: None,
+                            raw_path,
                         });
                         total_length = total_length
                             .checked_add(length)
@@ -972,6 +980,7 @@ fn walk_v2_file_tree(
                 }
             }
             let parts: Vec<&str> = prefix.iter().map(|s| s.as_str()).collect();
+            let raw_path = prefix.clone();
             let mut rel_path = sanitize_relative_path(&parts)?;
             let relative_str = dedup_case_path(&mut rel_path, seen_lower, dedup_counters);
             files.push(FileEntry {
@@ -982,6 +991,7 @@ fn walk_v2_file_tree(
                 offset: *offset,
                 is_padding: false,
                 pieces_root,
+                raw_path,
             });
             *offset = offset
                 .checked_add(length)

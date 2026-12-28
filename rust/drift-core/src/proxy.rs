@@ -34,7 +34,7 @@ pub struct ProxyConfig {
     #[serde(default = "default_true")]
     pub proxy_hostnames: bool,
     /// When true and `kind != None`, refuse direct connections even if host/port is incomplete.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub proxy_kill_switch: bool,
 }
 
@@ -49,7 +49,7 @@ impl Default for ProxyConfig {
             proxy_peers: false,
             proxy_trackers: false,
             proxy_hostnames: true,
-            proxy_kill_switch: false,
+            proxy_kill_switch: true,
         }
     }
 }
@@ -250,6 +250,12 @@ pub async fn connect_tracker_tcp_checked(
     for addr in resolved {
         if gate.is_vpn_blocked() {
             return Err(DriftError::BlockedByVpn);
+        }
+        if block_private_ips && crate::http_client::is_non_public_ip(addr.ip()) {
+            last_err = Some(DriftError::Network(
+                "blocked non-public resolved IP (SSRF protection)".into(),
+            ));
+            continue;
         }
         if gate.is_ip_blocked(addr.ip()) {
             last_err = Some(DriftError::BlockedByFilter);

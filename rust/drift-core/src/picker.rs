@@ -442,6 +442,20 @@ impl PiecePicker {
         true
     }
 
+    pub fn remaining_all_bytes(&self) -> u64 {
+        let mut left = 0u64;
+        for i in 0..self.piece_count {
+            if !self.have[i] {
+                left += self.piece_size(i) as u64;
+            }
+        }
+        left
+    }
+
+    pub fn is_all_complete(&self) -> bool {
+        self.piece_count > 0 && self.have.iter().all(|&h| h)
+    }
+
     pub fn completed_selected_bytes(&self) -> u64 {
         let mut done = 0u64;
         for i in 0..self.piece_count {
@@ -868,8 +882,10 @@ impl RateLimiter {
             std::time::Duration::ZERO
         } else {
             let deficit = need - self.tokens;
-            self.tokens -= need;
-            std::time::Duration::from_secs_f64((deficit / self.limit_bps as f64).min(2.0))
+            // Clamp negative debt so low-rate caps enforce spacing without starving peers indefinitely.
+            self.tokens = (self.tokens - need).max(-max_burst);
+            let wait_secs = deficit / self.limit_bps as f64;
+            std::time::Duration::from_secs_f64(wait_secs.clamp(0.0, 10.0))
         }
     }
 }

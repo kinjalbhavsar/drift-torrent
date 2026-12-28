@@ -409,6 +409,7 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "log",
  "num-bigint",
  "parking_lot",
  "pbkdf2",

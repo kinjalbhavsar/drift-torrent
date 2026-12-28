@@ -44,9 +44,21 @@ pub struct Handshake {
 
 impl Handshake {
     pub fn new(info_hash: InfoHash, peer_id: [u8; 20], enable_dht: bool) -> Self {
+        Self::new_with_bep52(info_hash, peer_id, enable_dht, false)
+    }
+
+    pub fn new_with_bep52(
+        info_hash: InfoHash,
+        peer_id: [u8; 20],
+        enable_dht: bool,
+        enable_bep52: bool,
+    ) -> Self {
         let mut reserved = [0u8; 8];
         reserved[5] |= EXT_BIT_BEP10;
-        reserved[7] |= EXT_BIT_BEP6_FAST | EXT_BIT_BEP52;
+        reserved[7] |= EXT_BIT_BEP6_FAST;
+        if enable_bep52 {
+            reserved[7] |= EXT_BIT_BEP52;
+        }
         if enable_dht {
             reserved[7] |= EXT_BIT_BEP5_DHT;
         }

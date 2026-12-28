@@ -13,7 +13,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CAST_LISTENERS_PER_TORRENT: usize = 8;
+const MAX_LOCAL_STREAM_CONNS: usize = 32;
+const MAX_CAST_STREAM_CONNS: usize = 16;
 
 pub struct StreamTarget {
     pub meta: TorrentMeta,
@@ -47,12 +50,26 @@ impl Drop for StreamWindowGuard {
 
 /// Localhost-only (`127.0.0.1:0`) capability-token HTTP/1.1 streaming server.
 /// Supports `HEAD`, `GET`, `Range: bytes=start-end` (`206 Partial Content`), auto-unskip,
-/// header timeouts, `spawn_blocking` disk reads, ref-counted seek-window cleanup, and bounded LAN cast URLs.
+/// header/write timeouts, `spawn_blocking` disk reads, ref-counted seek-window cleanup, and bounded LAN cast URLs.
 pub struct StreamingServer {
     pub port: u16,
     token: String,
     targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>>,
     cast_stops: Arc<RwLock<HashMap<InfoHash, Vec<watch::Sender<bool>>>>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+fn is_allowed_lan_bind_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
+            let s0 = v6.segments()[0];
+            v6.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 impl StreamingServer {
@@ -64,24 +81,44 @@ impl StreamingServer {
         let token = hex::encode(tok_bytes);
         let targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_STREAM_CONNS));
 
         let server = Arc::new(Self {
             port,
             token: token.clone(),
             targets: targets.clone(),
             cast_stops: Arc::new(RwLock::new(HashMap::new())),
+            shutdown_tx,
         });
 
+        let stop_parent = server.shutdown_tx.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
-                };
-                let t = targets.clone();
-                let tok = token.clone();
-                tokio::spawn(async move {
-                    let _ = handle_client(stream, &tok, None, t).await;
-                });
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let t = targets.clone();
+                        let tok = token.clone();
+                        let c_stop = stop_parent.subscribe();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_client(stream, &tok, None, t, c_stop, None, None).await;
+                        });
+                    }
+                }
             }
         });
 
@@ -101,13 +138,19 @@ impl StreamingServer {
         }
     }
 
-    pub fn shutdown(&self) {
-        self.targets.write().clear();
+    /// Immediately terminate all active LAN cast listeners and in-flight cast streams (VPN/proxy kill switch).
+    pub fn stop_all_casts(&self) {
         for (_, stops) in self.cast_stops.write().drain() {
             for tx in stops {
                 let _ = tx.send(true);
             }
         }
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.targets.write().clear();
+        self.stop_all_casts();
     }
 
     pub fn stream_url(&self, info_hash_hex: &str, file_index: usize, filename: &str) -> String {
@@ -119,7 +162,7 @@ impl StreamingServer {
     }
 
     /// Spawn an ephemeral, expiring, single-file LAN cast HTTP endpoint bound only to `bind_ip:0`.
-    /// Never exposes the localhost primary token or other torrents/files, and stops on `unregister()`.
+    /// Never exposes the localhost primary token or other torrents/files, and stops on `unregister()` or `stop_all_casts()`.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_lan_cast_url(
         &self,
@@ -129,7 +172,7 @@ impl StreamingServer {
         file_index: usize,
         filename: &str,
         ttl_secs: u64,
-        gate: &crate::proxy::NetworkGate,
+        gate: Arc<crate::proxy::NetworkGate>,
     ) -> std::io::Result<String> {
         if gate.is_lan_discovery_blocked() {
             return Err(std::io::Error::new(
@@ -143,10 +186,10 @@ impl StreamingServer {
             .trim_end_matches(']')
             .parse()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid LAN bind IP"))?;
-        if parsed_ip.is_unspecified() {
+        if parsed_ip.is_unspecified() || !is_allowed_lan_bind_ip(parsed_ip) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "wildcard bind IP not allowed for LAN cast",
+                "LAN cast bind IP must be a private, link-local, or loopback address",
             ));
         }
         let target = self
@@ -166,6 +209,7 @@ impl StreamingServer {
         let scoped_arc = Arc::new(RwLock::new(scoped));
         let tok_c = cast_token.clone();
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let cast_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CAST_STREAM_CONNS));
         {
             let mut map = self.cast_stops.write();
             let list = map.entry(info_hash).or_default();
@@ -174,12 +218,13 @@ impl StreamingServer {
                 let oldest = list.remove(0);
                 let _ = oldest.send(true);
             }
-            list.push(stop_tx);
+            list.push(stop_tx.clone());
         }
 
+        let gate_c = gate.clone();
         tokio::spawn(async move {
             loop {
-                if Instant::now() >= expires_at || *stop_rx.borrow() {
+                if Instant::now() >= expires_at || *stop_rx.borrow() || gate_c.is_lan_discovery_blocked() {
                     break;
                 }
                 let remaining = expires_at.saturating_duration_since(Instant::now());
@@ -192,13 +237,36 @@ impl StreamingServer {
                     r = tokio::time::timeout(remaining, listener.accept()) => {
                         match r {
                             Ok(Ok((stream, _))) => {
+                                if gate_c.is_lan_discovery_blocked() || Instant::now() >= expires_at {
+                                    drop(stream);
+                                    break;
+                                }
+                                let Ok(permit) = cast_sem.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let t = scoped_arc.clone();
                                 let tok = tok_c.clone();
+                                let c_stop = stop_tx.subscribe();
+                                let g_client = gate_c.clone();
                                 tokio::spawn(async move {
-                                    let _ = handle_client(stream, &tok, Some((info_hash, file_index)), t).await;
+                                    let _permit = permit;
+                                    let _ = handle_client(
+                                        stream,
+                                        &tok,
+                                        Some((info_hash, file_index)),
+                                        t,
+                                        c_stop,
+                                        Some(expires_at),
+                                        Some(g_client),
+                                    )
+                                    .await;
                                 });
                             }
-                            Ok(Err(_)) => continue,
+                            Ok(Err(_)) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
                             Err(_) => break,
                         }
                     }
@@ -230,17 +298,32 @@ fn sanitize_stream_name(filename: &str) -> String {
         .collect()
 }
 
+async fn write_with_timeout(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(data))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream write timeout"))?
+}
+
 async fn handle_client(
     mut stream: TcpStream,
     expected_token: &str,
     scope_lock: Option<(InfoHash, usize)>,
     targets: Arc<RwLock<HashMap<InfoHash, Arc<StreamTarget>>>>,
+    stop_rx: watch::Receiver<bool>,
+    expires_at: Option<Instant>,
+    gate: Option<Arc<crate::proxy::NetworkGate>>,
 ) -> std::io::Result<()> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut b = [0u8; 256];
     let deadline = tokio::time::sleep(HEADER_READ_TIMEOUT);
     tokio::pin!(deadline);
     loop {
+        if *stop_rx.borrow()
+            || expires_at.is_some_and(|t| Instant::now() >= t)
+            || gate.as_ref().is_some_and(|g| g.is_lan_discovery_blocked())
+        {
+            return Ok(());
+        }
         tokio::select! {
             _ = &mut deadline => return Ok(()),
             r = stream.read(&mut b) => {
@@ -319,7 +402,7 @@ async fn handle_client(
     let total = file.length;
     if total == 0 {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        stream.write_all(hdr.as_bytes()).await?;
+        write_with_timeout(&mut stream, hdr.as_bytes()).await?;
         return Ok(());
     }
 
@@ -329,11 +412,16 @@ async fn handle_client(
             let hdr = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
             );
-            stream.write_all(hdr.as_bytes()).await?;
+            write_with_timeout(&mut stream, hdr.as_bytes()).await?;
             return Ok(());
         }
         None => (0, total - 1, false),
     };
+
+    // Trigger auto-unskip before sending headers so materialization starts early.
+    if method != "HEAD" {
+        (target.ensure_unskipped_fn)(file_idx);
+    }
 
     let content_len = end - start + 1;
     let mime = guess_mime(&file.relative_path);
@@ -349,14 +437,12 @@ async fn handle_client(
         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }
     hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).await?;
+    write_with_timeout(&mut stream, hdr.as_bytes()).await?;
 
     if method == "HEAD" {
         return Ok(());
     }
 
-    // Automatically unskip the requested file so playback never deadlocks on a skipped item.
-    (target.ensure_unskipped_fn)(file_idx);
     let _guard = StreamWindowGuard::acquire(target.clone());
 
     let mut pos = start;
@@ -364,12 +450,24 @@ async fn handle_client(
     let chunk_size: u64 = 64 * 1024;
 
     while pos <= end {
+        if *stop_rx.borrow()
+            || expires_at.is_some_and(|t| Instant::now() >= t)
+            || gate.as_ref().is_some_and(|g| g.is_lan_discovery_blocked())
+        {
+            return Ok(());
+        }
         let abs_byte = file.offset + pos;
         let needed_piece = (abs_byte / piece_len) as usize;
         (target.set_cursor_fn)(needed_piece, 8);
 
         let wait_deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            if *stop_rx.borrow()
+                || expires_at.is_some_and(|t| Instant::now() >= t)
+                || gate.as_ref().is_some_and(|g| g.is_lan_discovery_blocked())
+            {
+                return Ok(());
+            }
             if (target.has_piece_fn)(needed_piece) {
                 break;
             }
@@ -388,17 +486,36 @@ async fn handle_client(
         let max_here = (end + 1).min(piece_end_in_file);
         let mut cur = pos;
         while cur < max_here {
+            if *stop_rx.borrow()
+                || expires_at.is_some_and(|t| Instant::now() >= t)
+                || gate.as_ref().is_some_and(|g| g.is_lan_discovery_blocked())
+            {
+                return Ok(());
+            }
             let take = chunk_size.min(max_here - cur);
-            let st = target.storage.clone();
-            let read_res = tokio::task::spawn_blocking(move || st.read_file_range(file_idx, cur, take))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
+            // Retry briefly if async sidecar materialization after unskip is still completing (P2-R1).
+            let mut read_res = Vec::new();
+            let mat_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let st = target.storage.clone();
+                let res = tokio::task::spawn_blocking(move || st.read_file_range(file_idx, cur, take))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                if !res.is_empty() {
+                    read_res = res;
+                    break;
+                }
+                if Instant::now() >= mat_deadline || *stop_rx.borrow() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             if read_res.is_empty() {
                 return Ok(());
             }
-            if stream.write_all(&read_res).await.is_err() {
+            if write_with_timeout(&mut stream, &read_res).await.is_err() {
                 return Ok(());
             }
             cur += read_res.len() as u64;
@@ -559,8 +676,12 @@ mod tests {
 
         // Ephemeral cast URL scoped strictly to file 0
         let gate = crate::proxy::NetworkGate::new();
+        assert!(server
+            .create_lan_cast_url("8.8.8.8", meta.info_hash, &meta.info_hash_hex(), 0, "video.mp4", 60, gate.clone())
+            .await
+            .is_err());
         let cast_url = server
-            .create_lan_cast_url("127.0.0.1", meta.info_hash, &meta.info_hash_hex(), 0, "video.mp4", 60, &gate)
+            .create_lan_cast_url("127.0.0.1", meta.info_hash, &meta.info_hash_hex(), 0, "video.mp4", 60, gate)
             .await
             .unwrap();
         assert!(cast_url.contains("http://127.0.0.1:"));

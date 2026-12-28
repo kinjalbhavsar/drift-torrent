@@ -62,8 +62,12 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // deprecated IPv4-compatible ::/96
                 || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // discard 100::/64
+                || s[0] == 0x2002 // 6to4 2002::/16
                 || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // NAT64 64:ff9b::/96
                 || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // local-use NAT64 64:ff9b:1::/48
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
@@ -182,6 +186,29 @@ pub async fn http_get(
     http_request(raw_url, "GET", &[], None, gate, opts, None).await
 }
 
+fn is_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~'
+    ) || b.is_ascii_alphanumeric()
+}
+
+fn is_valid_http_method(method: &str) -> bool {
+    !method.is_empty() && method.len() <= 32 && method.bytes().all(is_tchar)
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.bytes().all(is_tchar)
+}
+
+fn is_forbidden_extra_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+}
+
 /// Gated HTTP/HTTPS request supporting custom method, headers, body, and optional SHA-256 leaf cert pin.
 pub async fn http_request(
     raw_url: &str,
@@ -193,6 +220,11 @@ pub async fn http_request(
     pinned_cert_sha256: Option<&str>,
 ) -> Result<HttpResponse> {
     gate.check_vpn()?;
+    if !is_valid_http_method(method) {
+        return Err(DriftError::InvalidArgument(format!(
+            "invalid HTTP method token '{method}'"
+        )));
+    }
     let mut url =
         Url::parse(raw_url).map_err(|e| DriftError::Network(format!("invalid URL: {e}")))?;
     let orig_origin = (
@@ -200,6 +232,12 @@ pub async fn http_request(
         url.host_str().unwrap_or("").to_ascii_lowercase(),
         url.port_or_known_default(),
     );
+    let orig_was_public = url
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<IpAddr>().ok())
+        .map(|ip| !is_non_public_ip(ip))
+        .unwrap_or(true);
 
     for _ in 0..=MAX_REDIRECTS {
         let is_https = match url.scheme() {
@@ -236,8 +274,9 @@ pub async fn http_request(
             url.port_or_known_default(),
         );
         let same_origin = cur_origin == orig_origin;
+        let block_private = opts.block_private_ips || (orig_was_public && !same_origin);
 
-        if opts.block_private_ips {
+        if block_private {
             let lower = bare_host.trim_end_matches('.').to_ascii_lowercase();
             if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".localhost") {
                 return Err(DriftError::Network(
@@ -269,10 +308,10 @@ pub async fn http_request(
             ));
         }
 
-        let tcp = if opts.block_private_ips && !proxy.is_active_for_trackers() {
+        let tcp = if block_private && !proxy.is_active_for_trackers() {
             connect_public_checked(gate, &bare_host, port, opts.timeout).await?
         } else {
-            connect_tracker_tcp_checked(gate, &bare_host, port, opts.timeout, opts.block_private_ips)
+            connect_tracker_tcp_checked(gate, &bare_host, port, opts.timeout, block_private)
                 .await?
         };
 
@@ -292,6 +331,7 @@ pub async fn http_request(
         };
         let range_line = opts
             .range_header
+            .filter(|r| !r.contains('\r') && !r.contains('\n') && !r.contains('\0'))
             .map(|r| format!("Range: {r}\r\n"))
             .unwrap_or_default();
         let enc_hdr = if opts.accept_gzip {
@@ -301,12 +341,20 @@ pub async fn http_request(
         };
         let mut custom_hdrs = String::new();
         for (k, v) in extra_headers {
+            if !is_valid_header_name(k) {
+                return Err(DriftError::InvalidArgument(format!(
+                    "invalid HTTP header name '{k}'"
+                )));
+            }
+            if is_forbidden_extra_header(k) {
+                continue;
+            }
             if !same_origin
                 && (k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization"))
             {
                 continue;
             }
-            if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
+            if !v.contains('\r') && !v.contains('\n') && !v.contains('\0') {
                 custom_hdrs.push_str(&format!("{k}: {v}\r\n"));
             }
         }
@@ -316,12 +364,13 @@ pub async fn http_request(
         let head = format!(
             "{method} {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\n{ua}{range_line}{enc_hdr}{custom_hdrs}Connection: close\r\n\r\n"
         );
-        let mut req_buf = Vec::with_capacity(head.len() + body_bytes.map_or(0, |b| b.len()));
+        let mut req_buf = Vec::with_capacity(head.len().saturating_add(body_bytes.map_or(0, |b| b.len())));
         req_buf.extend_from_slice(head.as_bytes());
         if let Some(b) = body_bytes {
             req_buf.extend_from_slice(b);
         }
 
+        let is_head = method.eq_ignore_ascii_case("HEAD");
         let raw = if is_https {
             let tls_cfg = match pinned_cert_sha256.filter(|s| !s.trim().is_empty()) {
                 Some(pin) => tls_client_config_with_pin(pin)?,
@@ -334,22 +383,28 @@ pub async fn http_request(
                 .await
                 .map_err(|_| DriftError::Network("TLS handshake timed out".into()))?
                 .map_err(|e| DriftError::Network(format!("TLS handshake failed: {e}")))?;
-            roundtrip(&mut tls, &req_buf, opts.max_bytes, opts.timeout).await?
+            roundtrip(&mut tls, &req_buf, opts.max_bytes, opts.timeout, is_head).await?
         } else {
             let mut tcp = tcp;
-            roundtrip(&mut tcp, &req_buf, opts.max_bytes, opts.timeout).await?
+            roundtrip(&mut tcp, &req_buf, opts.max_bytes, opts.timeout, is_head).await?
         };
 
-        let (status, location, headers, body) = parse_response(&raw, opts.max_bytes)?;
+        let (status, location, headers, body) = parse_response(&raw, opts.max_bytes, is_head)?;
         if opts.follow_redirects
             && matches!(status, 301 | 302 | 303 | 307 | 308)
             && method.eq_ignore_ascii_case("GET")
         {
             let loc = location
                 .ok_or_else(|| DriftError::Network("redirect missing Location header".into()))?;
-            url = url
+            let next_url = url
                 .join(&loc)
                 .map_err(|e| DriftError::Network(format!("invalid redirect URL: {e}")))?;
+            if is_https && next_url.scheme() == "http" {
+                return Err(DriftError::Network(
+                    "blocked HTTPS-to-HTTP redirect downgrade".into(),
+                ));
+            }
+            url = next_url;
             continue;
         }
         return Ok(HttpResponse {
@@ -397,6 +452,7 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     req: &[u8],
     max_bytes: usize,
     timeout: Duration,
+    is_head: bool,
 ) -> Result<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + timeout;
     tokio::time::timeout_at(deadline, stream.write_all(req))
@@ -405,26 +461,81 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::time::timeout_at(deadline, stream.flush())
         .await
         .map_err(|_| DriftError::Network("HTTP write timed out".into()))??;
+    let max_total = max_bytes.saturating_add(65_536);
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
+    let mut expected_total_len: Option<usize> = None;
+    let mut headers_parsed = false;
     loop {
+        if let Some(target_len) = expected_total_len {
+            if buf.len() >= target_len {
+                break;
+            }
+        }
         let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| DriftError::Network("HTTP read timed out".into()))??;
         if n == 0 {
             break;
         }
-        if buf.len() + n > max_bytes + 65_536 {
+        if buf.len().saturating_add(n) > max_total {
             return Err(DriftError::Network("HTTP response exceeds max size".into()));
         }
         buf.extend_from_slice(&chunk[..n]);
+        if !headers_parsed {
+            if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                headers_parsed = true;
+                let body_start = split.saturating_add(4);
+                if let Ok(hdr_str) = std::str::from_utf8(&buf[..split]) {
+                    let mut lines = hdr_str.lines();
+                    let status = lines
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let no_body_status = is_head || matches!(status, 204 | 304) || (100..200).contains(&status);
+                    if no_body_status {
+                        break;
+                    }
+                    let mut is_chunked = false;
+                    let mut content_len: Option<usize> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kt = k.trim();
+                            let vt = v.trim();
+                            if kt.eq_ignore_ascii_case("transfer-encoding")
+                                && vt.to_ascii_lowercase().contains("chunked")
+                            {
+                                is_chunked = true;
+                            } else if kt.eq_ignore_ascii_case("content-length") {
+                                if let Ok(cl) = vt.parse::<usize>() {
+                                    if cl > max_bytes {
+                                        return Err(DriftError::Network(
+                                            "HTTP Content-Length exceeds max size".into(),
+                                        ));
+                                    }
+                                    content_len = Some(cl);
+                                }
+                            }
+                        }
+                    }
+                    if !is_chunked {
+                        if let Some(cl) = content_len {
+                            expected_total_len = Some(body_start.saturating_add(cl));
+                        }
+                    }
+                }
+            } else if buf.len() > 65_536 {
+                return Err(DriftError::Network("HTTP headers exceed max size".into()));
+            }
+        }
     }
     Ok(buf)
 }
 
 type ParsedHttpResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
 
-fn parse_response(raw: &[u8], max_bytes: usize) -> Result<ParsedHttpResponse> {
+fn parse_response(raw: &[u8], max_bytes: usize, is_head: bool) -> Result<ParsedHttpResponse> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -441,6 +552,7 @@ fn parse_response(raw: &[u8], max_bytes: usize) -> Result<ParsedHttpResponse> {
     let mut location = None;
     let mut is_chunked = false;
     let mut is_gzip = false;
+    let mut content_len: Option<usize> = None;
     let mut headers = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -453,6 +565,10 @@ fn parse_response(raw: &[u8], max_bytes: usize) -> Result<ParsedHttpResponse> {
                 && vt.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if kt.eq_ignore_ascii_case("content-length") {
+                if let Ok(cl) = vt.parse::<usize>() {
+                    content_len = Some(cl);
+                }
             } else if kt.eq_ignore_ascii_case("content-encoding")
                 && vt.to_ascii_lowercase().contains("gzip")
             {
@@ -460,14 +576,26 @@ fn parse_response(raw: &[u8], max_bytes: usize) -> Result<ParsedHttpResponse> {
             }
         }
     }
-    let body_raw = &raw[split + 4..];
+    let no_body = is_head || matches!(status, 204 | 304) || (100..200).contains(&status);
+    if no_body {
+        return Ok((status, location, headers, Vec::new()));
+    }
+    let body_raw = &raw[split.saturating_add(4)..];
     let decoded = if is_chunked {
         decode_chunked(body_raw, max_bytes)?
+    } else if let Some(cl) = content_len {
+        if cl > max_bytes {
+            return Err(DriftError::Network("HTTP Content-Length exceeds max size".into()));
+        }
+        if body_raw.len() < cl {
+            return Err(DriftError::Network("truncated HTTP body".into()));
+        }
+        body_raw[..cl].to_vec()
     } else {
         body_raw.to_vec()
     };
     let final_body = if is_gzip {
-        let mut dec = GzDecoder::new(decoded.as_slice()).take((max_bytes + 1) as u64);
+        let mut dec = GzDecoder::new(decoded.as_slice()).take((max_bytes.saturating_add(1)) as u64);
         let mut out = Vec::new();
         dec.read_to_end(&mut out)
             .map_err(|e| DriftError::Network(format!("gzip decode error: {e}")))?;
@@ -542,8 +670,16 @@ mod tests {
         assert!(is_non_public_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(is_non_public_ip("64:ff9b::1.1.1.1".parse().unwrap()));
         assert!(is_non_public_ip("2001:db8::1".parse().unwrap()));
+        assert!(is_non_public_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("fec0::1".parse().unwrap()));
+        assert!(is_non_public_ip("100::1".parse().unwrap()));
+        assert!(is_non_public_ip("2002:7f00:0001::".parse().unwrap()));
         assert!(!is_non_public_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_valid_http_method("GET"));
+        assert!(!is_valid_http_method("GET\r\nX-Inject: 1"));
+        assert!(!is_valid_header_name("Bad:Header"));
+        assert!(is_forbidden_extra_header("Host"));
     }
 
     #[test]
@@ -551,5 +687,15 @@ mod tests {
         assert!(decode_chunked(b"5\r\nhello\r\n", 1024).is_err());
         assert!(decode_chunked(b"5\r\nhello0\r\n\r\n", 1024).is_err());
         assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n", 1024).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn parse_response_enforces_content_length_truncation() {
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello";
+        assert!(parse_response(truncated, 1024, false).is_err());
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let (st, _, _, body) = parse_response(ok, 1024, false).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"hello");
     }
 }

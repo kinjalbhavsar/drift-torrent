@@ -46,6 +46,7 @@ pub struct AnnounceParams {
     pub num_want: u32,
     pub anonymous: bool,
     pub https_only: bool,
+    pub allow_private_ips: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +135,7 @@ async fn announce_http(
             timeout: TRACKER_TIMEOUT,
             anonymous: params.anonymous,
             https_only: params.https_only,
-            block_private_ips: false,
+            block_private_ips: !params.allow_private_ips,
             range_header: None,
             accept_gzip: true,
             follow_redirects: true,
@@ -208,12 +209,16 @@ async fn announce_udp(
         .trim_start_matches('[')
         .trim_end_matches(']');
     let port = url.port().unwrap_or(80);
+    let block_private = !params.allow_private_ips;
     let addr = tokio::time::timeout(TRACKER_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| DriftError::Tracker("UDP tracker DNS timed out".into()))?
         .map_err(|e| DriftError::Tracker(format!("UDP tracker DNS failed: {e}")))?
-        .find(|a| !gate.is_ip_blocked(a.ip()))
-        .ok_or_else(|| DriftError::Tracker("no reachable UDP tracker IP".into()))?;
+        .find(|a| {
+            !gate.is_ip_blocked(a.ip())
+                && (!block_private || !crate::http_client::is_non_public_ip(a.ip()))
+        })
+        .ok_or_else(|| DriftError::Tracker("no reachable public UDP tracker IP".into()))?;
 
     gate.check_ip(addr.ip())?;
     let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -346,6 +351,7 @@ mod tests {
             num_want: 50,
             anonymous: false,
             https_only: false,
+            allow_private_ips: true,
         };
         let resp = announce(&format!("udp://{addr}/announce"), &params, &gate)
             .await
