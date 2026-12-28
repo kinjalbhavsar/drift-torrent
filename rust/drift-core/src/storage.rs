@@ -32,11 +32,118 @@ pub trait StorageBackend: Send + Sync {
         Err(DriftError::InvalidArgument("move not supported for RAM storage".into()))
     }
     fn set_protected_window(&self, _window: Option<(usize, usize)>) {}
+    fn materialize_zero_length_files(&self) -> Result<()> {
+        Ok(())
+    }
+    fn prune_missing_have_bits(&self, _have: &mut [bool]) {}
     fn save_dir(&self) -> PathBuf;
 }
 
+const MAX_PARTS_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct RawFdGuard(libc::c_int);
+
+impl Drop for RawFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+fn cstring_from_os(s: &std::ffi::OsStr) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes())
+        .map_err(|_| DriftError::PathTraversal("path component contains NUL byte".into()))
+}
+
+/// Open a relative path beneath `base` using `openat`/`mkdirat` with `O_NOFOLLOW | O_CLOEXEC`
+/// on every path component to eliminate symlink-swap TOCTOU vulnerabilities (CWE-59/CWE-367).
+fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> {
+    use std::os::unix::io::FromRawFd;
+    use std::path::Component;
+
+    let base_c = cstring_from_os(base.as_os_str())?;
+    let mut dir_fd = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut dir_guard = RawFdGuard(dir_fd);
+
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => normals.push(seg),
+            Component::CurDir => {}
+            _ => {
+                return Err(DriftError::PathTraversal(
+                    "invalid path component in storage path".into(),
+                ));
+            }
+        }
+    }
+    let Some((file_name, parent_segs)) = normals.split_last() else {
+        return Err(DriftError::PathTraversal("empty storage relative path".into()));
+    };
+
+    for seg in parent_segs {
+        let seg_c = cstring_from_os(seg)?;
+        if writable {
+            let mk = unsafe { libc::mkdirat(dir_guard.0, seg_c.as_ptr(), 0o755) };
+            if mk < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(err.into());
+                }
+            }
+        }
+        dir_fd = unsafe {
+            libc::openat(
+                dir_guard.0,
+                seg_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+                return Err(DriftError::PathTraversal(
+                    "symlink or non-directory component rejected inside storage directory".into(),
+                ));
+            }
+            return Err(err.into());
+        }
+        dir_guard = RawFdGuard(dir_fd);
+    }
+
+    let file_c = cstring_from_os(file_name)?;
+    let flags = if writable {
+        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    } else {
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    };
+    let fd = unsafe { libc::openat(dir_guard.0, file_c.as_ptr(), flags, 0o644) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(DriftError::PathTraversal(
+                "symlink target rejected inside storage directory".into(),
+            ));
+        }
+        return Err(err.into());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 struct FdCache {
-    entries: HashMap<PathBuf, Arc<File>>,
+    entries: HashMap<PathBuf, (Arc<File>, bool)>,
     order: VecDeque<PathBuf>,
 }
 
@@ -48,34 +155,26 @@ impl FdCache {
         }
     }
 
-    fn get_or_open(&mut self, path: &Path, writable: bool) -> Result<Arc<File>> {
-        if let Some(f) = self.entries.get(path).cloned() {
-            self.touch(path);
-            return Ok(f);
-        }
-        if writable {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+    fn get_or_open(&mut self, base: &Path, rel: &Path, writable: bool) -> Result<Arc<File>> {
+        let key = base.join(rel);
+        if let Some((f, cached_writable)) = self.entries.get(&key).cloned() {
+            if !writable || cached_writable {
+                self.touch(&key);
+                return Ok(f);
             }
+            // Upgrade cached O_RDONLY descriptor to O_RDWR to prevent EBADF on writes.
+            self.entries.remove(&key);
+            self.order.retain(|p| p != &key);
         }
-        let file = if writable {
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?
-        } else {
-            File::open(path)?
-        };
+        let file = open_file_no_follow(base, rel, writable)?;
         let arc = Arc::new(file);
         if self.entries.len() >= FD_CACHE_CAP {
             if let Some(evict) = self.order.pop_front() {
                 self.entries.remove(&evict);
             }
         }
-        self.entries.insert(path.to_path_buf(), arc.clone());
-        self.order.push_back(path.to_path_buf());
+        self.entries.insert(key.clone(), (arc.clone(), writable));
+        self.order.push_back(key);
         Ok(arc)
     }
 
@@ -93,7 +192,7 @@ impl FdCache {
 }
 
 /// Safe POSIX random-access storage using `pread`/`pwrite` with bounded LRU FD cache.
-/// Skipped files are NEVER created on disk; boundary slices live in a compact binary `.drift.*.parts` sidecar.
+/// Skipped files are NEVER created on disk; boundary slices live in a compact binary `.parts` sidecar.
 pub struct PosixStorage {
     io_lock: parking_lot::RwLock<()>,
     base_dir: Mutex<PathBuf>,
@@ -104,6 +203,7 @@ pub struct PosixStorage {
     piece_hashes_v2: Vec<[u8; 32]>,
     priorities: Mutex<Vec<FilePriority>>,
     parts_path: Mutex<PathBuf>,
+    parts_in_state_dir: bool,
     parts_data: Mutex<HashMap<(usize, usize), Vec<u8>>>,
     fd_cache: Mutex<FdCache>,
     info_hash_hex: String,
@@ -116,11 +216,33 @@ impl PosixStorage {
         meta: &TorrentMeta,
         priorities: Vec<FilePriority>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_parts_dir(base_dir, meta, priorities, None)
+    }
+
+    pub fn new_with_parts_dir(
+        base_dir: PathBuf,
+        meta: &TorrentMeta,
+        priorities: Vec<FilePriority>,
+        parts_dir: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         fs::create_dir_all(&base_dir)?;
         let canonical_base = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
         let info_hash_hex = meta.info_hash_hex();
-        let parts_path = canonical_base.join(format!(".drift.{}.parts", &info_hash_hex[..12]));
-        let loaded_parts = load_parts_file(&parts_path);
+        let legacy_parts_path = canonical_base.join(format!(".drift.{}.parts", &info_hash_hex[..12]));
+        let (parts_path, parts_in_state_dir) = if let Some(dir) = parts_dir {
+            fs::create_dir_all(&dir)?;
+            let canon_parts_dir = dir.canonicalize().unwrap_or(dir);
+            (canon_parts_dir.join(format!("{info_hash_hex}.parts")), true)
+        } else {
+            (legacy_parts_path.clone(), false)
+        };
+        let loaded_parts = if parts_path.exists() {
+            load_parts_file(&parts_path)
+        } else if parts_in_state_dir && legacy_parts_path.exists() {
+            load_parts_file(&legacy_parts_path)
+        } else {
+            HashMap::new()
+        };
 
         let mut prios = priorities;
         if prios.len() != meta.files.len() {
@@ -137,6 +259,7 @@ impl PosixStorage {
             piece_hashes_v2: meta.piece_hashes_v2.clone(),
             priorities: Mutex::new(prios),
             parts_path: Mutex::new(parts_path),
+            parts_in_state_dir,
             parts_data: Mutex::new(loaded_parts),
             fd_cache: Mutex::new(FdCache::new()),
             info_hash_hex,
@@ -245,38 +368,51 @@ impl PosixStorage {
         }
     }
 
-    pub fn flush_materialized_from_parts(&self, file_index: usize) {
+    pub fn flush_materialized_from_parts(&self, file_index: usize) -> Result<()> {
         let _io = self.io_lock.read();
         let Some(entry) = self.files.get(file_index) else {
-            return;
+            return Ok(());
         };
-        let Ok(path) = self.resolve_file_path(entry) else {
-            return;
-        };
+        if entry.is_padding {
+            return Ok(());
+        }
+        let base = self.current_base();
+        let _prios = self.priorities.lock();
+        let mut parts = self.parts_data.lock();
         let mut moved = Vec::new();
-        {
-            let parts = self.parts_data.lock();
-            for ((p_idx, f_idx), data) in parts.iter() {
-                if *f_idx != file_index {
-                    continue;
+        let mut first_err: Option<DriftError> = None;
+        for (&(p_idx, f_idx), data) in parts.iter() {
+            if f_idx != file_index {
+                continue;
+            }
+            let p_start = p_idx as u64 * self.piece_length;
+            let ov_start = p_start.max(entry.offset);
+            let file_offset = ov_start - entry.offset;
+            match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
+                Ok(file) => match file.write_all_at(data, file_offset) {
+                    Ok(()) => moved.push((p_idx, f_idx)),
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| e.into());
+                    }
+                },
+                Err(e) => {
+                    first_err.get_or_insert(e);
                 }
-                let p_start = *p_idx as u64 * self.piece_length;
-                let ov_start = p_start.max(entry.offset);
-                let file_offset = ov_start - entry.offset;
-                if let Ok(file) = self.fd_cache.lock().get_or_open(&path, true) {
-                    let _ = file.write_all_at(data, file_offset);
-                }
-                moved.push((*p_idx, *f_idx));
             }
         }
-        if !moved.is_empty() {
-            let mut parts = self.parts_data.lock();
-            for k in moved {
-                parts.remove(&k);
-            }
-            drop(parts);
+        let changed = !moved.is_empty();
+        for k in moved {
+            parts.remove(&k);
+        }
+        drop(parts);
+        drop(_prios);
+        if changed {
             self.persist_parts();
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -333,11 +469,21 @@ fn verify_no_symlinks_under(base: &Path, rel: &Path) -> Result<PathBuf> {
 
 fn load_parts_file(path: &Path) -> HashMap<(usize, usize), Vec<u8>> {
     let mut out = HashMap::new();
+    let Ok(meta) = fs::metadata(path) else {
+        return out;
+    };
+    if meta.len() > MAX_PARTS_FILE_BYTES {
+        return out;
+    }
     let Ok(bytes) = fs::read(path) else {
         return out;
     };
     if bytes.len() >= 8 && &bytes[0..4] == PARTS_MAGIC {
         let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let max_possible = (bytes.len() - 8) / 12;
+        if count > max_possible {
+            return out;
+        }
         let mut pos = 8usize;
         for _ in 0..count {
             let Some(hdr_end) = pos.checked_add(12) else {
@@ -374,6 +520,43 @@ fn load_parts_file(path: &Path) -> HashMap<(usize, usize), Vec<u8>> {
     out
 }
 
+fn copy_file_no_clobber(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| DriftError::InvalidArgument("move destination has no parent".into()))?;
+    let rand_id: u64 = rand::random();
+    let tmp_name = format!(
+        ".drift_mv_{}_{}.tmp",
+        std::process::id(),
+        rand_id
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut src_f = File::open(src)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst_f = opts.open(&tmp_path)?;
+    let res = (|| -> std::io::Result<()> {
+        std::io::copy(&mut src_f, &mut dst_f)?;
+        dst_f.sync_all()?;
+        Ok(())
+    })();
+    drop(dst_f);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    // Atomic non-clobbering publish via hard_link (fails with AlreadyExists if dst appeared concurrently).
+    let link_res = fs::hard_link(&tmp_path, dst);
+    let _ = fs::remove_file(&tmp_path);
+    link_res?;
+    Ok(())
+}
+
 impl StorageBackend for PosixStorage {
     fn write_piece(&self, piece_index: usize, data: &[u8]) -> Result<()> {
         let _io = self.io_lock.read();
@@ -386,23 +569,28 @@ impl StorageBackend for PosixStorage {
         }
         let start = piece_index as u64 * self.piece_length;
         let spans = self.spans_for_range(start, expected_len as u64);
-        let prios = self.priorities.lock().clone();
+        let base = self.current_base();
+        let prios = self.priorities.lock();
+        let mut parts = self.parts_data.lock();
         let mut touched_parts = false;
 
         for (f_idx, file_offset, buf_offset, span_len) in spans {
+            let entry = &self.files[f_idx];
+            if entry.is_padding {
+                continue;
+            }
             let slice = &data[buf_offset..buf_offset + span_len];
             let prio = prios.get(f_idx).copied().unwrap_or(FilePriority::Normal);
             if prio == FilePriority::Skip {
-                self.parts_data
-                    .lock()
-                    .insert((piece_index, f_idx), slice.to_vec());
+                parts.insert((piece_index, f_idx), slice.to_vec());
                 touched_parts = true;
             } else {
-                let path = self.resolve_file_path(&self.files[f_idx])?;
-                let file = self.fd_cache.lock().get_or_open(&path, true)?;
+                let file = self.fd_cache.lock().get_or_open(&base, &entry.path, true)?;
                 file.write_all_at(slice, file_offset)?;
             }
         }
+        drop(parts);
+        drop(prios);
         if touched_parts {
             self.persist_parts();
         }
@@ -423,38 +611,53 @@ impl StorageBackend for PosixStorage {
         let start = piece_index as u64 * self.piece_length + begin as u64;
         let mut out = vec![0u8; length as usize];
         let spans = self.spans_for_range(start, length as u64);
+        let base = self.current_base();
         let parts = self.parts_data.lock();
 
         for (f_idx, file_offset, buf_offset, span_len) in spans {
-            let path = self.resolve_file_path(&self.files[f_idx])?;
-            if path.exists() {
-                let file = self.fd_cache.lock().get_or_open(&path, false)?;
-                let mut tmp = vec![0u8; span_len];
-                let mut filled = 0;
-                while filled < span_len {
-                    let n = file.read_at(&mut tmp[filled..], file_offset + filled as u64)?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                if filled < span_len {
-                    return Err(DriftError::Network(
-                        "truncated file encountered during block read".into(),
-                    ));
-                }
-                out[buf_offset..buf_offset + filled].copy_from_slice(&tmp[..filled]);
-            } else if let Some(part) = parts.get(&(piece_index, f_idx)) {
+            let entry = &self.files[f_idx];
+            if entry.is_padding {
+                // BEP 47 padding bytes are defined as zeros.
+                continue;
+            }
+            // Check .parts sidecar BEFORE on-disk files so newly skipped files with stale
+            // partial on-disk data never shadow valid boundary slices in sidecar storage.
+            if let Some(part) = parts.get(&(piece_index, f_idx)) {
                 let p_start = piece_index as u64 * self.piece_length;
-                let entry_start = p_start.max(self.files[f_idx].offset);
+                let entry_start = p_start.max(entry.offset);
                 let rel_in_part =
-                    (self.files[f_idx].offset + file_offset).saturating_sub(entry_start) as usize;
-                if rel_in_part < part.len() {
-                    let avail = (part.len() - rel_in_part).min(span_len);
-                    out[buf_offset..buf_offset + avail]
-                        .copy_from_slice(&part[rel_in_part..rel_in_part + avail]);
+                    (entry.offset + file_offset).saturating_sub(entry_start) as usize;
+                if rel_in_part + span_len <= part.len() {
+                    out[buf_offset..buf_offset + span_len]
+                        .copy_from_slice(&part[rel_in_part..rel_in_part + span_len]);
+                    continue;
                 }
             }
+            let file = match self.fd_cache.lock().get_or_open(&base, &entry.path, false) {
+                Ok(f) => f,
+                Err(DriftError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(DriftError::NotFound(format!(
+                        "missing file on disk: {}",
+                        entry.relative_path
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            let mut tmp = vec![0u8; span_len];
+            let mut filled = 0;
+            while filled < span_len {
+                let n = file.read_at(&mut tmp[filled..], file_offset + filled as u64)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled < span_len {
+                return Err(DriftError::Network(
+                    "truncated file encountered during block read".into(),
+                ));
+            }
+            out[buf_offset..buf_offset + filled].copy_from_slice(&tmp[..filled]);
         }
         Ok(out)
     }
@@ -469,8 +672,8 @@ impl StorageBackend for PosixStorage {
             return Ok(Vec::new());
         }
         let to_read = len.min(entry.length - offset) as usize;
-        let path = self.resolve_file_path(entry)?;
-        let file = self.fd_cache.lock().get_or_open(&path, false)?;
+        let base = self.current_base();
+        let file = self.fd_cache.lock().get_or_open(&base, &entry.path, false)?;
         let mut out = vec![0u8; to_read];
         let mut filled = 0;
         while filled < to_read {
@@ -517,7 +720,54 @@ impl StorageBackend for PosixStorage {
             if *new_p != FilePriority::Skip
                 && old.get(idx).copied().unwrap_or(FilePriority::Normal) == FilePriority::Skip
             {
-                self.flush_materialized_from_parts(idx);
+                let _ = self.flush_materialized_from_parts(idx);
+            }
+        }
+    }
+
+    fn materialize_zero_length_files(&self) -> Result<()> {
+        let _io = self.io_lock.read();
+        let base = self.current_base();
+        let prios = self.priorities.lock().clone();
+        for (idx, entry) in self.files.iter().enumerate() {
+            if entry.is_padding || entry.length != 0 {
+                continue;
+            }
+            if prios.get(idx).copied().unwrap_or(FilePriority::Normal) == FilePriority::Skip {
+                continue;
+            }
+            let _ = self.fd_cache.lock().get_or_open(&base, &entry.path, true)?;
+        }
+        Ok(())
+    }
+
+    fn prune_missing_have_bits(&self, have: &mut [bool]) {
+        if self.piece_length == 0 || have.is_empty() {
+            return;
+        }
+        let base = self.current_base();
+        let prios = self.priorities.lock().clone();
+        let parts = self.parts_data.lock();
+        for (idx, entry) in self.files.iter().enumerate() {
+            if entry.is_padding || entry.length == 0 {
+                continue;
+            }
+            if prios.get(idx).copied().unwrap_or(FilePriority::Normal) == FilePriority::Skip {
+                continue;
+            }
+            let full_path = base.join(&entry.path);
+            let exists = fs::symlink_metadata(&full_path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !exists {
+                let start = (entry.offset / self.piece_length) as usize;
+                let end = ((entry.offset + entry.length - 1) / self.piece_length) as usize;
+                let end = end.min(have.len().saturating_sub(1));
+                for (p, bit) in have.iter_mut().enumerate().take(end + 1).skip(start) {
+                    if !parts.contains_key(&(p, idx)) {
+                        *bit = false;
+                    }
+                }
             }
         }
     }
@@ -562,10 +812,13 @@ impl StorageBackend for PosixStorage {
         }
         self.fd_cache.lock().clear();
 
-        // Phase 1: Copy (or hardlink) every file into destination before touching originals.
+        // Phase 1: Hardlink (or EXDEV staged copy) every file without ever overwriting existing files.
         let mut to_remove: Vec<PathBuf> = Vec::new();
-        let mut copied: Vec<PathBuf> = Vec::new();
+        let mut created_dsts: Vec<PathBuf> = Vec::new();
         for f in &self.files {
+            if f.is_padding {
+                continue;
+            }
             let src = verify_no_symlinks_under(&old_base, &f.path)?;
             if !src.exists() {
                 continue;
@@ -573,41 +826,77 @@ impl StorageBackend for PosixStorage {
             let dst = match verify_no_symlinks_under(&new_canon, &f.path) {
                 Ok(p) => p,
                 Err(_) => {
-                    for c in copied {
+                    for c in created_dsts {
                         let _ = fs::remove_file(c);
                     }
                     return Err(DriftError::PathTraversal("move destination escaped base dir".into()));
                 }
             };
+            if fs::symlink_metadata(&dst).is_ok() {
+                for c in created_dsts {
+                    let _ = fs::remove_file(c);
+                }
+                return Err(DriftError::InvalidArgument(format!(
+                    "destination file already exists: {}",
+                    dst.display()
+                )));
+            }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if let Err(e) = fs::hard_link(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ())) {
-                for c in copied {
+            let res: Result<()> = match fs::hard_link(&src, &dst) {
+                Ok(()) => Ok(()),
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => copy_file_no_clobber(&src, &dst),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = res {
+                for c in created_dsts {
                     let _ = fs::remove_file(c);
                 }
-                return Err(e.into());
+                return Err(e);
             }
-            copied.push(dst);
+            created_dsts.push(dst);
             to_remove.push(src);
         }
-        let old_parts = self.parts_path.lock().clone();
-        let new_parts = new_canon.join(format!(".drift.{}.parts", &self.info_hash_hex[..12]));
-        if old_parts.exists() {
-            if let Err(e) = fs::hard_link(&old_parts, &new_parts)
-                .or_else(|_| fs::copy(&old_parts, &new_parts).map(|_| ()))
-            {
-                for c in copied {
-                    let _ = fs::remove_file(c);
+
+        let mut new_parts_opt: Option<PathBuf> = None;
+        if !self.parts_in_state_dir {
+            let old_parts = self.parts_path.lock().clone();
+            let new_parts = new_canon.join(format!(".drift.{}.parts", &self.info_hash_hex[..12]));
+            if old_parts.exists() {
+                if fs::symlink_metadata(&new_parts).is_ok() {
+                    for c in created_dsts {
+                        let _ = fs::remove_file(c);
+                    }
+                    return Err(DriftError::InvalidArgument(format!(
+                        "destination sidecar already exists: {}",
+                        new_parts.display()
+                    )));
                 }
-                return Err(e.into());
+                let res: Result<()> = match fs::hard_link(&old_parts, &new_parts) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                        copy_file_no_clobber(&old_parts, &new_parts)
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = res {
+                    for c in created_dsts {
+                        let _ = fs::remove_file(c);
+                    }
+                    return Err(e);
+                }
+                created_dsts.push(new_parts.clone());
+                to_remove.push(old_parts);
             }
-            copied.push(new_parts.clone());
-            to_remove.push(old_parts);
+            new_parts_opt = Some(new_parts);
         }
+
         // Phase 2: Commit new base dir atomically, then delete originals.
         *self.base_dir.lock() = new_canon;
-        *self.parts_path.lock() = new_parts;
+        if let Some(np) = new_parts_opt {
+            *self.parts_path.lock() = np;
+        }
         for src in to_remove {
             let _ = fs::remove_file(src);
         }
@@ -643,7 +932,7 @@ impl MemoryStorage {
             total_length: meta.total_length,
             pieces: meta.pieces.clone(),
             piece_hashes_v2: meta.piece_hashes_v2.clone(),
-            max_bytes: max_mb.max(4) * 1024 * 1024,
+            max_bytes: max_mb.clamp(4, 512).saturating_mul(1024 * 1024),
             used_bytes: Mutex::new(0),
             cache: Mutex::new(HashMap::new()),
             lru: Mutex::new(VecDeque::new()),
@@ -879,5 +1168,96 @@ mod tests {
         storage.delete_files().unwrap();
         assert!(!move_tmp.path().join("demo/a.bin").exists());
         assert!(dst_tmp.path().join("keep_me.txt").exists());
+    }
+
+    #[test]
+    fn fd_cache_upgrades_readonly_to_readwrite_and_prevents_ebadf() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let f = src.path().join("data.bin");
+        let payload = vec![0xABu8; 32_768];
+        fs::write(&f, &payload).unwrap();
+        let (_, meta, _) = create_torrent(
+            &f,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new(dst.path().to_path_buf(), &meta, vec![FilePriority::Normal]).unwrap();
+        // Write piece 0 first, reopen fresh storage so FdCache is empty, read first (O_RDONLY), then write piece 1!
+        st.write_piece(0, &payload[..16_384]).unwrap();
+        let st2 = PosixStorage::new(dst.path().to_path_buf(), &meta, vec![FilePriority::Normal]).unwrap();
+        assert_eq!(st2.read_block(0, 0, 16_384).unwrap(), &payload[..16_384]);
+        // Must upgrade cached O_RDONLY descriptor to O_RDWR instead of returning EBADF.
+        st2.write_piece(1, &payload[16_384..]).unwrap();
+        assert!(st2.verify_piece(0).unwrap());
+        assert!(st2.verify_piece(1).unwrap());
+    }
+
+    #[test]
+    fn move_storage_refuses_existing_destination_without_clobbering() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let move_dir = tempfile::tempdir().unwrap();
+        let f = src.path().join("movie.bin");
+        fs::write(&f, vec![0x33u8; 16_384]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &f,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new(dst.path().to_path_buf(), &meta, vec![FilePriority::Normal]).unwrap();
+        st.write_piece(0, &vec![0x33u8; 16_384]).unwrap();
+        let preexisting = move_dir.path().join("movie.bin");
+        fs::write(&preexisting, b"do-not-clobber").unwrap();
+        assert!(st.move_storage(move_dir.path().to_path_buf()).is_err());
+        assert_eq!(fs::read(&preexisting).unwrap(), b"do-not-clobber");
+        assert!(dst.path().join("movie.bin").exists());
+    }
+
+    #[test]
+    fn read_block_errors_on_missing_file_and_prefers_parts_over_stale() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let bundle = src.path().join("pkg");
+        fs::create_dir_all(&bundle).unwrap();
+        let a = vec![0x11u8; 10_000];
+        let b = vec![0x22u8; 6_384];
+        fs::write(bundle.join("a.bin"), &a).unwrap();
+        fs::write(bundle.join("b.bin"), &b).unwrap();
+        let (_, meta, _) = create_torrent(
+            &bundle,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new_with_parts_dir(
+            dst.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Normal, FilePriority::Skip],
+            Some(state.path().to_path_buf()),
+        )
+        .unwrap();
+        let mut full = a.clone();
+        full.extend_from_slice(&b);
+        st.write_piece(0, &full).unwrap();
+        // Plant stale file for skipped b.bin: .parts must take precedence over stale zeros.
+        fs::write(dst.path().join("pkg/b.bin"), vec![0x00u8; 6_384]).unwrap();
+        assert!(st.verify_piece(0).unwrap());
+        // Deleting normal file a.bin (and clearing cached FD) must return an error rather than silent zeros.
+        fs::remove_file(dst.path().join("pkg/a.bin")).unwrap();
+        st.fd_cache.lock().clear();
+        assert!(st.read_block(0, 0, 16_384).is_err());
     }
 }

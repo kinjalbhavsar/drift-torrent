@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 const DEFAULT_MAX_ACTIVE_PIECES: usize = 8;
+const MAX_ACTIVE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockReq {
@@ -26,12 +27,14 @@ struct ActivePiece {
     dup_requested: HashSet<usize>,
     /// Distinct peer IPs that supplied accepted blocks for this piece.
     contributors: HashSet<std::net::IpAddr>,
+    /// If set, only this paroled IP may supply blocks for this piece (solo-piece isolation).
+    parole_owner: Option<std::net::IpAddr>,
     block_count: usize,
     piece_size: u32,
 }
 
 impl ActivePiece {
-    fn new(piece_size: u32) -> Self {
+    fn new(piece_size: u32, parole_owner: Option<std::net::IpAddr>) -> Self {
         let block_count = (piece_size as usize).div_ceil(BLOCK_SIZE as usize);
         Self {
             data: vec![0u8; piece_size as usize],
@@ -39,6 +42,7 @@ impl ActivePiece {
             requested: vec![None; block_count],
             dup_requested: HashSet::new(),
             contributors: HashSet::new(),
+            parole_owner,
             block_count,
             piece_size,
         }
@@ -79,12 +83,15 @@ pub struct PiecePicker {
     active: HashMap<u32, ActivePiece>,
     /// Pieces currently undergoing async hash verification / disk write so they are not re-downloaded.
     verifying: HashSet<usize>,
+    /// Peers implicated in multi-contributor corrupt pieces; isolated onto solo pieces until cleared.
+    parole_peers: HashSet<std::net::IpAddr>,
     availability: Vec<u32>,
     /// Shuffled index permutation used for unbiased tie-breaking without re-shuffling per block.
     tie_order: Vec<usize>,
     pub sequential: bool,
     pub first_last_priority: bool,
     pub max_active_pieces: usize,
+    pub max_active_bytes: usize,
     pub super_seed: bool,
     /// BEP 16: piece currently offered to each peer `(peer -> (piece, offered_at))` + offer count.
     super_seed_offered: HashMap<SocketAddr, (u32, Instant)>,
@@ -106,18 +113,23 @@ impl PiecePicker {
         }
         let per_piece_sizes = if meta.version == crate::metainfo::TorrentVersion::V2 {
             let mut sizes = Vec::with_capacity(piece_count);
-            for f in &meta.files {
+            let mut overflowed = false;
+            'outer: for f in &meta.files {
                 if f.is_padding || f.length == 0 {
                     continue;
                 }
                 let mut rem = f.length;
                 while rem > 0 {
+                    if sizes.len() >= piece_count {
+                        overflowed = true;
+                        break 'outer;
+                    }
                     let take = rem.min(meta.piece_length) as u32;
                     sizes.push(take);
                     rem -= take as u64;
                 }
             }
-            if sizes.len() == piece_count {
+            if !overflowed && sizes.len() == piece_count {
                 Some(sizes)
             } else {
                 None
@@ -142,11 +154,13 @@ impl PiecePicker {
             edge_pieces: HashSet::new(),
             active: HashMap::new(),
             verifying: HashSet::new(),
+            parole_peers: HashSet::new(),
             availability: vec![0; piece_count],
             tie_order,
             sequential: false,
             first_last_priority: true,
             max_active_pieces: DEFAULT_MAX_ACTIVE_PIECES,
+            max_active_bytes: MAX_ACTIVE_BYTES,
             super_seed: false,
             super_seed_offered: HashMap::new(),
             super_seed_counts: HashMap::new(),
@@ -163,6 +177,7 @@ impl PiecePicker {
         self.piece_priority.fill(FilePriority::Skip);
         self.edge_pieces.clear();
         if self.piece_count == 0 {
+            self.active.clear();
             return;
         }
         for (idx, &(offset, length, is_padding)) in self.meta_files.iter().enumerate() {
@@ -183,13 +198,81 @@ impl PiecePicker {
             self.edge_pieces.insert(end);
             self.edge_pieces.insert(end.saturating_sub(1).max(start));
         }
+        // Evict active pieces belonging solely to newly skipped files so remaining files never starve.
+        self.active.retain(|&pid, _| {
+            self.piece_priority
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(FilePriority::Skip)
+                != FilePriority::Skip
+        });
+    }
+
+    pub fn active_bytes(&self) -> usize {
+        self.active.values().map(|ap| ap.piece_size as usize).sum()
+    }
+
+    fn can_open_active(&self, next_piece_size: usize) -> bool {
+        self.active.is_empty()
+            || (self.active.len() < self.max_active_pieces
+                && self.active_bytes().saturating_add(next_piece_size) <= self.max_active_bytes)
+    }
+
+    fn evict_out_of_window_for(&mut self, needed_bytes: usize, win_start: usize, win_end: usize) {
+        while self.active.len() >= self.max_active_pieces
+            || self.active_bytes().saturating_add(needed_bytes) > self.max_active_bytes
+        {
+            let candidate = self
+                .active
+                .keys()
+                .copied()
+                .filter(|&pid| {
+                    let p = pid as usize;
+                    p < win_start || p >= win_end
+                })
+                .max_by_key(|&pid| {
+                    let p = pid as usize;
+                    if p < win_start {
+                        win_start - p
+                    } else {
+                        p.saturating_sub(win_end)
+                    }
+                });
+            if let Some(evict_id) = candidate {
+                self.active.remove(&evict_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn parole_contributors(&mut self, contributors: &HashSet<std::net::IpAddr>) {
+        if contributors.len() > 1 {
+            for &ip in contributors {
+                if self.parole_peers.len() < 1024 {
+                    self.parole_peers.insert(ip);
+                }
+            }
+        }
+    }
+
+    pub fn clear_parole(&mut self, ip: std::net::IpAddr) {
+        self.parole_peers.remove(&ip);
+    }
+
+    pub fn is_paroled(&self, ip: std::net::IpAddr) -> bool {
+        self.parole_peers.contains(&ip)
     }
 
     pub fn set_stream_window(&mut self, start_piece: usize, window_len: usize) {
         let clamped_start = start_piece.min(self.piece_count);
-        let end = (clamped_start + window_len).min(self.piece_count);
+        let end = clamped_start.saturating_add(window_len).min(self.piece_count);
         self.stream_floor = clamped_start;
         self.stream_window = Some((clamped_start, end));
+        if self.active.len() >= self.max_active_pieces || self.active_bytes() > self.max_active_bytes
+        {
+            self.evict_out_of_window_for(0, clamped_start, end);
+        }
     }
 
     pub fn clear_stream_window(&mut self) {
@@ -429,35 +512,90 @@ impl PiecePicker {
         max_requests: usize,
         already_requested: &HashSet<BlockReq>,
     ) -> Vec<BlockReq> {
+        self.next_requests_for_peer(peer_bits, max_requests, already_requested, None)
+    }
+
+    pub fn next_requests_for_peer(
+        &mut self,
+        peer_bits: &[bool],
+        max_requests: usize,
+        already_requested: &HashSet<BlockReq>,
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Vec<BlockReq> {
         let mut out = Vec::new();
         let now = Instant::now();
+        let is_paroled = peer_ip.map(|ip| self.parole_peers.contains(&ip)).unwrap_or(false);
 
-        // 1. Prioritize streaming cursor pieces (bypasses active cap so seeks never stall).
+        // Paroled peer: only allow blocks on a single piece exclusively owned by this IP
+        // so poisoners are isolated onto solo pieces and banned cleanly.
+        if is_paroled {
+            let ip = peer_ip.unwrap();
+            let owned_pid = self
+                .active
+                .iter()
+                .find(|&(&pid, ap)| ap.parole_owner == Some(ip) && self.can_pick(pid as usize, peer_bits))
+                .map(|(&pid, _)| pid);
+            if let Some(pid) = owned_pid {
+                self.pick_from_piece(pid, max_requests, now, &mut out, Some(ip));
+                return out;
+            }
+            let next_pid = (0..self.piece_count).find(|&p| {
+                self.can_pick(p, peer_bits) && !self.active.contains_key(&(p as u32))
+            });
+            if let Some(p) = next_pid {
+                let sz = self.piece_size(p) as usize;
+                if self.can_open_active(sz) {
+                    self.pick_from_piece(p as u32, max_requests, now, &mut out, Some(ip));
+                }
+            }
+            return out;
+        }
+
+        // 1. Prioritize streaming cursor pieces while enforcing total active byte budget.
         if let Some((sw_start, sw_end)) = self.stream_window {
             for p in sw_start..sw_end {
                 if out.len() >= max_requests {
                     return out;
                 }
                 if self.can_pick(p, peer_bits) {
-                    self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out);
+                    if let Some(ap) = self.active.get(&(p as u32)) {
+                        if ap.parole_owner.is_some() {
+                            continue;
+                        }
+                    } else {
+                        let sz = self.piece_size(p) as usize;
+                        if !self.can_open_active(sz) {
+                            self.evict_out_of_window_for(sz, sw_start, sw_end);
+                        }
+                        if !self.can_open_active(sz) {
+                            break;
+                        }
+                    }
+                    self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out, None);
                 }
             }
         }
 
-        // 2. Continue already active pieces first (avoids scanning/sorting on every block).
-        let mut active_ids: Vec<u32> = self.active.keys().copied().collect();
+        // 2. Continue already active pieces first (skipping pieces owned by a paroled peer).
+        let mut active_ids: Vec<u32> = self
+            .active
+            .iter()
+            .filter(|(_, ap)| ap.parole_owner.is_none())
+            .map(|(&pid, _)| pid)
+            .collect();
         active_ids.sort_unstable();
         for pid in active_ids {
             if out.len() >= max_requests {
                 return out;
             }
             if self.can_pick(pid as usize, peer_bits) {
-                self.pick_from_piece(pid, max_requests - out.len(), now, &mut out);
+                self.pick_from_piece(pid, max_requests - out.len(), now, &mut out, None);
             }
         }
 
-        // 3. Open new pieces only up to max_active_pieces to cap RAM on mobile devices.
-        if self.active.len() < self.max_active_pieces {
+        // 3. Open new pieces only up to max_active_pieces AND max_active_bytes to cap RAM on mobile.
+        if self.active.len() < self.max_active_pieces && self.active_bytes() < self.max_active_bytes
+        {
             let ram_range = self.active_ram_range();
             let mut candidates: Vec<usize> = if let Some((rs, re)) = ram_range {
                 (rs..re)
@@ -505,17 +643,22 @@ impl PiecePicker {
             });
 
             for p in candidates {
-                if out.len() >= max_requests || self.active.len() >= self.max_active_pieces {
+                if out.len() >= max_requests {
                     break;
                 }
-                self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out);
+                let sz = self.piece_size(p) as usize;
+                if !self.can_open_active(sz) {
+                    break;
+                }
+                self.pick_from_piece(p as u32, max_requests - out.len(), now, &mut out, None);
             }
         }
 
         // 4. Endgame mode: allow duplicate requests and record them so Cancel frames are sent.
         if out.is_empty() && self.in_endgame() {
             for (&pid, ap) in &mut self.active {
-                if !peer_bits.get(pid as usize).copied().unwrap_or(false) {
+                if ap.parole_owner.is_some() || !peer_bits.get(pid as usize).copied().unwrap_or(false)
+                {
                     continue;
                 }
                 for bi in 0..ap.block_count {
@@ -555,12 +698,13 @@ impl PiecePicker {
         limit: usize,
         now: Instant,
         out: &mut Vec<BlockReq>,
+        parole_owner: Option<std::net::IpAddr>,
     ) {
         let size = self.piece_size(pid as usize);
         let ap = self
             .active
             .entry(pid)
-            .or_insert_with(|| ActivePiece::new(size));
+            .or_insert_with(|| ActivePiece::new(size, parole_owner));
         for bi in 0..ap.block_count {
             if out.len() >= limit {
                 break;
@@ -625,8 +769,17 @@ impl PiecePicker {
         let Some(ap) = self.active.get_mut(&piece) else {
             return (false, None, Vec::new());
         };
+        if let Some(owner) = ap.parole_owner {
+            if peer_ip != Some(owner) {
+                return (false, None, Vec::new());
+            }
+        }
         let bi = (begin / BLOCK_SIZE) as usize;
         if bi >= ap.block_count || ap.received[bi] {
+            return (false, None, Vec::new());
+        }
+        // Reject unsolicited blocks that were never requested from any peer.
+        if ap.requested[bi].is_none() && !ap.dup_requested.contains(&bi) {
             return (false, None, Vec::new());
         }
         let (expected_begin, expected_len) = ap.block_bounds(bi);
@@ -794,5 +947,65 @@ mod tests {
         pk.set_stream_window(0, 4);
         let reqs_back = pk.next_requests(&[true; 30], 4, &HashSet::new());
         assert!(reqs_back.iter().any(|r| r.piece == 0));
+    }
+
+    #[test]
+    fn evicts_skipped_active_pieces_rejects_unsolicited_and_isolates_parole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("multi");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.bin"), vec![1u8; 32_768]).unwrap();
+        std::fs::write(d.join("b.bin"), vec![2u8; 32_768]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &d,
+            CreateTorrentOptions {
+                piece_length: 32_768,
+                version: TorrentVersion::V1,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let mut pk = PiecePicker::new(&meta, vec![false; 2], &[FilePriority::Normal, FilePriority::Normal]);
+        pk.max_active_pieces = 1;
+        pk.sequential = true;
+        pk.first_last_priority = false;
+        let ip1: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let ip2: std::net::IpAddr = "203.0.113.2".parse().unwrap();
+
+        // Request only block 0 of piece 0.
+        let r0 = pk.next_requests_for_peer(&[true, true], 1, &HashSet::new(), Some(ip1));
+        assert_eq!(r0.len(), 1);
+        assert_eq!(r0[0].piece, 0);
+        // Unsolicited block 1 must be rejected.
+        let (acc_unsol, _, _) = pk.record_block_from_peer(0, 16_384, &[0u8; 16_384], Some(ip2));
+        assert!(!acc_unsol);
+        // Skipping file 0 must evict piece 0 from active so file 1 (piece 1) can start immediately.
+        pk.recompute_priorities(&[FilePriority::Skip, FilePriority::Normal]);
+        let r1 = pk.next_requests_for_peer(&[true, true], 1, &HashSet::new(), Some(ip1));
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].piece, 1);
+
+        // Parole isolation: ip1 owns its own solo piece exclusively, ip2 cannot receive blocks from it.
+        let mut c = HashSet::new();
+        c.insert(ip1);
+        c.insert(ip2);
+        pk.parole_contributors(&c);
+        pk.max_active_pieces = 2;
+        pk.recompute_priorities(&[FilePriority::Normal, FilePriority::Normal]);
+        let r_par1 = pk.next_requests_for_peer(&[true, true], 2, &HashSet::new(), Some(ip1));
+        assert!(!r_par1.is_empty());
+        let owned = r_par1[0].piece;
+        let r_par2 = pk.next_requests_for_peer(&[true, true], 2, &HashSet::new(), Some(ip2));
+        assert!(r_par2.iter().all(|r| r.piece != owned));
+
+        // Active byte cap prevents opening a second 32 KiB piece when budget is 32 KiB.
+        let mut pk2 = PiecePicker::new(&meta, vec![false; 2], &[FilePriority::Normal, FilePriority::Normal]);
+        pk2.max_active_pieces = 8;
+        pk2.max_active_bytes = 32_768;
+        pk2.set_stream_window(0, 2);
+        let capped = pk2.next_requests(&[true, true], 8, &HashSet::new());
+        assert!(capped.iter().all(|r| r.piece == 0));
     }
 }

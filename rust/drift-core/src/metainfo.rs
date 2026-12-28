@@ -4,8 +4,8 @@ use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +15,8 @@ pub type InfoHash = [u8; 20];
 pub type InfoHashV2 = [u8; 32];
 
 pub const V2_BLOCK_SIZE: usize = 16 * 1024;
+pub const MAX_TORRENT_PIECES: usize = 2_000_000;
+pub const MAX_TORRENT_TOTAL_BYTES: u64 = 100 * 1024 * 1024 * 1024 * 1024;
 
 /// BitTorrent metainfo version (BEP 3 / BEP 52).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -156,14 +158,37 @@ pub fn sanitize_relative_path(components: &[&str]) -> Result<PathBuf> {
     Ok(out)
 }
 
+fn open_readonly_nofollow(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(DriftError::PathTraversal(
+            format!("refusing symlink '{}'", path.display()),
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Deduplicate case-colliding relative paths on Android/exFAT case-insensitive filesystems.
-fn dedup_case_path(rel_path: &mut PathBuf, seen_lower: &mut HashSet<String>) -> String {
+fn dedup_case_path(
+    rel_path: &mut PathBuf,
+    seen_lower: &mut HashSet<String>,
+    counters: &mut HashMap<String, usize>,
+) -> String {
     let base_str = rel_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect::<Vec<_>>()
         .join("/");
-    if seen_lower.insert(base_str.to_ascii_lowercase()) {
+    let base_key = base_str.to_ascii_lowercase();
+    if seen_lower.insert(base_key.clone()) {
+        counters.entry(base_key).or_insert(2);
         return base_str;
     }
     let parent = rel_path.parent().map(|p| p.to_path_buf());
@@ -176,8 +201,10 @@ fn dedup_case_path(rel_path: &mut PathBuf, seen_lower: &mut HashSet<String>) -> 
         Some(pos) if pos > 0 => (&file_name[..pos], &file_name[pos..]),
         _ => (file_name.as_str(), ""),
     };
-    let mut counter = 2usize;
+    let counter_slot = counters.entry(base_key).or_insert(2);
     loop {
+        let counter = *counter_slot;
+        *counter_slot += 1;
         let candidate_name = format!("{stem} ({counter}){ext}");
         let candidate_pb = match &parent {
             Some(p) if !p.as_os_str().is_empty() => p.join(&candidate_name),
@@ -192,7 +219,6 @@ fn dedup_case_path(rel_path: &mut PathBuf, seen_lower: &mut HashSet<String>) -> 
             *rel_path = candidate_pb;
             return cand_str;
         }
-        counter += 1;
     }
 }
 
@@ -203,9 +229,10 @@ fn is_pad_segment(raw_parts: &[&str]) -> bool {
 impl TorrentMeta {
     /// Parse a full `.torrent` file (v1, v2, or Hybrid Bencode root dictionary containing `info`).
     pub fn from_bencode(bytes: &[u8]) -> Result<Self> {
-        let raw_info = bencode::extract_raw_info_bytes(bytes)?.to_vec();
-        let root = bencode::decode_relaxed(bytes)?;
-        let info = bencode::decode_relaxed(&raw_info)?;
+        let (root, raw_info) = bencode::decode_torrent_with_raw_info(bytes)?;
+        let info = root
+            .dict_get(b"info")
+            .ok_or_else(|| DriftError::Metainfo("missing 'info' dictionary".into()))?;
 
         let mut trackers: Vec<Vec<String>> = Vec::new();
         if let Some(announce_list) = root.dict_get(b"announce-list").and_then(|v| v.as_list()) {
@@ -278,7 +305,7 @@ impl TorrentMeta {
         let creation_date = root.dict_get_int(b"creation date");
 
         Self::from_info_value(
-            &info,
+            info,
             raw_info,
             trackers,
             web_seeds,
@@ -403,6 +430,7 @@ impl TorrentMeta {
 
         let is_private = info.dict_get_int(b"private").unwrap_or(0) == 1;
         let mut seen_lower = HashSet::new();
+        let mut dedup_counters = HashMap::new();
 
         let (pieces, piece_hashes_v2, files, total_length, is_multi_file) =
             if version == TorrentVersion::V2 {
@@ -427,6 +455,7 @@ impl TorrentMeta {
                 };
                 let mut v2_files: Vec<FileEntry> = Vec::new();
                 let mut v2_piece_hashes: Vec<[u8; 32]> = Vec::new();
+                let mut verified_roots: HashSet<[u8; 32]> = HashSet::new();
                 let mut offset: u64 = 0;
                 walk_v2_file_tree(
                     tree,
@@ -434,6 +463,8 @@ impl TorrentMeta {
                     &piece_layers,
                     piece_length,
                     &mut seen_lower,
+                    &mut dedup_counters,
+                    &mut verified_roots,
                     &mut v2_files,
                     &mut v2_piece_hashes,
                     &mut offset,
@@ -454,6 +485,9 @@ impl TorrentMeta {
                     ));
                 }
                 let pieces: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
+                if pieces.len() > MAX_TORRENT_PIECES {
+                    return Err(DriftError::Metainfo("torrent piece count exceeds limit".into()));
+                }
 
                 let mut files = Vec::new();
                 let mut raw_rel_paths = Vec::new();
@@ -465,10 +499,13 @@ impl TorrentMeta {
                         return Err(DriftError::Metainfo("negative file length".into()));
                     }
                     let length = length_i64 as u64;
+                    if length > MAX_TORRENT_TOTAL_BYTES {
+                        return Err(DriftError::Metainfo("torrent length exceeds limit".into()));
+                    }
                     is_multi_file = false;
                     let mut pbuf = PathBuf::from(&name);
                     let raw_rel = pbuf.to_string_lossy().replace('\\', "/");
-                    let rel_str = dedup_case_path(&mut pbuf, &mut seen_lower);
+                    let rel_str = dedup_case_path(&mut pbuf, &mut seen_lower, &mut dedup_counters);
                     raw_rel_paths.push(raw_rel);
                     files.push(FileEntry {
                         index: 0,
@@ -514,7 +551,8 @@ impl TorrentMeta {
 
                         let mut rel_path = sanitize_relative_path(&parts)?;
                         let raw_rel = rel_path.to_string_lossy().replace('\\', "/");
-                        let relative_str = dedup_case_path(&mut rel_path, &mut seen_lower);
+                        let relative_str =
+                            dedup_case_path(&mut rel_path, &mut seen_lower, &mut dedup_counters);
                         raw_rel_paths.push(raw_rel);
                         files.push(FileEntry {
                             index: idx,
@@ -528,6 +566,9 @@ impl TorrentMeta {
                         total_length = total_length
                             .checked_add(length)
                             .ok_or_else(|| DriftError::Metainfo("total torrent length overflow".into()))?;
+                        if total_length > MAX_TORRENT_TOTAL_BYTES {
+                            return Err(DriftError::Metainfo("torrent length exceeds limit".into()));
+                        }
                     }
                 } else {
                     return Err(DriftError::Metainfo(
@@ -549,6 +590,7 @@ impl TorrentMeta {
 
                 // Populate and validate v2 piece roots/hashes on hybrid torrents when available.
                 let mut v2_hashes = Vec::new();
+                let mut verified_roots: HashSet<[u8; 32]> = HashSet::new();
                 if version == TorrentVersion::Hybrid {
                     if let Some(tree) = info.dict_get(b"file tree") {
                         let mut roots_map = BTreeMap::new();
@@ -569,32 +611,62 @@ impl TorrentMeta {
                                 if let Some(root) = roots_map.get(key) {
                                     f.pieces_root = Some(*root);
                                     if let Some(layer) = piece_layers.get(root) {
-                                        let expected_fp = if f.length == 0 {
+                                        let expected_fp_u64 = if f.length == 0 {
                                             0
                                         } else {
-                                            f.length.div_ceil(piece_length) as usize
+                                            f.length.div_ceil(piece_length)
                                         };
+                                        if expected_fp_u64 > MAX_TORRENT_PIECES as u64 {
+                                            return Err(DriftError::Metainfo(
+                                                "hybrid piece layer exceeds limit".into(),
+                                            ));
+                                        }
+                                        let expected_fp = usize::try_from(expected_fp_u64)
+                                            .map_err(|_| {
+                                                DriftError::Metainfo(
+                                                    "hybrid piece count overflows platform usize"
+                                                        .into(),
+                                                )
+                                            })?;
                                         if f.length > 0 && layer.len() != expected_fp {
                                             return Err(DriftError::Metainfo(format!(
                                                 "hybrid piece layer count mismatch: expected {expected_fp}, got {}",
                                                 layer.len()
                                             )));
                                         }
-                                        if expected_fp == 1 {
-                                            if layer[0] != *root {
-                                                return Err(DriftError::Metainfo(
-                                                    "invalid single-piece hybrid layer".into(),
-                                                ));
-                                            }
-                                        } else if expected_fp > 1
-                                            && compute_merkle_root_at_layer(layer, layer_height) != *root
+                                        if v2_hashes.len().saturating_add(layer.len())
+                                            > MAX_TORRENT_PIECES
                                         {
                                             return Err(DriftError::Metainfo(
-                                                "hybrid piece layer Merkle root mismatch".into(),
+                                                "cumulative hybrid v2 piece count exceeds limit"
+                                                    .into(),
                                             ));
+                                        }
+                                        if verified_roots.insert(*root) {
+                                            if expected_fp == 1 {
+                                                if layer[0] != *root {
+                                                    return Err(DriftError::Metainfo(
+                                                        "invalid single-piece hybrid layer".into(),
+                                                    ));
+                                                }
+                                            } else if expected_fp > 1
+                                                && compute_merkle_root_at_layer(layer, layer_height)
+                                                    != *root
+                                            {
+                                                return Err(DriftError::Metainfo(
+                                                    "hybrid piece layer Merkle root mismatch"
+                                                        .into(),
+                                                ));
+                                            }
                                         }
                                         v2_hashes.extend_from_slice(layer);
                                     } else if f.length > 0 && f.length <= piece_length {
+                                        if v2_hashes.len().saturating_add(1) > MAX_TORRENT_PIECES {
+                                            return Err(DriftError::Metainfo(
+                                                "cumulative hybrid v2 piece count exceeds limit"
+                                                    .into(),
+                                            ));
+                                        }
                                         v2_hashes.push(*root);
                                     }
                                 }
@@ -813,6 +885,8 @@ fn walk_v2_file_tree(
     piece_layers: &BTreeMap<[u8; 32], Vec<[u8; 32]>>,
     piece_length: u64,
     seen_lower: &mut HashSet<String>,
+    dedup_counters: &mut HashMap<String, usize>,
+    verified_roots: &mut HashSet<[u8; 32]>,
     files: &mut Vec<FileEntry>,
     piece_hashes: &mut Vec<[u8; 32]>,
     offset: &mut u64,
@@ -829,6 +903,9 @@ fn walk_v2_file_tree(
                 return Err(DriftError::Metainfo("negative v2 file length".into()));
             }
             let length = length_i64 as u64;
+            if length > MAX_TORRENT_TOTAL_BYTES {
+                return Err(DriftError::Metainfo("v2 file length exceeds limit".into()));
+            }
             let pieces_root = match v.dict_get(b"pieces root").and_then(|x| x.as_bytes()) {
                 Some(b) if b.len() == 32 => {
                     let mut r = [0u8; 32];
@@ -844,9 +921,22 @@ fn walk_v2_file_tree(
             if length > 0 {
                 let rem = *offset % piece_length;
                 if rem != 0 {
-                    *offset += piece_length - rem;
+                    *offset = offset
+                        .checked_add(piece_length - rem)
+                        .ok_or_else(|| DriftError::Metainfo("v2 aligned offset overflow".into()))?;
                 }
-                let expected_pieces = length.div_ceil(piece_length) as usize;
+                let expected_pieces_u64 = length.div_ceil(piece_length);
+                if expected_pieces_u64 > MAX_TORRENT_PIECES as u64 {
+                    return Err(DriftError::Metainfo("v2 file piece count exceeds limit".into()));
+                }
+                let expected_pieces = usize::try_from(expected_pieces_u64).map_err(|_| {
+                    DriftError::Metainfo("v2 piece count overflows platform usize".into())
+                })?;
+                if piece_hashes.len().saturating_add(expected_pieces) > MAX_TORRENT_PIECES {
+                    return Err(DriftError::Metainfo(
+                        "cumulative v2 piece count exceeds limit".into(),
+                    ));
+                }
                 let root = pieces_root.ok_or_else(|| {
                     DriftError::Metainfo("non-empty v2 file missing pieces root".into())
                 })?;
@@ -856,6 +946,7 @@ fn walk_v2_file_tree(
                             return Err(DriftError::Metainfo("invalid single-piece v2 layer".into()));
                         }
                     }
+                    verified_roots.insert(root);
                     piece_hashes.push(root);
                 } else if let Some(layer) = piece_layers.get(&root) {
                     if layer.len() != expected_pieces {
@@ -864,12 +955,14 @@ fn walk_v2_file_tree(
                             layer.len()
                         )));
                     }
-                    let blocks_per_piece = (piece_length / V2_BLOCK_SIZE as u64).max(1);
-                    let layer_height = blocks_per_piece.trailing_zeros() as usize;
-                    if compute_merkle_root_at_layer(layer, layer_height) != root {
-                        return Err(DriftError::Metainfo(
-                            "v2 piece layer Merkle root mismatch".into(),
-                        ));
+                    if verified_roots.insert(root) {
+                        let blocks_per_piece = (piece_length / V2_BLOCK_SIZE as u64).max(1);
+                        let layer_height = blocks_per_piece.trailing_zeros() as usize;
+                        if compute_merkle_root_at_layer(layer, layer_height) != root {
+                            return Err(DriftError::Metainfo(
+                                "v2 piece layer Merkle root mismatch".into(),
+                            ));
+                        }
                     }
                     piece_hashes.extend_from_slice(layer);
                 } else {
@@ -880,7 +973,7 @@ fn walk_v2_file_tree(
             }
             let parts: Vec<&str> = prefix.iter().map(|s| s.as_str()).collect();
             let mut rel_path = sanitize_relative_path(&parts)?;
-            let relative_str = dedup_case_path(&mut rel_path, seen_lower);
+            let relative_str = dedup_case_path(&mut rel_path, seen_lower, dedup_counters);
             files.push(FileEntry {
                 index: files.len(),
                 relative_path: relative_str,
@@ -893,6 +986,9 @@ fn walk_v2_file_tree(
             *offset = offset
                 .checked_add(length)
                 .ok_or_else(|| DriftError::Metainfo("v2 total length overflow".into()))?;
+            if *offset > MAX_TORRENT_TOTAL_BYTES {
+                return Err(DriftError::Metainfo("v2 total length exceeds limit".into()));
+            }
         } else {
             let seg = std::str::from_utf8(k)
                 .map_err(|_| DriftError::Metainfo("non-utf8 v2 tree segment".into()))?;
@@ -904,6 +1000,8 @@ fn walk_v2_file_tree(
                 piece_layers,
                 piece_length,
                 seen_lower,
+                dedup_counters,
+                verified_roots,
                 files,
                 piece_hashes,
                 offset,
@@ -1178,7 +1276,7 @@ fn compute_v2_file_hashes(path: &Path, piece_length: u64) -> Result<([u8; 32], V
     if file_length == 0 {
         return Ok(([0u8; 32], Vec::new()));
     }
-    let mut f = File::open(path)?;
+    let mut f = open_readonly_nofollow(path)?;
     let mut buf = vec![0u8; piece_length as usize];
     let mut piece_layer: Vec<[u8; 32]> = Vec::new();
     loop {
@@ -1327,7 +1425,7 @@ where
         let zero_pad = vec![0u8; 64 * 1024];
 
         for (idx, (full_path, rel_parts, len)) in entries.iter().enumerate() {
-            let mut f = File::open(full_path)?;
+            let mut f = open_readonly_nofollow(full_path)?;
             loop {
                 let max_to_read = (piece_length - piece_filled).min(buf.len() as u64) as usize;
                 let n = f.read(&mut buf[..max_to_read])?;
@@ -1562,10 +1660,11 @@ mod tests {
             PathBuf::from("Ubuntu/24.04/ubuntu.iso")
         );
         let mut seen = HashSet::new();
+        let mut counters = HashMap::new();
         let mut p1 = PathBuf::from("Dir/ReadMe.txt");
         let mut p2 = PathBuf::from("Dir/readme.txt");
-        assert_eq!(dedup_case_path(&mut p1, &mut seen), "Dir/ReadMe.txt");
-        assert_eq!(dedup_case_path(&mut p2, &mut seen), "Dir/readme (2).txt");
+        assert_eq!(dedup_case_path(&mut p1, &mut seen, &mut counters), "Dir/ReadMe.txt");
+        assert_eq!(dedup_case_path(&mut p2, &mut seen, &mut counters), "Dir/readme (2).txt");
     }
 
     #[test]
@@ -1672,5 +1771,26 @@ mod tests {
             .unwrap();
             assert!(sst.verify_all().iter().all(|&ok| ok));
         }
+    }
+
+    #[test]
+    fn v2_rejects_huge_length_truncation() {
+        let huge_len: i64 = ((1u64 << 32) + 1) as i64 * 16_384;
+        let mut leaf = BTreeMap::new();
+        leaf.insert(b"length".to_vec(), BValue::Int(huge_len));
+        leaf.insert(b"pieces root".to_vec(), BValue::Bytes(vec![0xAAu8; 32]));
+        let mut file_entry = BTreeMap::new();
+        file_entry.insert(Vec::new(), BValue::Dict(leaf));
+        let mut tree = BTreeMap::new();
+        tree.insert(b"bomb.bin".to_vec(), BValue::Dict(file_entry));
+        let mut info = BTreeMap::new();
+        info.insert(b"meta version".to_vec(), BValue::Int(2));
+        info.insert(b"name".to_vec(), BValue::Bytes(b"bomb.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), BValue::Int(16_384));
+        info.insert(b"file tree".to_vec(), BValue::Dict(tree));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BValue::Dict(info));
+        let bytes = BValue::Dict(root).encode();
+        assert!(TorrentMeta::from_bencode(&bytes).is_err());
     }
 }

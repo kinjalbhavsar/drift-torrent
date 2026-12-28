@@ -309,14 +309,34 @@ impl Default for FramedPeerReader {
     }
 }
 
+fn validate_message_len(id: u8, len: u32) -> Result<()> {
+    let ok = match id {
+        0..=3 | 14 | 15 => len == 1,
+        4 | 13 | 17 => len == 5,
+        6 | 8 | 16 => len == 13,
+        9 => len == 3,
+        7 => len <= 9 + 64 * 1024,          // Piece: 1 id + 4 idx + 4 begin + <= 64 KiB block
+        5 => len <= 1 + 256 * 1024,         // Bitfield: up to 2M pieces
+        20 => len <= 2 + 256 * 1024,        // Extended: metadata pieces are 16 KiB, PEX/hs small
+        _ => len <= 64 * 1024,              // Unknown/other message IDs
+    };
+    if !ok {
+        return Err(DriftError::Network(format!(
+            "peer message id={id} invalid/oversized length: {len}"
+        )));
+    }
+    Ok(())
+}
+
 impl FramedPeerReader {
     pub fn new() -> Self {
         Self {
-            buf: bytes::BytesMut::with_capacity(32 * 1024),
+            buf: bytes::BytesMut::with_capacity(16 * 1024),
         }
     }
 
     pub async fn read_next<S: AsyncRead + Unpin>(&mut self, stream: &mut S) -> Result<PeerMessage> {
+        let mut chunk = [0u8; 16 * 1024];
         loop {
             if self.buf.len() >= 4 {
                 let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
@@ -329,20 +349,22 @@ impl FramedPeerReader {
                         "peer message exceeds max length: {len}"
                     )));
                 }
+                if self.buf.len() >= 5 {
+                    validate_message_len(self.buf[4], len)?;
+                }
                 let frame_len = 4usize + len as usize;
                 if self.buf.len() >= frame_len {
                     bytes::Buf::advance(&mut self.buf, 4);
                     let body = self.buf.split_to(len as usize);
                     return decode_message_body(&body);
                 }
-                if self.buf.capacity() < frame_len {
-                    self.buf.reserve(frame_len - self.buf.len());
-                }
             }
-            let n = stream.read_buf(&mut self.buf).await?;
+            // Grow incrementally as actual bytes arrive rather than eagerly reserving `frame_len`.
+            let n = stream.read(&mut chunk).await?;
             if n == 0 {
                 return Err(DriftError::Network("peer closed connection".into()));
             }
+            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 }
@@ -498,7 +520,8 @@ pub fn decode_ext_handshake(payload: &[u8]) -> Result<ExtHandshake> {
     }
     out.metadata_size = val
         .dict_get_int(b"metadata_size")
-        .and_then(|v| if v > 0 && (v as usize) <= MAX_METADATA_SIZE { Some(v as usize) } else { None });
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&sz| sz > 0 && sz <= MAX_METADATA_SIZE);
     out.client = val.dict_get_str(b"v").map(|s| s.to_string());
     out.listen_port = val.dict_get_int(b"p").and_then(|v| u16::try_from(v).ok());
     out.reqq = val.dict_get_int(b"reqq").and_then(|v| u32::try_from(v).ok());

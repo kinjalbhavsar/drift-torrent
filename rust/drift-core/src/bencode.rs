@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 /// Hard security limits preventing DoS / stack overflow on hostile .torrent / tracker payloads.
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_ITEMS: usize = 100_000;
+pub const MAX_ITEMS: usize = 500_000;
 
 /// Strict Bencode value representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +239,9 @@ impl<'a> Decoder<'a> {
                     }
                 }
             }
+            if map.contains_key(&key) {
+                return Err(DriftError::Bencode("duplicate dictionary key".into()));
+            }
             prev_key = Some(key.clone());
             let val = self.decode(depth)?;
             map.insert(key, val);
@@ -321,6 +324,51 @@ pub fn extract_raw_info_bytes(input: &[u8]) -> Result<&[u8]> {
     found.ok_or_else(|| DriftError::Metainfo("missing 'info' dictionary".into()))
 }
 
+/// Decode a `.torrent` root dictionary in a single pass while capturing the verbatim `"info"`
+/// wire bytes (rejecting duplicate keys and trailing garbage).
+pub fn decode_torrent_with_raw_info(input: &[u8]) -> Result<(BValue, Vec<u8>)> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(DriftError::Bencode("input exceeds max size limit".into()));
+    }
+    let mut decoder = Decoder::new(input, false);
+    if decoder.peek()? != b'd' {
+        return Err(DriftError::Bencode("torrent root must be a dictionary".into()));
+    }
+    decoder.pos += 1;
+    let mut map = BTreeMap::new();
+    let mut raw_info: Option<Vec<u8>> = None;
+    while decoder.peek()? != b'e' {
+        decoder.bump_item()?;
+        if !decoder.peek()?.is_ascii_digit() {
+            return Err(DriftError::Bencode("dictionary key must be byte string".into()));
+        }
+        let key = decoder.decode_bytes_vec()?;
+        if map.contains_key(&key) {
+            return Err(DriftError::Bencode("duplicate dictionary key".into()));
+        }
+        let val_start = decoder.pos;
+        let val = decoder.decode(1)?;
+        let val_end = decoder.pos;
+        if key == b"info" {
+            if raw_info.is_some() {
+                return Err(DriftError::Metainfo("duplicate 'info' dictionary".into()));
+            }
+            raw_info = Some(input[val_start..val_end].to_vec());
+        }
+        map.insert(key, val);
+    }
+    decoder.pos += 1; // skip 'e'
+    if decoder.pos != input.len() {
+        return Err(DriftError::Bencode(format!(
+            "trailing bytes starting at offset {}",
+            decoder.pos
+        )));
+    }
+    let info_bytes =
+        raw_info.ok_or_else(|| DriftError::Metainfo("missing 'info' dictionary".into()))?;
+    Ok((BValue::Dict(map), info_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +411,7 @@ mod tests {
         assert!(decode(b"d+1:ai1ee").is_err());
         let dup = b"d4:infod6:lengthi1ee4:infod6:lengthi2eee";
         assert!(extract_raw_info_bytes(dup).is_err());
+        assert!(decode_relaxed(b"d1:ai1e1:ai2ee").is_err());
+        assert!(decode_torrent_with_raw_info(b"d1:ai1e1:ai2e4:infod1:xi1eee").is_err());
     }
 }
