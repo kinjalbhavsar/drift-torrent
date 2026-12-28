@@ -120,8 +120,12 @@ fun DriftTvApp(viewModel: DriftViewModel) {
         }
 
         BackHandler(enabled = selectedHash != null || section != TvSection.TRANSFERS) {
-            if (selectedHash != null) selectedHash = null
-            else section = TvSection.TRANSFERS
+            if (selectedHash != null) {
+                selectedHash = null
+                viewModel.selectTorrent(null)
+            } else {
+                section = TvSection.TRANSFERS
+            }
         }
 
         NavigationDrawer(
@@ -142,17 +146,17 @@ fun DriftTvApp(viewModel: DriftViewModel) {
                     )
                     NavigationDrawerItem(
                         selected = section == TvSection.TRANSFERS,
-                        onClick = { section = TvSection.TRANSFERS; selectedHash = null },
+                        onClick = { section = TvSection.TRANSFERS; selectedHash = null; viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.Downloading, contentDescription = null) }
                     ) { Text(TvSection.TRANSFERS.label) }
                     NavigationDrawerItem(
                         selected = section == TvSection.REMOTE_QR,
-                        onClick = { section = TvSection.REMOTE_QR; selectedHash = null },
+                        onClick = { section = TvSection.REMOTE_QR; selectedHash = null; viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.QrCode2, contentDescription = null) }
                     ) { Text(TvSection.REMOTE_QR.label) }
                     NavigationDrawerItem(
                         selected = section == TvSection.SETTINGS,
-                        onClick = { section = TvSection.SETTINGS; selectedHash = null },
+                        onClick = { section = TvSection.SETTINGS; selectedHash = null; viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.Settings, contentDescription = null) }
                     ) { Text(TvSection.SETTINGS.label) }
                 }
@@ -175,7 +179,7 @@ fun DriftTvApp(viewModel: DriftViewModel) {
                             selectedHash != null -> TvTorrentDetailView(
                                 infoHash = selectedHash!!,
                                 viewModel = viewModel,
-                                onBack = { selectedHash = null }
+                                onBack = { selectedHash = null; viewModel.selectTorrent(null) }
                             )
                             section == TvSection.TRANSFERS -> TvTransfersView(
                                 viewModel = viewModel,
@@ -228,7 +232,7 @@ private fun TvTransfersView(
             Column {
                 Text("Transfers", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = DriftTvColors.onSurface)
                 Text(
-                    "↓ ${StorageHelper.formatSpeed(snap.downloadSpeedBps)}   ↑ ${StorageHelper.formatSpeed(snap.uploadSpeedBps)}   ·   ${if (snap.vpnBlocked) "VPN BLOCKED" else if (state.networkState.isVpnActive) "VPN Protected" else "Direct"}",
+                    "↓ ${StorageHelper.formatSpeed(snap.downloadSpeedBps)}   ↑ ${StorageHelper.formatSpeed(snap.uploadSpeedBps)}   ·   ${if (snap.vpnBlocked) "VPN BLOCKED" else if (state.networkState.isVpnActive) "VPN interface active" else "Direct"}",
                     style = TextStyle(fontSize = 14.sp, fontFeatureSettings = "tnum"),
                     color = if (snap.vpnBlocked) DriftTvColors.error else DriftTvColors.onSurfaceVariant
                 )
@@ -303,23 +307,21 @@ private fun TvTorrentDetailView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var pendingRiskyFile by remember { mutableStateOf<File?>(null) }
     val primaryActionFocus = remember { FocusRequester() }
 
     LaunchedEffect(infoHash, lifecycleOwner) {
         viewModel.selectTorrent(infoHash)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                viewModel.refreshSelectedDetail()
+                viewModel.refreshSelectedDetailSuspend(infoHash)
                 delay(1_000L)
             }
         }
     }
 
     val d by viewModel.selectedDetail.collectAsStateWithLifecycle()
-    val detail = d
+    val detail = d?.takeIf { it.summary.infoHash == infoHash }
     if (detail == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -361,11 +363,7 @@ private fun TvTorrentDetailView(
                 }
                 if (firstMedia != null) {
                     Button(onClick = {
-                        scope.launch {
-                            viewModel.streamUrl(infoHash, firstMedia.index).onSuccess { url ->
-                                MediaPlayerActivity.launch(context, url, firstMedia.path.substringAfterLast('/'), infoHash)
-                            }.onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                        }
+                        MediaPlayerActivity.launch(context, infoHash, firstMedia.index, firstMedia.path.substringAfterLast('/'))
                     }) { Text("Play in Drift") }
                 }
                 Button(onClick = { showDeleteConfirm = true }) {
@@ -379,25 +377,13 @@ private fun TvTorrentDetailView(
             Text("Files (${detail.files.size})", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(detail.files, key = { it.index }) { f ->
-                    val isMedia = f.path.substringAfterLast('.', "").lowercase(Locale.ROOT) in mediaExts
+                    val fileName = f.path.substringAfterLast('/')
+                    val isMedia = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT) in mediaExts
                     Card(onClick = {
-                        val fileName = f.path.substringAfterLast('/')
-                        if (StorageHelper.isHighRiskFile(fileName)) {
-                            val baseDir = File(detail.summary.saveDir)
-                            val local = File(baseDir, f.path)
-                            if (StorageHelper.isWithinDir(baseDir, local)) {
-                                pendingRiskyFile = local
-                            } else {
-                                viewModel.notifyMessage("Blocked unsafe file path")
-                            }
-                        } else if (isMedia) {
-                            scope.launch {
-                                viewModel.streamUrl(infoHash, f.index).onSuccess { url ->
-                                    MediaPlayerActivity.launch(context, url, fileName, infoHash)
-                                }.onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                            }
+                        if (StorageHelper.isHighRiskFile(fileName) || !isMedia) {
+                            viewModel.notifyMessage("Opening non-media or executable files is blocked on Android TV")
                         } else {
-                            viewModel.notifyMessage("Use mobile app to open non-media files")
+                            MediaPlayerActivity.launch(context, infoHash, f.index, fileName)
                         }
                     }, modifier = Modifier.fillMaxWidth()) {
                         Row(modifier = Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -435,27 +421,6 @@ private fun TvTorrentDetailView(
                         showDeleteConfirm = false
                         onBack()
                     }) { Text("Delete + Files") }
-                }
-            )
-        }
-
-        pendingRiskyFile?.let { risky ->
-            val warning = stringResource(R.string.risky_file_warning)
-            TvConfirmOverlay(
-                onDismissRequest = { pendingRiskyFile = null },
-                title = "Executable File Warning",
-                message = "${risky.name}: $warning",
-                actions = {
-                    val cancelFocus = remember { FocusRequester() }
-                    LaunchedEffect(risky) { runCatching { cancelFocus.requestFocus() } }
-                    Button(
-                        onClick = { pendingRiskyFile = null },
-                        modifier = Modifier.focusRequester(cancelFocus)
-                    ) { Text("Cancel") }
-                    Button(onClick = {
-                        StorageHelper.openLocalFile(context, risky)
-                        pendingRiskyFile = null
-                    }) { Text("Open anyway") }
                 }
             )
         }
@@ -506,11 +471,12 @@ private fun generatePairingPin(): String {
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvQrRemoteView(viewModel: DriftViewModel) {
+    val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val generatedPin by viewModel.activeTvPairingPin.collectAsStateWithLifecycle()
     val ip by produceState(initialValue = "127.0.0.1", key1 = state.networkState) {
         value = withContext(Dispatchers.IO) {
-            DriftEngineRepository.localIpv4Address() ?: "127.0.0.1"
+            DriftEngineRepository.localIpv4Address(context) ?: "127.0.0.1"
         }
     }
     val hasLanIp = ip != "127.0.0.1"
@@ -548,14 +514,14 @@ private fun TvQrRemoteView(viewModel: DriftViewModel) {
             Spacer(Modifier.height(6.dp))
             if (generatedPin != null) {
                 Text(
-                    "Login: ${settings.webUiUsername}  ·  PIN: $generatedPin",
+                    "Login: ${settings.webUiUsername}  ·  Temp PIN (10m): $generatedPin",
                     fontSize = 18.sp,
                     fontFamily = FontFamily.Monospace,
                     color = DriftTvColors.onSurface
                 )
             } else {
                 Text(
-                    "Using saved WebUI password for \"${settings.webUiUsername}\". Generate a new PIN below if you need to re-pair.",
+                    "Using saved WebUI password for \"${settings.webUiUsername}\". Generate a temporary PIN below if you need to re-pair.",
                     fontSize = 14.sp,
                     color = DriftTvColors.onSurfaceVariant
                 )
@@ -576,48 +542,63 @@ private fun TvQrRemoteView(viewModel: DriftViewModel) {
                 Button(
                     onClick = {
                         val pin = generatePairingPin()
-                        viewModel.setActiveTvPairingPin(pin)
-                        viewModel.configureWebUi(
-                            enabled = true,
-                            port = status.port,
+                        viewModel.startTvPairingPin(
+                            pin = pin,
+                            port = status.port.takeIf { it > 0 } ?: settings.webUiPort,
                             username = settings.webUiUsername,
-                            rawPassword = pin,
                             useTls = settings.webUiUseTls,
                             bindLanOnly = settings.webUiBindLanOnly
                         )
                     },
                     modifier = Modifier.focusRequester(primaryFocus)
-                ) { Text("Generate New Pairing PIN") }
+                ) { Text("Generate Temporary PIN (10m)") }
                 Button(onClick = {
-                    viewModel.setActiveTvPairingPin(null)
-                    viewModel.configureWebUi(
-                        enabled = false,
-                        port = settings.webUiPort,
-                        username = settings.webUiUsername,
-                        rawPassword = null,
-                        useTls = settings.webUiUseTls,
-                        bindLanOnly = settings.webUiBindLanOnly
-                    )
+                    if (generatedPin != null) {
+                        viewModel.stopTvPairingPin(
+                            port = settings.webUiPort,
+                            username = settings.webUiUsername,
+                            useTls = settings.webUiUseTls,
+                            bindLanOnly = settings.webUiBindLanOnly
+                        )
+                    } else {
+                        viewModel.configureWebUi(
+                            enabled = false,
+                            port = settings.webUiPort,
+                            username = settings.webUiUsername,
+                            rawPassword = null,
+                            useTls = settings.webUiUseTls,
+                            bindLanOnly = settings.webUiBindLanOnly
+                        )
+                    }
                 }) { Text("Stop Remote WebUI") }
             }
         } else {
             Text(
-                "Start the encrypted LAN WebUI to display a pairing QR code and one-time PIN.",
+                "Start the encrypted LAN WebUI with a temporary 10-minute pairing PIN (does not overwrite saved passwords).",
                 color = DriftTvColors.onSurfaceVariant
             )
             Spacer(Modifier.height(16.dp))
             Button(
                 onClick = {
-                    val pin = if (settings.webUiPasswordHash.isBlank()) generatePairingPin() else null
-                    if (pin != null) viewModel.setActiveTvPairingPin(pin)
-                    viewModel.configureWebUi(
-                        enabled = true,
-                        port = settings.webUiPort,
-                        username = settings.webUiUsername,
-                        rawPassword = pin,
-                        useTls = settings.webUiUseTls,
-                        bindLanOnly = settings.webUiBindLanOnly
-                    )
+                    if (settings.webUiPasswordHash.isBlank()) {
+                        val pin = generatePairingPin()
+                        viewModel.startTvPairingPin(
+                            pin = pin,
+                            port = settings.webUiPort,
+                            username = settings.webUiUsername,
+                            useTls = settings.webUiUseTls,
+                            bindLanOnly = settings.webUiBindLanOnly
+                        )
+                    } else {
+                        viewModel.configureWebUi(
+                            enabled = true,
+                            port = settings.webUiPort,
+                            username = settings.webUiUsername,
+                            rawPassword = null,
+                            useTls = settings.webUiUseTls,
+                            bindLanOnly = settings.webUiBindLanOnly
+                        )
+                    }
                 },
                 modifier = Modifier.focusRequester(primaryFocus)
             ) { Text("Start LAN WebUI") }
@@ -671,6 +652,15 @@ private fun TvSettingsView(viewModel: DriftViewModel) {
             Row(modifier = Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Unmetered / Ethernet-Wi-Fi Only", fontSize = 18.sp)
                 Text(if (s.wifiOnly) "ON" else "OFF", color = if (s.wifiOnly) DriftTvColors.primary else DriftTvColors.onSurfaceVariant)
+            }
+        }
+        Card(
+            onClick = { viewModel.updateSettings { it.copy(pauseOnLowBattery = !it.pauseOnLowBattery) } },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(modifier = Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Pause on Low Battery (below 15%)", fontSize = 18.sp)
+                Text(if (s.pauseOnLowBattery) "ON" else "OFF", color = if (s.pauseOnLowBattery) DriftTvColors.primary else DriftTvColors.onSurfaceVariant)
             }
         }
     }

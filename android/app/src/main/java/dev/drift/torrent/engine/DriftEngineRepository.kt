@@ -1,7 +1,10 @@
 package dev.drift.torrent.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -24,6 +27,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,32 +41,38 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.Inet4Address
-import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Coordinates zero-leak async native engine startup, reactive VPN/power/schedule constraints,
- * ProcessLifecycleOwner polling, completion/VPN/error alert notifications, auto-shutdown,
- * persisted SAF subtree export (async per hash), and monotonic session event log sync.
+ * Coordinates zero-leak async native engine startup (with retryable init latch), reactive
+ * VPN/power/schedule constraints with synchronous VPN-drop kill switch, serialized WebUI
+ * lifecycle, ConnectivityManager LAN IPv4 discovery, ProcessLifecycleOwner polling,
+ * redacted completion/VPN/error notifications, auto-shutdown on download completion,
+ * persisted SAF subtree export with exponential backoff, and monotonic session event log sync.
  */
 class DriftEngineRepository(
     private val context: Context,
     private val settingsFlow: Flow<AppSettings>,
     private val networkGuard: NetworkGuard,
     private val database: DriftDatabase,
-    private val engineDeferred: CompletableDeferred<EngineClient>,
+    initialEngineDeferred: CompletableDeferred<EngineClient>,
     private val engineFactory: (AppSettings, Boolean, Boolean, String, String) -> EngineClient
 ) {
+    private val engineDeferredRef = AtomicReference(initialEngineDeferred)
+
     val engine: EngineClient = DeferredEngineClient(
-        deferred = engineDeferred,
+        deferredProvider = { engineDeferredRef.get() },
         onEnsureStarted = { ensureStarted() }
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
     private val stateSyncMutex = Mutex()
+    private val webUiMutex = Mutex()
     private val exportJobs = ConcurrentHashMap<String, Job>()
+    private val exportFailures = ConcurrentHashMap<String, ExportFailureState>()
     private val startInitiated = AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow(SessionSnapshotUi())
@@ -96,12 +106,18 @@ class DriftEngineRepository(
     @Volatile
     private var backgroundStartAlerted = false
     private var lastLogId = 0L
-    private var sawActiveDownload = false
+    private var sawActiveDownloadWork = false
     @Volatile
     private var latestSettings = AppSettings()
 
     val defaultSaveDir: String = StorageHelper.defaultDownloadDirPath(context)
     val engineStateDir: String = StorageHelper.engineStateDirPath(context)
+
+    private data class ExportFailureState(
+        val attempts: Int,
+        val nextRetryElapsedMs: Long,
+        val alerted: Boolean
+    )
 
     private data class EffectiveSettingsKey(
         val settings: AppSettings,
@@ -125,26 +141,49 @@ class DriftEngineRepository(
 
     fun isStarted(): Boolean = startInitiated.get()
 
+    fun backgroundScopeLaunch(block: suspend () -> Unit): Job = scope.launch { block() }
+
     /**
-     * Lazy, idempotent zero-leak engine startup: registers NetworkGuard and resolves DataStore
+     * Lazy, retryable zero-leak engine startup: registers NetworkGuard and resolves DataStore
      * off the main thread BEFORE invoking `engineFactory` so VPN drops during startup are never missed.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun ensureStarted() {
         if (!startInitiated.compareAndSet(false, true)) return
+        val currentDeferred = engineDeferredRef.get().let { existing ->
+            if (existing.isCancelled || (existing.isCompleted && existing.getCompletionExceptionOrNull() != null)) {
+                CompletableDeferred<EngineClient>().also { engineDeferredRef.set(it) }
+            } else {
+                existing
+            }
+        }
         scope.launch {
             File(defaultSaveDir).mkdirs()
             File(engineStateDir).mkdirs()
 
-            val initialSettings = settingsFlow.first()
+            val initialSettings = runCatching { settingsFlow.first() }.getOrElse { err ->
+                _engineInitError.value = err.message ?: "Settings initialization failed"
+                currentDeferred.completeExceptionally(err)
+                startInitiated.set(false)
+                return@launch
+            }
             latestSettings = initialSettings
             syncBootReceiver(initialSettings.startOnBoot)
 
             // Register NetworkGuard BEFORE engineFactory so transitions during native init are captured.
-            networkGuard.start { net ->
+            networkGuard.start(
+                onImmediateVpnDrop = {
+                    val d = engineDeferredRef.get()
+                    if (latestSettings.vpnOnlyMode && d.isCompleted && d.getCompletionExceptionOrNull() == null) {
+                        val ready = runCatching { d.getCompleted() }.getOrNull()
+                        runCatching { ready?.setVpnBlocked(true) }
+                    }
+                }
+            ) { net ->
                 _networkState.value = net
-                if (engineDeferred.isCompleted) {
-                    val ready = runCatching { engineDeferred.getCompleted() }.getOrNull() ?: return@start
+                val d = engineDeferredRef.get()
+                if (d.isCompleted && d.getCompletionExceptionOrNull() == null) {
+                    val ready = runCatching { d.getCompleted() }.getOrNull() ?: return@start
                     scope.launch {
                         stateSyncMutex.withLock {
                             enforceConstraintsLocked(ready, latestSettings, _networkState.value)
@@ -152,8 +191,8 @@ class DriftEngineRepository(
                         if (_webUiStatus.value.running && latestSettings.webUiBindLanOnly &&
                             latestSettings.webUiPasswordHash.isNotBlank()
                         ) {
-                            val nextIp = localIpv4Address()
-                            if (nextIp != null && nextIp != lastWebUiBindIp) {
+                            val nextIp = localIpv4Address(context) ?: "127.0.0.1"
+                            if (nextIp != lastWebUiBindIp) {
                                 runCatching {
                                     configureWebUi(
                                         enabled = true,
@@ -180,14 +219,16 @@ class DriftEngineRepository(
             val realEngine = runCatching {
                 engineFactory(initialSettings, initialVpnBlocked, initialLanBlocked, defaultSaveDir, engineStateDir)
             }.getOrElse { err ->
+                networkGuard.stop()
                 _engineInitError.value = err.message ?: "Engine initialization failed"
-                engineDeferred.completeExceptionally(err)
+                currentDeferred.completeExceptionally(err)
+                startInitiated.set(false)
                 return@launch
             }
             _engineInitError.value = null
-            engineDeferred.complete(realEngine)
+            currentDeferred.complete(realEngine)
 
-            // Re-enforce constraints immediately to catch any network transition that occurred during native init.
+            // Re-enforce constraints immediately to catch any network transition during native init.
             stateSyncMutex.withLock {
                 enforceConstraintsLocked(realEngine, latestSettings, _networkState.value)
             }
@@ -198,18 +239,15 @@ class DriftEngineRepository(
             }
 
             if (initialSettings.webUiEnabled && initialSettings.webUiPasswordHash.isNotBlank()) {
-                val bindAddr = resolveBindAddr(initialSettings)
                 runCatching {
-                    val st = realEngine.configureWebUi(
+                    configureWebUi(
                         enabled = true,
-                        bindAddr = bindAddr,
                         port = initialSettings.webUiPort,
                         username = initialSettings.webUiUsername,
                         passwordHash = initialSettings.webUiPasswordHash,
-                        useTls = initialSettings.webUiUseTls
+                        useTls = initialSettings.webUiUseTls,
+                        bindLanOnly = initialSettings.webUiBindLanOnly
                     )
-                    if (st.running) lastWebUiBindIp = bindAddr
-                    _webUiStatus.value = st
                 }
             }
 
@@ -243,9 +281,9 @@ class DriftEngineRepository(
         BootReceiver.setEnabled(context, enabled)
     }
 
-    private fun resolveBindAddr(s: AppSettings): String =
-        if (s.webUiBindLanOnly) {
-            localIpv4Address() ?: "127.0.0.1"
+    private fun resolveBindAddr(bindLanOnly: Boolean): String =
+        if (bindLanOnly) {
+            localIpv4Address(context) ?: "127.0.0.1"
         } else {
             "0.0.0.0"
         }
@@ -284,7 +322,7 @@ class DriftEngineRepository(
 
     suspend fun awaitReady(): EngineClient? {
         if (!isStarted()) return null
-        return runCatching { engineDeferred.await() }.getOrNull()
+        return runCatching { engineDeferredRef.get().await() }.getOrNull()
     }
 
     fun setForeground(foreground: Boolean) {
@@ -306,6 +344,12 @@ class DriftEngineRepository(
         refreshNow(eng, defaultSaveDir, engineStateDir)
     }
 
+    fun retrySafExport(infoHash: String) {
+        val prefix = "$infoHash|"
+        exportFailures.keys.removeAll { it.startsWith(prefix) }
+        requestImmediateRefresh()
+    }
+
     private fun enforceConstraintsLocked(eng: EngineClient, s: AppSettings, net: NetworkState) {
         applyLanDiscoveryGateLocked(eng, s, net)
         val shouldVpnBlock = NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, net)
@@ -314,7 +358,8 @@ class DriftEngineRepository(
             NotificationChannels.postAlert(
                 context,
                 context.getString(R.string.alert_vpn_disconnected),
-                "Kill switch active — all peers disconnected"
+                "Kill switch active — all peers disconnected",
+                publicMessage = "Kill switch active"
             )
         }
         lastVpnBlocked = shouldVpnBlock
@@ -340,18 +385,32 @@ class DriftEngineRepository(
             _webUiStatus.value = wStatus
 
             val activeTorrents = snap.torrents.filter { it.state.isActive }
+            val userWantedTorrents = snap.torrents.filter {
+                it.state != TorrentStatus.PAUSED && it.state != TorrentStatus.ERROR
+            }
+            val activeDownloadWork = snap.torrents.any {
+                it.state == TorrentStatus.DOWNLOADING ||
+                    it.state == TorrentStatus.FETCHING_METADATA ||
+                    it.state == TorrentStatus.CHECKING ||
+                    it.state == TorrentStatus.QUEUED
+            }
             val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
-            if (activeTorrents.any { it.state == TorrentStatus.DOWNLOADING }) {
-                sawActiveDownload = true
+
+            if (activeDownloadWork) {
+                sawActiveDownloadWork = true
+            } else if (sawActiveDownloadWork && latestSettings.autoShutdownWhenDone && !vpnBlocked) {
+                sawActiveDownloadWork = false
+                runCatching { eng.pauseAll() }
             }
 
-            if (activeTorrents.isNotEmpty() || wStatus.running || vpnBlocked) {
+            if (userWantedTorrents.isNotEmpty() || wStatus.running || vpnBlocked) {
                 val remaining = activeTorrents.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
                 val started = TransferCoordinator.ensureBackgroundActive(
                     context = context,
                     estimatedRemainingBytes = remaining,
                     wifiOnly = latestSettings.wifiOnly,
-                    webUiRunning = wStatus.running
+                    webUiRunning = wStatus.running,
+                    hasUserActiveTransfers = userWantedTorrents.isNotEmpty() || vpnBlocked
                 )
                 if (started) {
                     backgroundStartAlerted = false
@@ -360,16 +419,13 @@ class DriftEngineRepository(
                     NotificationChannels.postAlert(
                         context,
                         context.getString(R.string.app_name),
-                        "Background transfer service could not start — keep Drift open to continue"
+                        "Background transfer service could not start — keep Drift open to continue",
+                        publicMessage = "Background service attention needed"
                     )
                 }
             } else {
                 backgroundStartAlerted = false
                 TransferCoordinator.stopBackgroundIfIdle(context)
-                if (sawActiveDownload && latestSettings.autoShutdownWhenDone && snap.torrents.none { it.state == TorrentStatus.QUEUED }) {
-                    sawActiveDownload = false
-                    runCatching { eng.pauseAll() }
-                }
             }
 
             // Sync Rust event logs into Room transfer_logs using monotonic id (never drops same-second entries).
@@ -394,16 +450,18 @@ class DriftEngineRepository(
                 }
             }
 
-            // Alerts for newly completed or errored torrents + non-blocking async SAF subtree export.
+            // Redacted alerts for newly completed or errored torrents + SAF export with backoff.
             val safUriStr = latestSettings.safExportTreeUri
             val exportDao = database.exportedTorrentDao()
+            val nowElapsed = SystemClock.elapsedRealtime()
             snap.torrents.forEach { t ->
                 if (t.state == TorrentStatus.ERROR && t.infoHash !in notifiedErrors) {
                     notifiedErrors.add(t.infoHash)
                     NotificationChannels.postAlert(
                         context,
                         context.getString(R.string.alert_transfer_error),
-                        "${t.name}: ${t.errorMessage ?: "Unknown error"}"
+                        "${t.name}: ${t.errorMessage ?: "Unknown error"}",
+                        publicMessage = "A transfer encountered an error"
                     )
                 }
                 if (t.progress >= 0.9999f && t.totalBytes > 0L) {
@@ -412,31 +470,65 @@ class DriftEngineRepository(
                         NotificationChannels.postAlert(
                             context,
                             context.getString(R.string.alert_download_complete),
-                            t.name
+                            t.name,
+                            publicMessage = "A download has completed"
                         )
                     }
-                    if (safUriStr.isNotBlank() && !BuildConfig.IS_FOSS && !exportJobs.containsKey(t.infoHash)) {
+                    val failKey = "${t.infoHash}|$safUriStr"
+                    val failState = exportFailures[failKey]
+                    val retryAllowed = failState == null ||
+                        (failState.attempts < MAX_EXPORT_RETRIES && nowElapsed >= failState.nextRetryElapsedMs)
+                    if (safUriStr.isNotBlank() && !BuildConfig.IS_FOSS && retryAllowed &&
+                        !exportJobs.containsKey(failKey)
+                    ) {
                         lateinit var job: Job
                         job = scope.launch(start = CoroutineStart.LAZY) {
                             try {
-                                if (exportDao.exists(t.infoHash, safUriStr)) return@launch
+                                if (exportDao.exists(t.infoHash, safUriStr)) {
+                                    exportFailures.remove(failKey)
+                                    return@launch
+                                }
                                 val safUri = Uri.parse(safUriStr)
                                 val baseDir = File(t.saveDir)
                                 val detail = runCatching { eng.torrentDetail(t.infoHash) }.getOrNull()
-                                var allOk = detail != null
+                                if (detail == null) {
+                                    recordExportFailure(failKey, t.name, "Could not inspect torrent files")
+                                    return@launch
+                                }
+                                val filesToExport = detail.files.filter {
+                                    it.priority != FilePriorityModel.SKIP && it.progress >= 0.9999f && it.length > 0L
+                                }
+                                if (filesToExport.isEmpty()) {
+                                    // Zero-byte-only torrent: mark exported without infinite retry loop.
+                                    exportDao.insert(
+                                        ExportedTorrentEntity(
+                                            infoHash = t.infoHash,
+                                            exportedAtEpochMs = System.currentTimeMillis(),
+                                            treeUri = safUriStr
+                                        )
+                                    )
+                                    exportFailures.remove(failKey)
+                                    return@launch
+                                }
+                                val neededBytes = filesToExport.sumOf { it.length }
+                                val freeBytes = StorageHelper.availableBytes(t.saveDir)
+                                if (freeBytes in 0 until neededBytes / 10 && freeBytes < 64L * 1024L * 1024L) {
+                                    // Only soft-check local free space if critically low (<64 MB); SAF destination reports failures directly.
+                                    recordExportFailure(failKey, t.name, "Insufficient free space for export")
+                                    return@launch
+                                }
+                                var allOk = true
                                 var exportedAny = false
-                                detail?.files
-                                    ?.filter { it.priority != FilePriorityModel.SKIP && it.progress >= 0.9999f && it.length > 0L }
-                                    ?.forEach { f ->
-                                        val local = File(baseDir, f.path)
-                                        if (!StorageHelper.isWithinDir(baseDir, local)) {
-                                            allOk = false
-                                        } else if (!StorageHelper.exportToSafTree(context, safUri, local, f.path)) {
-                                            allOk = false
-                                        } else {
-                                            exportedAny = true
-                                        }
+                                filesToExport.forEach { f ->
+                                    val local = File(baseDir, f.path)
+                                    if (!StorageHelper.isWithinDir(baseDir, local)) {
+                                        allOk = false
+                                    } else if (!StorageHelper.exportToSafTree(context, safUri, local, f.path)) {
+                                        allOk = false
+                                    } else {
+                                        exportedAny = true
                                     }
+                                }
                                 if (exportedAny && allOk) {
                                     exportDao.insert(
                                         ExportedTorrentEntity(
@@ -445,12 +537,15 @@ class DriftEngineRepository(
                                             treeUri = safUriStr
                                         )
                                     )
+                                    exportFailures.remove(failKey)
+                                } else {
+                                    recordExportFailure(failKey, t.name, "One or more files could not be exported")
                                 }
                             } finally {
-                                exportJobs.remove(t.infoHash, job)
+                                exportJobs.remove(failKey, job)
                             }
                         }
-                        if (exportJobs.putIfAbsent(t.infoHash, job) == null) {
+                        if (exportJobs.putIfAbsent(failKey, job) == null) {
                             job.start()
                         } else {
                             job.cancel()
@@ -460,6 +555,30 @@ class DriftEngineRepository(
             }
         }
 
+    private fun recordExportFailure(failKey: String, torrentName: String, reason: String) {
+        val prev = exportFailures[failKey]
+        val nextAttempts = (prev?.attempts ?: 0) + 1
+        val backoffMs = when (nextAttempts) {
+            1 -> 30_000L
+            2 -> 120_000L
+            else -> 600_000L
+        }
+        val shouldAlert = prev?.alerted != true
+        exportFailures[failKey] = ExportFailureState(
+            attempts = nextAttempts,
+            nextRetryElapsedMs = SystemClock.elapsedRealtime() + backoffMs,
+            alerted = true
+        )
+        if (shouldAlert) {
+            NotificationChannels.postAlert(
+                context,
+                "SAF export failed",
+                "$torrentName: $reason (use Retry in app)",
+                publicMessage = "A background export failed"
+            )
+        }
+    }
+
     suspend fun configureWebUi(
         enabled: Boolean,
         port: Int,
@@ -468,42 +587,46 @@ class DriftEngineRepository(
         useTls: Boolean,
         bindLanOnly: Boolean
     ): WebUiStatusUi = withContext(Dispatchers.IO) {
-        ensureStarted()
-        val eng = engineDeferred.await()
-        val bindAddr = if (bindLanOnly) (localIpv4Address() ?: "127.0.0.1") else "0.0.0.0"
-        val st = eng.configureWebUi(enabled, bindAddr, port, username, passwordHash, useTls)
-        lastWebUiBindIp = if (st.running) bindAddr else null
-        _webUiStatus.value = st
-        st
+        webUiMutex.withLock {
+            ensureStarted()
+            val eng = engineDeferredRef.get().await()
+            val bindAddr = resolveBindAddr(bindLanOnly)
+            val st = eng.configureWebUi(enabled, bindAddr, port, username, passwordHash, useTls)
+            lastWebUiBindIp = if (st.running) bindAddr else null
+            _webUiStatus.value = st
+            st
+        }
     }
 
     suspend fun stopWebUiIfRunning() = withContext(Dispatchers.IO) {
-        if (!isStarted()) return@withContext
-        val eng = runCatching { engineDeferred.await() }.getOrNull() ?: return@withContext
-        if (_webUiStatus.value.running) {
-            val st = eng.configureWebUi(false, "127.0.0.1", 0, "", "", false)
-            lastWebUiBindIp = null
-            _webUiStatus.value = st
+        webUiMutex.withLock {
+            if (!isStarted()) return@withLock
+            val eng = runCatching { engineDeferredRef.get().await() }.getOrNull() ?: return@withLock
+            if (_webUiStatus.value.running) {
+                val st = eng.configureWebUi(false, "127.0.0.1", 0, "", "", false)
+                lastWebUiBindIp = null
+                _webUiStatus.value = st
+            }
         }
     }
 
     /** Fast pause without `refreshNow()` / SAF I/O (used by API 35 FGS `onTimeout()`). */
     suspend fun pauseAllFast() = withContext(Dispatchers.IO) {
         if (!isStarted()) return@withContext
-        val eng = runCatching { engineDeferred.await() }.getOrNull() ?: return@withContext
+        val eng = runCatching { engineDeferredRef.get().await() }.getOrNull() ?: return@withContext
         runCatching { eng.pauseAll() }
     }
 
     suspend fun pauseAll() = withContext(Dispatchers.IO) {
         if (!isStarted()) return@withContext
-        val eng = runCatching { engineDeferred.await() }.getOrNull() ?: return@withContext
+        val eng = runCatching { engineDeferredRef.get().await() }.getOrNull() ?: return@withContext
         runCatching { eng.pauseAll() }
         refreshNowOnce()
     }
 
     suspend fun resumeAll() = withContext(Dispatchers.IO) {
         ensureStarted()
-        val eng = runCatching { engineDeferred.await() }.getOrNull() ?: return@withContext
+        val eng = runCatching { engineDeferredRef.get().await() }.getOrNull() ?: return@withContext
         runCatching { eng.resumeAll() }
         refreshNowOnce()
     }
@@ -523,29 +646,35 @@ class DriftEngineRepository(
         if (isStarted()) {
             runCatching { engine.shutdown() }
         }
+        scope.cancel()
     }
 
     companion object {
-        private val EXCLUDED_PREFIXES = listOf("tun", "tap", "ppp", "wg", "rmnet", "ccmni", "lo", "dummy")
+        private const val MAX_EXPORT_RETRIES = 3
 
-        /** Live LAN-preferring IPv4 lookup excluding VPN/cellular/loopback interfaces. */
-        fun localIpv4Address(): String? {
+        /**
+         * Live LAN-only IPv4 lookup via ConnectivityManager `LinkProperties.linkAddresses`,
+         * strictly restricted to Wi-Fi/Ethernet networks that are neither VPN nor cellular.
+         */
+        @Suppress("DEPRECATION")
+        fun localIpv4Address(context: Context): String? {
             return runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                val sorted = ifaces.sortedBy { iface ->
-                    val name = iface.name.lowercase()
-                    when {
-                        name.startsWith("wlan") || name.startsWith("eth") -> 0
-                        name.startsWith("ap") || name.startsWith("en") -> 1
-                        else -> 2
-                    }
+                val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+                    ?: return null
+                val candidates = buildList {
+                    cm.activeNetwork?.let { add(it) }
+                    cm.allNetworks.forEach { if (it !in this) add(it) }
                 }
-                for (iface in sorted) {
-                    val name = iface.name.lowercase()
-                    if (!iface.isUp || iface.isLoopback || EXCLUDED_PREFIXES.any { name.startsWith(it) }) {
-                        continue
-                    }
-                    for (addr in iface.inetAddresses) {
+                for (network in candidates) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    val isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    val isExcluded = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    if (!isLanTransport || isExcluded) continue
+                    val props = cm.getLinkProperties(network) ?: continue
+                    for (linkAddr in props.linkAddresses) {
+                        val addr = linkAddr.address
                         if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
                             return addr.hostAddress
                         }

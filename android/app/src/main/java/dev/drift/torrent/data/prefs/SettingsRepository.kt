@@ -44,7 +44,9 @@ data class AppSettings(
     val proxyPeers: Boolean = true,
     val proxyTrackers: Boolean = true,
     val proxyHostnames: Boolean = true,
-    val proxyKillSwitch: Boolean = false,
+    val proxyKillSwitch: Boolean = true,
+    val hasSavedProxyPassword: Boolean = false,
+    val proxyPasswordDecryptFailed: Boolean = false,
     // Network & Protocol Parity
     val listenPort: Int = 0,
     val enableDht: Boolean = true,
@@ -90,6 +92,17 @@ data class AppSettings(
 }
 
 class SettingsRepository(private val context: Context) {
+    private val isLeanbackDevice: Boolean by lazy {
+        context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+    }
+
+    @Volatile
+    private var cachedProxyEnc: String? = null
+    @Volatile
+    private var cachedProxyPlain: String = ""
+    @Volatile
+    private var cachedProxyDecryptFailed: Boolean = false
+
     private object Keys {
         val themeMode = stringPreferencesKey("theme_mode")
         val dynamicColor = booleanPreferencesKey("dynamic_color")
@@ -147,62 +160,88 @@ class SettingsRepository(private val context: Context) {
         val webUiBindLanOnly = booleanPreferencesKey("webui_bind_lan_only")
     }
 
-    private fun readFrom(p: Preferences): AppSettings = AppSettings(
-        themeMode = runCatching { ThemeMode.valueOf(p[Keys.themeMode] ?: "SYSTEM") }.getOrDefault(ThemeMode.SYSTEM),
-        dynamicColor = p[Keys.dynamicColor] ?: true,
-        amoledBlack = p[Keys.amoledBlack] ?: false,
-        appLanguageTag = p[Keys.appLanguageTag] ?: "",
-        vpnOnlyMode = p[Keys.vpnOnlyMode] ?: false,
-        encryption = runCatching { EncryptionOption.valueOf(p[Keys.encryption] ?: "PREFER") }.getOrDefault(EncryptionOption.PREFER),
-        anonymousMode = p[Keys.anonymousMode] ?: false,
-        httpsOnlyTrackers = p[Keys.httpsOnlyTrackers] ?: false,
-        biometricLock = p[Keys.biometricLock] ?: false,
-        secureScreen = p[Keys.secureScreen] ?: false,
-        ipBlocklistName = p[Keys.ipBlocklistName] ?: "",
-        ipBlocklistPath = p[Keys.ipBlocklistPath] ?: "",
-        proxyKind = runCatching { ProxyOption.valueOf(p[Keys.proxyKind] ?: "NONE") }.getOrDefault(ProxyOption.NONE),
-        proxyHost = p[Keys.proxyHost] ?: "",
-        proxyPort = p[Keys.proxyPort] ?: 1080,
-        proxyUsername = p[Keys.proxyUsername] ?: "",
-        proxyPassword = p[Keys.proxyPasswordEnc]?.let { KeystoreCrypto.decrypt(it) } ?: "",
-        proxyPeers = p[Keys.proxyPeers] ?: true,
-        proxyTrackers = p[Keys.proxyTrackers] ?: true,
-        proxyHostnames = p[Keys.proxyHostnames] ?: true,
-        proxyKillSwitch = p[Keys.proxyKillSwitch] ?: false,
-        listenPort = p[Keys.listenPort] ?: 0,
-        enableDht = p[Keys.enableDht] ?: true,
-        enablePex = p[Keys.enablePex] ?: true,
-        enableUtp = p[Keys.enableUtp] ?: true,
-        enableUpnp = p[Keys.enableUpnp] ?: true,
-        enableLsd = p[Keys.enableLsd] ?: true,
-        enableWebSeeds = p[Keys.enableWebSeeds] ?: true,
-        downloadLimitBps = p[Keys.dlLimitBps] ?: 0L,
-        uploadLimitBps = p[Keys.ulLimitBps] ?: 0L,
-        maxActiveDownloads = p[Keys.maxActiveDl] ?: 4,
-        maxActiveSeeds = p[Keys.maxActiveSeed] ?: 4,
-        directPlayRamMb = (p[Keys.directPlayRamMb] ?: 64).coerceIn(16, 512),
-        defaultMaxRatio = p[Keys.maxRatio] ?: 0.0,
-        defaultMaxSeedMinutes = p[Keys.maxSeedMin] ?: 0L,
-        wifiOnly = p[Keys.wifiOnly] ?: false,
-        chargingOnly = p[Keys.chargingOnly] ?: false,
-        pauseOnLowBattery = p[Keys.pauseLowBat] ?: true,
-        startOnBoot = p[Keys.startOnBoot] ?: false,
-        autoShutdownWhenDone = p[Keys.autoShutdownWhenDone] ?: false,
-        schedulerEnabled = p[Keys.schedulerEnabled] ?: false,
-        schedulerStartHour = p[Keys.schedulerStartHour] ?: 23,
-        schedulerEndHour = p[Keys.schedulerEndHour] ?: 7,
-        schedulerDaysMask = p[Keys.schedulerDaysMask] ?: 0b1111111,
-        schedulerAltDlKbps = p[Keys.schedulerAltDlKbps] ?: 512L,
-        schedulerAltUlKbps = p[Keys.schedulerAltUlKbps] ?: 128L,
-        customSaveDir = p[Keys.customSaveDir] ?: "",
-        safExportTreeUri = p[Keys.safExportTreeUri] ?: "",
-        webUiEnabled = p[Keys.webUiEnabled] ?: false,
-        webUiPort = p[Keys.webUiPort] ?: 8080,
-        webUiUsername = p[Keys.webUiUsername] ?: "admin",
-        webUiPasswordHash = p[Keys.webUiPasswordHash] ?: "",
-        webUiUseTls = p[Keys.webUiUseTls] ?: true,
-        webUiBindLanOnly = p[Keys.webUiBindLanOnly] ?: true
-    )
+    private fun readProxyPasswordCached(enc: String?): Pair<String, Boolean> {
+        if (enc.isNullOrEmpty()) return "" to false
+        if (enc == cachedProxyEnc && !cachedProxyDecryptFailed) {
+            return cachedProxyPlain to false
+        }
+        val res = KeystoreCrypto.decryptResult(enc, aad = PROXY_PASSWORD_AAD)
+        return if (res.isSuccess) {
+            val plain = res.getOrDefault("")
+            cachedProxyEnc = enc
+            cachedProxyPlain = plain
+            cachedProxyDecryptFailed = false
+            plain to false
+        } else {
+            cachedProxyEnc = enc
+            cachedProxyPlain = ""
+            cachedProxyDecryptFailed = true
+            "" to true
+        }
+    }
+
+    private fun readFrom(p: Preferences): AppSettings {
+        val proxyEnc = p[Keys.proxyPasswordEnc]
+        val (proxyPass, decryptFailed) = readProxyPasswordCached(proxyEnc)
+        return AppSettings(
+            themeMode = runCatching { ThemeMode.valueOf(p[Keys.themeMode] ?: "SYSTEM") }.getOrDefault(ThemeMode.SYSTEM),
+            dynamicColor = p[Keys.dynamicColor] ?: true,
+            amoledBlack = p[Keys.amoledBlack] ?: false,
+            appLanguageTag = p[Keys.appLanguageTag] ?: "",
+            vpnOnlyMode = p[Keys.vpnOnlyMode] ?: false,
+            encryption = runCatching { EncryptionOption.valueOf(p[Keys.encryption] ?: "PREFER") }.getOrDefault(EncryptionOption.PREFER),
+            anonymousMode = p[Keys.anonymousMode] ?: false,
+            httpsOnlyTrackers = p[Keys.httpsOnlyTrackers] ?: false,
+            biometricLock = p[Keys.biometricLock] ?: false,
+            secureScreen = p[Keys.secureScreen] ?: false,
+            ipBlocklistName = p[Keys.ipBlocklistName] ?: "",
+            ipBlocklistPath = p[Keys.ipBlocklistPath] ?: "",
+            proxyKind = runCatching { ProxyOption.valueOf(p[Keys.proxyKind] ?: "NONE") }.getOrDefault(ProxyOption.NONE),
+            proxyHost = p[Keys.proxyHost] ?: "",
+            proxyPort = p[Keys.proxyPort] ?: 1080,
+            proxyUsername = p[Keys.proxyUsername] ?: "",
+            proxyPassword = proxyPass,
+            hasSavedProxyPassword = !proxyEnc.isNullOrEmpty(),
+            proxyPasswordDecryptFailed = decryptFailed,
+            proxyPeers = p[Keys.proxyPeers] ?: true,
+            proxyTrackers = p[Keys.proxyTrackers] ?: true,
+            proxyHostnames = p[Keys.proxyHostnames] ?: true,
+            proxyKillSwitch = p[Keys.proxyKillSwitch] ?: true,
+            listenPort = p[Keys.listenPort] ?: 0,
+            enableDht = p[Keys.enableDht] ?: true,
+            enablePex = p[Keys.enablePex] ?: true,
+            enableUtp = p[Keys.enableUtp] ?: true,
+            enableUpnp = p[Keys.enableUpnp] ?: true,
+            enableLsd = p[Keys.enableLsd] ?: true,
+            enableWebSeeds = p[Keys.enableWebSeeds] ?: true,
+            downloadLimitBps = p[Keys.dlLimitBps] ?: 0L,
+            uploadLimitBps = p[Keys.ulLimitBps] ?: 0L,
+            maxActiveDownloads = p[Keys.maxActiveDl] ?: 4,
+            maxActiveSeeds = p[Keys.maxActiveSeed] ?: 4,
+            directPlayRamMb = (p[Keys.directPlayRamMb] ?: 64).coerceIn(16, 512),
+            defaultMaxRatio = p[Keys.maxRatio] ?: 0.0,
+            defaultMaxSeedMinutes = p[Keys.maxSeedMin] ?: 0L,
+            wifiOnly = p[Keys.wifiOnly] ?: false,
+            chargingOnly = p[Keys.chargingOnly] ?: false,
+            pauseOnLowBattery = p[Keys.pauseLowBat] ?: !isLeanbackDevice,
+            startOnBoot = p[Keys.startOnBoot] ?: false,
+            autoShutdownWhenDone = p[Keys.autoShutdownWhenDone] ?: false,
+            schedulerEnabled = p[Keys.schedulerEnabled] ?: false,
+            schedulerStartHour = p[Keys.schedulerStartHour] ?: 23,
+            schedulerEndHour = p[Keys.schedulerEndHour] ?: 7,
+            schedulerDaysMask = p[Keys.schedulerDaysMask] ?: 0b1111111,
+            schedulerAltDlKbps = p[Keys.schedulerAltDlKbps] ?: 512L,
+            schedulerAltUlKbps = p[Keys.schedulerAltUlKbps] ?: 128L,
+            customSaveDir = p[Keys.customSaveDir] ?: "",
+            safExportTreeUri = p[Keys.safExportTreeUri] ?: "",
+            webUiEnabled = p[Keys.webUiEnabled] ?: false,
+            webUiPort = p[Keys.webUiPort] ?: 8080,
+            webUiUsername = p[Keys.webUiUsername] ?: "admin",
+            webUiPasswordHash = p[Keys.webUiPasswordHash] ?: "",
+            webUiUseTls = p[Keys.webUiUseTls] ?: true,
+            webUiBindLanOnly = p[Keys.webUiBindLanOnly] ?: true
+        )
+    }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map(::readFrom)
 
@@ -228,13 +267,27 @@ class SettingsRepository(private val context: Context) {
             p[Keys.proxyHost] = next.proxyHost
             p[Keys.proxyPort] = next.proxyPort
             p[Keys.proxyUsername] = next.proxyUsername
-            // Only re-encrypt proxy password when it actually changed, and never wipe on Keystore failure.
+            // Only re-encrypt/remove proxy password when intentionally changed (never wipe on transient decrypt error).
             if (next.proxyPassword != current.proxyPassword) {
                 if (next.proxyPassword.isEmpty()) {
-                    p.remove(Keys.proxyPasswordEnc)
+                    if (!next.hasSavedProxyPassword) {
+                        p.remove(Keys.proxyPasswordEnc)
+                        cachedProxyEnc = null
+                        cachedProxyPlain = ""
+                        cachedProxyDecryptFailed = false
+                    }
                 } else {
-                    p[Keys.proxyPasswordEnc] = KeystoreCrypto.encryptResult(next.proxyPassword).getOrThrow()
+                    val enc = KeystoreCrypto.encryptResult(next.proxyPassword, aad = PROXY_PASSWORD_AAD).getOrThrow()
+                    p[Keys.proxyPasswordEnc] = enc
+                    cachedProxyEnc = enc
+                    cachedProxyPlain = next.proxyPassword
+                    cachedProxyDecryptFailed = false
                 }
+            } else if (!next.hasSavedProxyPassword && current.hasSavedProxyPassword) {
+                p.remove(Keys.proxyPasswordEnc)
+                cachedProxyEnc = null
+                cachedProxyPlain = ""
+                cachedProxyDecryptFailed = false
             }
             p[Keys.proxyPeers] = next.proxyPeers
             p[Keys.proxyTrackers] = next.proxyTrackers
@@ -274,5 +327,9 @@ class SettingsRepository(private val context: Context) {
             p[Keys.webUiUseTls] = next.webUiUseTls
             p[Keys.webUiBindLanOnly] = next.webUiBindLanOnly
         }
+    }
+
+    companion object {
+        private const val PROXY_PASSWORD_AAD = "proxy_password"
     }
 }

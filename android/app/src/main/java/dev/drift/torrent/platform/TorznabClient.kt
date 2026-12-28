@@ -67,6 +67,20 @@ object TorznabClient {
         return false
     }
 
+    fun isSameOrigin(baseUrl: String, targetUrl: String): Boolean {
+        val a = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
+        val b = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
+        val sa = a.scheme?.lowercase() ?: return false
+        val sb = b.scheme?.lowercase() ?: return false
+        if (sa != sb || (sa != "http" && sa != "https")) return false
+        val ha = a.host?.trimEnd('.')?.removeSurrounding("[", "]")?.lowercase() ?: return false
+        val hb = b.host?.trimEnd('.')?.removeSurrounding("[", "]")?.lowercase() ?: return false
+        if (ha != hb) return false
+        val pa = if (a.port > 0) a.port else if (sa == "https") 443 else 80
+        val pb = if (b.port > 0) b.port else if (sb == "https") 443 else 80
+        return pa == pb
+    }
+
     fun buildQueryUrl(indexer: SearchIndexerEntity, query: String): String {
         val base = indexer.baseUrl.trimEnd('/')
         val encodedQ = URLEncoder.encode(query.trim(), "UTF-8")
@@ -74,11 +88,12 @@ object TorznabClient {
             if (base.contains("{searchTerms}")) {
                 base.replace("{searchTerms}", encodedQ)
             } else {
-                "$base?q=$encodedQ"
+                val sep = if (base.contains('?')) "&" else "?"
+                "$base${sep}q=$encodedQ"
             }
         } else {
             val key = if (indexer.apiKeyEnc.isNotBlank()) {
-                KeystoreCrypto.decryptResult(indexer.apiKeyEnc).getOrThrow()
+                KeystoreCrypto.decryptResult(indexer.apiKeyEnc, aad = "indexer_api_key").getOrThrow()
             } else {
                 ""
             }
@@ -101,15 +116,22 @@ object TorznabClient {
             maxBytes = 4L * 1024L * 1024L,
             blockPrivateIps = !allowPrivate
         )
-        return parseTorznabXml(String(raw, Charsets.UTF_8), indexer.name, allowPrivateIps = allowPrivate)
+        return parseTorznabXml(
+            xml = String(raw, Charsets.UTF_8),
+            indexerName = indexer.name,
+            allowPrivateIps = allowPrivate,
+            indexerBaseUrl = indexer.baseUrl
+        )
     }
 
     fun parseTorznabXml(
         xml: String,
         indexerName: String,
-        allowPrivateIps: Boolean = false
+        allowPrivateIps: Boolean = false,
+        indexerBaseUrl: String = ""
     ): List<SearchResultItem> {
-        if (xml.contains("<!DOCTYPE", ignoreCase = true)) {
+        val withoutCdata = xml.replace(Regex("""<!\[CDATA\[.*?]]>""", RegexOption.DOT_MATCHES_ALL), "")
+        if (withoutCdata.contains("<!DOCTYPE", ignoreCase = true)) {
             throw IllegalArgumentException("XML DOCTYPE is not allowed")
         }
         val results = mutableListOf<SearchResultItem>()
@@ -170,6 +192,9 @@ object TorznabClient {
                     if ((tag == "item" || tag == "entry") && insideItem) {
                         val finalLink = enclosure.ifEmpty { link }
                         if (title.isNotEmpty() && finalLink.isNotEmpty()) {
+                            val allowPrivateForItem = allowPrivateIps &&
+                                indexerBaseUrl.isNotBlank() &&
+                                isSameOrigin(indexerBaseUrl, finalLink)
                             results.add(
                                 SearchResultItem(
                                     title = title,
@@ -178,7 +203,7 @@ object TorznabClient {
                                     seeders = seeders,
                                     leechers = (leechers - seeders).coerceAtLeast(0),
                                     indexerName = indexerName,
-                                    allowPrivateIps = allowPrivateIps
+                                    allowPrivateIps = allowPrivateForItem
                                 )
                             )
                         }

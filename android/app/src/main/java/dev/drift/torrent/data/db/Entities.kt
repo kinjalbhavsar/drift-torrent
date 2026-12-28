@@ -70,9 +70,12 @@ data class WatchedImportedEntity(
     val importedAtEpochMs: Long
 )
 
-@Entity(tableName = "exported_torrents")
+@Entity(
+    tableName = "exported_torrents",
+    primaryKeys = ["infoHash", "treeUri"]
+)
 data class ExportedTorrentEntity(
-    @PrimaryKey val infoHash: String,
+    val infoHash: String,
     val exportedAtEpochMs: Long,
     val treeUri: String
 )

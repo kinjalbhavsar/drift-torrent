@@ -4,6 +4,12 @@
 package dev.drift.torrent
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -18,7 +24,6 @@ import dev.drift.torrent.engine.NativeEngineClient
 import dev.drift.torrent.platform.NetworkGuard
 import dev.drift.torrent.platform.NotificationChannels
 import dev.drift.torrent.platform.RssSyncWorker
-import dev.drift.torrent.platform.StorageHelper
 import dev.drift.torrent.platform.WatchFolderWorker
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
 import kotlinx.coroutines.CompletableDeferred
@@ -49,6 +54,20 @@ class DriftApplication : Application(), Configuration.Provider {
 
     @Volatile
     private var suppressRelockUntilElapsedMs: Long = 0L
+    @Volatile
+    private var backgroundedWhileSuppressedAtMs: Long = 0L
+
+    private val lockCachePrefs by lazy {
+        getSharedPreferences(LOCK_CACHE_PREFS, Context.MODE_PRIVATE)
+    }
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                forceRelock()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -57,13 +76,17 @@ class DriftApplication : Application(), Configuration.Provider {
         settingsRepo = SettingsRepository(this)
         networkGuard = NetworkGuard(this)
 
+        runCatching {
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        }
+
         val engineDeferred = CompletableDeferred<EngineClient>()
         engineRepo = DriftEngineRepository(
             context = this,
             settingsFlow = settingsRepo.settings,
             networkGuard = networkGuard,
             database = database,
-            engineDeferred = engineDeferred,
+            initialEngineDeferred = engineDeferred,
             engineFactory = { initialSettings, initialVpnBlocked, initialLanDiscoveryBlocked, saveDir, stateDir ->
                 NativeEngineClient(
                     initialSettings = initialSettings,
@@ -77,17 +100,27 @@ class DriftApplication : Application(), Configuration.Provider {
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                clearRelockSuppression()
+                val now = SystemClock.elapsedRealtime()
+                val bgAt = backgroundedWhileSuppressedAtMs
+                backgroundedWhileSuppressedAtMs = 0L
+                val km = getSystemService(KeyguardManager::class.java)
+                val deviceLocked = km?.isDeviceLocked == true
+                if (deviceLocked || (bgAt > 0L && now - bgAt > EXTERNAL_PICKER_GRACE_MS)) {
+                    forceRelock()
+                } else {
+                    clearRelockSuppression()
+                }
             }
 
             override fun onStop(owner: LifecycleOwner) {
-                // Skip relock while an intentional in-app SAF picker or permission prompt is active.
-                if (android.os.SystemClock.elapsedRealtime() < suppressRelockUntilElapsedMs) {
+                val now = SystemClock.elapsedRealtime()
+                if (now < suppressRelockUntilElapsedMs) {
+                    if (backgroundedWhileSuppressedAtMs == 0L) {
+                        backgroundedWhileSuppressedAtMs = now
+                    }
                     return
                 }
-                // Trigger re-lock only when the entire app goes to background (never on rotation/locale!).
-                _isUnlocked.value = false
-                _needsRelock.value = true
+                forceRelock()
             }
         })
 
@@ -95,12 +128,47 @@ class DriftApplication : Application(), Configuration.Provider {
         WatchFolderWorker.schedulePeriodic(this)
     }
 
-    fun suppressRelockForExternalPicker(durationMs: Long = 120_000L) {
-        suppressRelockUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + durationMs
+    fun shouldApplySecureScreenSync(): Boolean =
+        lockCachePrefs.getBoolean(KEY_SECURE_OR_BIOMETRIC, false)
+
+    fun isBiometricLockEnabledSync(): Boolean =
+        lockCachePrefs.getBoolean(KEY_BIOMETRIC_LOCK, false)
+
+    fun updateSecureScreenCache(secureScreen: Boolean, biometricLock: Boolean) {
+        lockCachePrefs.edit()
+            .putBoolean(KEY_SECURE_OR_BIOMETRIC, secureScreen || biometricLock)
+            .putBoolean(KEY_BIOMETRIC_LOCK, biometricLock)
+            .apply()
+    }
+
+    fun onActivityStoppedNonConfig() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < suppressRelockUntilElapsedMs) {
+            if (backgroundedWhileSuppressedAtMs == 0L) {
+                backgroundedWhileSuppressedAtMs = now
+            }
+            return
+        }
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km?.isDeviceLocked == true) {
+            forceRelock()
+        }
+    }
+
+    fun suppressRelockForExternalPicker(durationMs: Long = EXTERNAL_PICKER_GRACE_MS) {
+        val clamped = durationMs.coerceIn(1_000L, EXTERNAL_PICKER_GRACE_MS)
+        suppressRelockUntilElapsedMs = SystemClock.elapsedRealtime() + clamped
     }
 
     fun clearRelockSuppression() {
         suppressRelockUntilElapsedMs = 0L
+        backgroundedWhileSuppressedAtMs = 0L
+    }
+
+    fun forceRelock() {
+        clearRelockSuppression()
+        _isUnlocked.value = false
+        _needsRelock.value = true
     }
 
     fun markUnlocked() {
@@ -135,5 +203,12 @@ class DriftApplication : Application(), Configuration.Provider {
                 engineInitErrorFlow = engineRepo.engineInitError
             ) as T
         }
+    }
+
+    companion object {
+        private const val LOCK_CACHE_PREFS = "drift_lock_cache"
+        private const val KEY_SECURE_OR_BIOMETRIC = "secure_or_biometric"
+        private const val KEY_BIOMETRIC_LOCK = "biometric_lock"
+        const val EXTERNAL_PICKER_GRACE_MS = 15_000L
     }
 }

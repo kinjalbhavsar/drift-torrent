@@ -125,6 +125,18 @@ data class ShareLimitsUi(
 )
 
 @Immutable
+class PieceStates(val bytes: ByteArray = ByteArray(0)) {
+    val size: Int get() = bytes.size
+    fun isEmpty(): Boolean = bytes.isEmpty()
+    operator fun get(index: Int): Byte = bytes[index]
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is PieceStates && bytes.contentEquals(other.bytes))
+
+    override fun hashCode(): Int = bytes.contentHashCode()
+}
+
+@Immutable
 data class TorrentDetailUi(
     val summary: TorrentSummaryUi,
     val magnetUri: String,
@@ -133,7 +145,7 @@ data class TorrentDetailUi(
     val superSeeding: Boolean = false,
     val pieceLength: Long,
     val pieceCount: Int,
-    val pieceStates: List<Byte>,
+    val pieceStates: PieceStates,
     val downloadHistory: List<Long>,
     val uploadHistory: List<Long>,
     val files: List<TorrentFileUi>,

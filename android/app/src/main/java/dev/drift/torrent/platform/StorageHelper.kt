@@ -28,7 +28,10 @@ import java.util.Locale
  */
 object StorageHelper {
     private val HIGH_RISK_EXTENSIONS = setOf(
-        "apk", "apks", "apkm", "xapk", "sh", "dex", "jar", "exe", "bat", "msi", "so"
+        "apk", "apks", "apkm", "xapk", "aab", "apex",
+        "sh", "dex", "jar", "exe", "bat", "msi", "so",
+        "crt", "cer", "p12", "pfx", "ovpn",
+        "ps1", "vbs", "js", "html", "htm", "svg"
     )
 
     fun defaultDownloadDirPath(context: Context): String =
@@ -57,6 +60,19 @@ object StorageHelper {
         val c = child.canonicalFile.toPath()
         c.startsWith(b)
     }.getOrDefault(false)
+
+    fun isInternalAppPrivatePath(context: Context, path: String): Boolean = runCatching {
+        val target = File(path).canonicalFile.toPath()
+        val dataRoot = context.dataDir.canonicalFile
+        val forbidden = listOf(
+            File(dataRoot, "databases"),
+            File(dataRoot, "shared_prefs"),
+            File(dataRoot, "code_cache"),
+            File(dataRoot, "files/datastore"),
+            File(dataRoot, "files/engine_state")
+        )
+        forbidden.any { target.startsWith(it.canonicalFile.toPath()) }
+    }.getOrDefault(true)
 
     fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -131,9 +147,9 @@ object StorageHelper {
     }
 
     /**
-     * Copy a completed file to a SAF directory tree, preserving subdirectory hierarchy
-     * and writing to a temporary file before replacing any existing entry so failures
-     * never destroy previously exported data.
+     * Copy a completed file to a SAF directory tree, preserving subdirectory hierarchy.
+     * Never deletes or overwrites pre-existing user files or directories — collisions are
+     * resolved to unique sibling names (`name (1).ext`, `name (2).ext`, ...).
      */
     fun exportToSafTree(
         context: Context,
@@ -148,31 +164,42 @@ object StorageHelper {
         var dir = root
         for (i in 0 until segments.lastIndex) {
             val seg = segments[i]
-            dir = dir.findFile(seg)?.takeIf { it.isDirectory } ?: dir.createDirectory(seg) ?: return false
+            val existingDir = dir.findFile(seg)
+            dir = when {
+                existingDir == null -> dir.createDirectory(seg) ?: return false
+                existingDir.isDirectory -> existingDir
+                else -> return false // Do not collide with or delete an existing regular file
+            }
         }
-        val fileName = segments.last()
-        val mime = guessMimeType(fileName)
-        val existing = dir.findFile(fileName)
-        val target = if (existing == null) {
-            dir.createFile(mime, fileName) ?: return false
-        } else {
-            val tmpName = ".drift_tmp_${System.nanoTime()}_$fileName"
-            dir.createFile(mime, tmpName) ?: return false
+        val requestedName = segments.last()
+        val mime = guessMimeType(requestedName)
+        val dot = requestedName.lastIndexOf('.')
+        val stem = if (dot > 0) requestedName.substring(0, dot) else requestedName
+        val ext = if (dot > 0) requestedName.substring(dot) else ""
+        var finalName = requestedName
+        var suffix = 1
+        while (dir.findFile(finalName) != null) {
+            if (suffix > 999) return false
+            finalName = "$stem ($suffix)$ext"
+            suffix++
         }
+        val target = dir.createFile(mime, finalName) ?: return false
+        if (!target.isFile) {
+            runCatching { target.delete() }
+            return false
+        }
+        var copyCompleted = false
         return runCatching {
             val out = context.contentResolver.openOutputStream(target.uri) ?: error("Output stream unavailable")
             out.use { stream ->
                 sourceFile.inputStream().use { input -> input.copyTo(stream) }
             }
-            if (existing != null) {
-                val deleted = runCatching { existing.delete() }.getOrDefault(false)
-                if (!deleted) error("Failed to replace existing SAF file")
-                val renamed = runCatching { target.renameTo(fileName) }.getOrDefault(false)
-                if (!renamed) error("Failed to rename temporary SAF file")
-            }
+            copyCompleted = true
             true
         }.getOrElse {
-            runCatching { target.delete() }
+            if (!copyCompleted) {
+                runCatching { target.delete() }
+            }
             false
         }
     }

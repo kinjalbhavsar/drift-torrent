@@ -45,7 +45,12 @@ object NotificationChannels {
         nm.createNotificationChannel(alerts)
     }
 
-    fun postAlert(context: Context, title: String, message: String) {
+    fun postAlert(
+        context: Context,
+        title: String,
+        message: String,
+        publicMessage: String = "Open Drift to view details"
+    ) {
         ensureCreated(context)
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val openIntent = PendingIntent.getActivity(
@@ -54,11 +59,19 @@ object NotificationChannels {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val publicNotif = NotificationCompat.Builder(context, ALERTS_ID)
+            .setSmallIcon(R.drawable.ic_stat_drift)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(publicMessage)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
         val notif = NotificationCompat.Builder(context, ALERTS_ID)
             .setSmallIcon(R.drawable.ic_stat_drift)
             .setContentTitle(title)
             .setContentText(message)
             .setContentIntent(openIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotif)
             .setAutoCancel(true)
             .build()
         runCatching { nm.notify(alertIdGen.incrementAndGet(), notif) }
@@ -78,11 +91,20 @@ object NotificationChannels {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val publicNotif = NotificationCompat.Builder(context, TRANSFERS_ID)
+            .setSmallIcon(R.drawable.ic_stat_drift)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText("Background service active")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .build()
         val builder = NotificationCompat.Builder(context, TRANSFERS_ID)
             .setSmallIcon(R.drawable.ic_stat_drift)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(openIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotif)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
@@ -100,11 +122,14 @@ object NotificationChannels {
             toggleIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        builder.addAction(
+        val toggleAction = NotificationCompat.Action.Builder(
             0,
             context.getString(if (pauseAction) R.string.action_pause_all else R.string.action_resume_all),
             togglePi
         )
+            .setAuthenticationRequired(true)
+            .build()
+        builder.addAction(toggleAction)
 
         val stopIntent = Intent(context, NotificationActionReceiver::class.java).apply {
             action = NotificationActionReceiver.ACTION_STOP
@@ -115,20 +140,26 @@ object NotificationChannels {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        builder.addAction(0, context.getString(R.string.action_stop), stopPi)
+        val stopAction = NotificationCompat.Action.Builder(
+            0,
+            context.getString(R.string.action_stop),
+            stopPi
+        )
+            .setAuthenticationRequired(true)
+            .build()
+        builder.addAction(stopAction)
         return builder.build()
     }
 }
 
 /**
  * Coordinates background execution cleanly without 1s JobScheduler thrashing:
- * - API 34+: idempotent UIDT job (checks `getPendingJob(UIDT_JOB_ID)` first).
+ * - API 34+: keeps idempotent UIDT job active for user-active transfers (including over VPNs and
+ *   alongside WebUI). Checks `existing.requiredNetwork` so process restarts never thrash.
  * - API 31–33 (or active LAN WebUI): `DriftForegroundService` (`dataSync`).
  */
 object TransferCoordinator {
     const val UIDT_JOB_ID = 4201
-    @Volatile
-    private var lastWifiOnly: Boolean? = null
     @Volatile
     private var fgsStarted = false
 
@@ -136,32 +167,38 @@ object TransferCoordinator {
         context: Context,
         estimatedRemainingBytes: Long,
         wifiOnly: Boolean,
-        webUiRunning: Boolean
+        webUiRunning: Boolean,
+        hasUserActiveTransfers: Boolean = true
     ): Boolean {
         NotificationChannels.ensureCreated(context)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !webUiRunning) {
-            if (fgsStarted) {
+        var ok = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (hasUserActiveTransfers) {
+                val uidtOk = scheduleUidtIfNeeded(context, estimatedRemainingBytes, wifiOnly)
+                ok = ok && uidtOk
+            } else {
+                val js = context.getSystemService(JobScheduler::class.java)
+                js?.cancel(UIDT_JOB_ID)
+            }
+            if (webUiRunning) {
+                ok = ok && startFgsIfNeeded(context)
+            } else if (fgsStarted) {
                 runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
                 fgsStarted = false
             }
-            scheduleUidtIfNeeded(context, estimatedRemainingBytes, wifiOnly)
         } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val js = context.getSystemService(JobScheduler::class.java)
-                js?.cancel(UIDT_JOB_ID)
-                lastWifiOnly = null
-            }
-            if (!fgsStarted) {
-                val ok = runCatching {
-                    val intent = Intent(context, DriftForegroundService::class.java)
-                    context.startForegroundService(intent)
-                    fgsStarted = true
-                }.isSuccess
-                ok
-            } else {
-                true
-            }
+            ok = startFgsIfNeeded(context)
         }
+        return ok
+    }
+
+    private fun startFgsIfNeeded(context: Context): Boolean {
+        if (fgsStarted) return true
+        return runCatching {
+            val intent = Intent(context, DriftForegroundService::class.java)
+            context.startForegroundService(intent)
+            fgsStarted = true
+        }.isSuccess
     }
 
     fun markFgsStopped() {
@@ -172,7 +209,6 @@ object TransferCoordinator {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val js = context.getSystemService(JobScheduler::class.java)
             js?.cancel(UIDT_JOB_ID)
-            lastWifiOnly = null
         }
         if (fgsStarted) {
             runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
@@ -184,11 +220,18 @@ object TransferCoordinator {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
         val js = context.getSystemService(JobScheduler::class.java) ?: return false
         val existing = js.getPendingJob(UIDT_JOB_ID)
-        if (existing != null && lastWifiOnly == wifiOnly) {
-            return true // avoid 1s JobScheduler thrashing
+        if (existing != null) {
+            val existingReq = existing.requiredNetwork
+            val existingWifiOnly = existingReq?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+            val allowsVpn = existingReq != null && !existingReq.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            if (existingWifiOnly == wifiOnly && allowsVpn) {
+                return true // avoid 1s JobScheduler thrashing and post-restart reschedule failures
+            }
         }
         val netReq = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .apply {
                 if (wifiOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             }
@@ -203,8 +246,6 @@ object TransferCoordinator {
             .setEstimatedNetworkBytes(estDown, estDown / 4)
             .build()
         val scheduled = runCatching { js.schedule(jobInfo) }.getOrNull()
-        val ok = scheduled == JobScheduler.RESULT_SUCCESS
-        lastWifiOnly = if (ok) wifiOnly else null
-        return ok
+        return scheduled == JobScheduler.RESULT_SUCCESS
     }
 }

@@ -79,7 +79,7 @@ fun SpeedSparklineCard(
     }
     val vpnLabel = when {
         vpnBlocked -> "VPN Blocked"
-        vpnActive -> "VPN Protected"
+        vpnActive -> "VPN interface active"
         vpnOnlyMode -> "Waiting VPN"
         else -> "Direct"
     }

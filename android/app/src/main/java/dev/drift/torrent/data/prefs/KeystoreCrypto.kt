@@ -37,11 +37,14 @@ object KeystoreCrypto {
         return gen.generateKey()
     }
 
-    fun encryptResult(plaintext: String): Result<String> {
+    fun encryptResult(plaintext: String, aad: String = ""): Result<String> {
         if (plaintext.isEmpty()) return Result.success("")
         return runCatching {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            if (aad.isNotEmpty()) {
+                cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+            }
             val iv = cipher.iv
             val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
             val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
@@ -50,21 +53,27 @@ object KeystoreCrypto {
         }
     }
 
-    fun decryptResult(encoded: String): Result<String> {
+    fun decryptResult(encoded: String, aad: String = ""): Result<String> {
         if (encoded.isEmpty()) return Result.success("")
         if (!encoded.contains(':')) {
             return Result.failure(IllegalArgumentException("Malformed keystore ciphertext"))
         }
-        return runCatching {
+        val primary = runCatching {
             val (ivB64, ctB64) = encoded.split(':', limit = 2)
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
             val ct = Base64.decode(ctB64, Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (aad.isNotEmpty()) {
+                cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+            }
             String(cipher.doFinal(ct), Charsets.UTF_8)
         }
+        if (primary.isSuccess || aad.isEmpty()) return primary
+        // Legacy fallback for ciphertexts written before per-field AAD was introduced.
+        return decryptResult(encoded, aad = "")
     }
 
-    fun encrypt(plaintext: String): String = encryptResult(plaintext).getOrDefault("")
-    fun decrypt(encoded: String): String = decryptResult(encoded).getOrDefault("")
+    fun encrypt(plaintext: String, aad: String = ""): String = encryptResult(plaintext, aad).getOrDefault("")
+    fun decrypt(encoded: String, aad: String = ""): String = decryptResult(encoded, aad).getOrDefault("")
 }

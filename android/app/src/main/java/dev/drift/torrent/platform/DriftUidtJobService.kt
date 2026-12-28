@@ -16,19 +16,24 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android 14+ User-Initiated Data Transfer (UIDT) JobService.
- * Uses `JOB_END_NOTIFICATION_POLICY_REMOVE`, stays alive on `BLOCKED_BY_VPN` so the kill-switch
- * status notification renders cleanly, and holds WifiLock/WakeLock only while actively transferring.
+ * Uses `JOB_END_NOTIFICATION_POLICY_REMOVE`, stays alive on `BLOCKED_BY_VPN`, transient constraint
+ * pauses, and 0-peer seeding (user-intent keep-alive), guards JobService callbacks with an
+ * [AtomicBoolean], and synchronizes WifiLock/WakeLock access.
  */
 class DriftUidtJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobStopped = AtomicBoolean(false)
+    private val lockGuard = Any()
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
+        jobStopped.set(false)
         val app = application as DriftApplication
         app.engineRepo.ensureStarted()
         updateNotif(
@@ -46,15 +51,16 @@ class DriftUidtJobService : JobService() {
                 app.engineRepo.awaitReady()
                 app.engineRepo.refreshNowOnce()
                 var lastWakeRenewMs = 0L
-                while (isActive) {
+                while (isActive && !jobStopped.get()) {
                     val snap = app.engineRepo.snapshot.value
                     val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
                     val active = snap.torrents.filter { it.state.isActive }
+                    val userWanted = snap.torrents.any {
+                        it.state != TorrentStatus.PAUSED && it.state != TorrentStatus.ERROR
+                    }
                     if (active.isNotEmpty()) {
                         val nowMs = android.os.SystemClock.elapsedRealtime()
-                        if (wakeLock?.isHeld != true || wifiLock?.isHeld != true ||
-                            nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS
-                        ) {
+                        if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                             acquireLocks()
                             lastWakeRenewMs = nowMs
                         }
@@ -62,7 +68,7 @@ class DriftUidtJobService : JobService() {
                         releaseLocks()
                         lastWakeRenewMs = 0L
                     }
-                    if (active.isEmpty() && !vpnBlocked && !app.engineRepo.webUiStatus.value.running) {
+                    if (!userWanted && !vpnBlocked && !app.engineRepo.webUiStatus.value.running) {
                         completedNaturally = true
                         break
                     }
@@ -80,9 +86,14 @@ class DriftUidtJobService : JobService() {
                         val avgPct = if (active.isNotEmpty()) {
                             (active.map { it.progress }.average() * 100).toInt()
                         } else null
+                        val title = if (active.isNotEmpty()) {
+                            "${active.size} active transfer${if (active.size == 1) "" else "s"}"
+                        } else {
+                            "Waiting to resume transfers"
+                        }
                         updateNotif(
                             params,
-                            "${active.size} active transfer${if (active.size == 1) "" else "s"}",
+                            title,
                             "↓ $dl · ↑ $ul",
                             avgPct,
                             pauseAction = true
@@ -92,8 +103,8 @@ class DriftUidtJobService : JobService() {
                 }
             } finally {
                 releaseLocks()
-                if (completedNaturally || isActive) {
-                    jobFinished(params, false)
+                if (completedNaturally && !jobStopped.getAndSet(true)) {
+                    runCatching { jobFinished(params, false) }
                 }
             }
         }
@@ -107,20 +118,27 @@ class DriftUidtJobService : JobService() {
         progress: Int?,
         pauseAction: Boolean
     ) {
+        if (jobStopped.get()) return
         val notif = NotificationChannels.buildTransferNotification(
             this, title, subtitle, progress, pauseAction
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            setNotification(
-                params,
-                NotificationChannels.UIDT_NOTIFICATION_ID,
-                notif,
-                JOB_END_NOTIFICATION_POLICY_REMOVE
-            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !jobStopped.get()) {
+            runCatching {
+                setNotification(
+                    params,
+                    NotificationChannels.UIDT_NOTIFICATION_ID,
+                    notif,
+                    JOB_END_NOTIFICATION_POLICY_REMOVE
+                )
+            }
         }
     }
 
-    private fun acquireLocks() {
+    private fun locksHeld(): Boolean = synchronized(lockGuard) {
+        wakeLock?.isHeld == true && wifiLock?.isHeld == true
+    }
+
+    private fun acquireLocks() = synchronized(lockGuard) {
         runCatching {
             val pm = getSystemService(PowerManager::class.java)
             if (wakeLock == null) {
@@ -145,12 +163,13 @@ class DriftUidtJobService : JobService() {
         }
     }
 
-    private fun releaseLocks() {
+    private fun releaseLocks() = synchronized(lockGuard) {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
+        jobStopped.set(true)
         monitorJob?.cancel()
         releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -165,6 +184,7 @@ class DriftUidtJobService : JobService() {
     }
 
     override fun onDestroy() {
+        jobStopped.set(true)
         monitorJob?.cancel()
         releaseLocks()
         scope.cancel()

@@ -377,14 +377,24 @@ class NativeEngineClient(
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class DeferredEngineClient(
-    private val deferred: CompletableDeferred<EngineClient>,
+    private val deferredProvider: () -> CompletableDeferred<EngineClient>,
     private val onEnsureStarted: () -> Unit = {}
 ) : EngineClient {
-    private fun readyOrNull(): EngineClient? =
-        if (deferred.isCompleted) runCatching { deferred.getCompleted() }.getOrNull() else null
+    constructor(
+        deferred: CompletableDeferred<EngineClient>,
+        onEnsureStarted: () -> Unit = {}
+    ) : this(deferredProvider = { deferred }, onEnsureStarted = onEnsureStarted)
+
+    private fun readyOrNull(): EngineClient? {
+        val deferred = deferredProvider()
+        return if (deferred.isCompleted && deferred.getCompletionExceptionOrNull() == null) {
+            runCatching { deferred.getCompleted() }.getOrNull()
+        } else null
+    }
 
     private fun awaitReady(): EngineClient {
         onEnsureStarted()
+        val deferred = deferredProvider()
         if (deferred.isCompleted) {
             deferred.getCompletionExceptionOrNull()?.let { throw it }
             return deferred.getCompleted()
@@ -534,7 +544,7 @@ private fun TorrentDetailFfi.toUi() = TorrentDetailUi(
     superSeeding = superSeeding,
     pieceLength = pieceLength.toLong(),
     pieceCount = pieceCount.toInt(),
-    pieceStates = pieceStates.toList(),
+    pieceStates = PieceStates(pieceStates),
     downloadHistory = downloadHistory.map { it.toLong() },
     uploadHistory = uploadHistory.map { it.toLong() },
     files = files.map { it.toUi() },

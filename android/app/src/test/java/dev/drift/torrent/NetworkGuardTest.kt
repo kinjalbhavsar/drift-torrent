@@ -23,5 +23,8 @@ class NetworkGuardTest {
 
         val chargingLow = meteredLow.copy(isCharging = true, isUnmetered = true)
         assertFalse(NetworkGuard.evaluatePowerBlocked(wifiOnly = true, chargingOnly = true, pauseOnLowBattery = true, net = chargingLow))
+
+        val batteryLessTv = NetworkState(isConnected = true, isUnmetered = true, isCharging = false, batteryPercent = 0, hasBattery = false)
+        assertFalse(NetworkGuard.evaluatePowerBlocked(wifiOnly = true, chargingOnly = true, pauseOnLowBattery = true, net = batteryLessTv))
     }
 }

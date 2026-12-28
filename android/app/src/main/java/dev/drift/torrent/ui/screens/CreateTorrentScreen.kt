@@ -96,8 +96,10 @@ fun CreateTorrentScreen(
     var isPrivate by remember { mutableStateOf(false) }
     var startSeeding by remember { mutableStateOf(false) }
     var version by remember { mutableStateOf(TorrentVersionModel.HYBRID) }
+    var createdVersion by remember { mutableStateOf<TorrentVersionModel?>(null) }
     var pieceSize by remember { mutableLongStateOf(0L) }
     var busy by remember { mutableStateOf(false) }
+    var hashingInFlight by remember { mutableStateOf(false) }
     var busyStatus by remember { mutableStateOf("Hashing pieces…") }
     var errorText by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<CreateTorrentResultUi?>(null) }
@@ -137,7 +139,8 @@ fun CreateTorrentScreen(
         val cacheTarget = File(context.cacheDir, "create_src")
         onDispose {
             val changingConfig = (context as? android.app.Activity)?.isChangingConfigurations == true
-            if (!changingConfig) {
+            // Do not delete staged source files while Rust piece hashing is actively reading them.
+            if (!changingConfig && !hashingInFlight) {
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     runCatching { cacheTarget.deleteRecursively() }
                 }
@@ -154,6 +157,7 @@ fun CreateTorrentScreen(
     val pickSourceFile = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             busy = true
@@ -194,6 +198,7 @@ fun CreateTorrentScreen(
     val pickSourceFolder = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
+        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
         if (treeUri == null) return@rememberLauncherForActivityResult
         scope.launch {
             busy = true
@@ -279,8 +284,20 @@ fun CreateTorrentScreen(
             }
             OutlinedTextField(
                 value = sourcePath,
-                onValueChange = { sourcePath = it; sourceLabel = ""; tempCacheRoot = null },
-                label = { Text("Source file or folder path") },
+                onValueChange = {
+                    if (dev.drift.torrent.BuildConfig.IS_FOSS) {
+                        sourcePath = it
+                        sourceLabel = ""
+                        tempCacheRoot = null
+                    }
+                },
+                readOnly = !dev.drift.torrent.BuildConfig.IS_FOSS,
+                label = {
+                    Text(
+                        if (dev.drift.torrent.BuildConfig.IS_FOSS) "Source file or folder path"
+                        else "Selected source (use Pick File or Pick Folder below)"
+                    )
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -291,6 +308,7 @@ fun CreateTorrentScreen(
                         runCatching {
                             pickSourceFile.launch(arrayOf("*/*"))
                         }.onFailure {
+                            (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
                             viewModel.notifyMessage(noPickerMsg)
                         }
                     },
@@ -307,6 +325,7 @@ fun CreateTorrentScreen(
                         runCatching {
                             pickSourceFolder.launch(null)
                         }.onFailure {
+                            (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
                             viewModel.notifyMessage(noPickerMsg)
                         }
                     },
@@ -392,76 +411,100 @@ fun CreateTorrentScreen(
             Button(
                 enabled = !busy && sourcePath.isNotBlank(),
                 onClick = {
+                    val srcTrimmed = sourcePath.trim()
+                    if (StorageHelper.isInternalAppPrivatePath(context, srcTrimmed)) {
+                        errorText = "Cannot create a torrent from internal app-private files"
+                        return@Button
+                    }
                     busy = true
+                    hashingInFlight = true
                     busyStatus = "Hashing pieces…"
                     errorText = null
+                    val selectedVersion = version
+                    val activeCacheRoot = tempCacheRoot
                     scope.launch {
-                        val outDir = StorageHelper.defaultDownloadDir(context)
-                        val srcFile = File(sourcePath.trim())
-                        val rawBase = nameOverride.ifBlank { srcFile.name.ifBlank { "torrent" } }
-                        val baseName = rawBase
-                            .replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                            .replace("..", "_")
-                            .trim { it == '.' || it.isWhitespace() }
-                            .ifBlank { "torrent" }
-                        val effectiveNameOverride = if (nameOverride.isNotBlank()) baseName else null
-                        val outFile = File(outDir, "$baseName.torrent")
-                        if (!StorageHelper.isWithinDir(outDir, outFile)) {
-                            errorText = "Invalid torrent name"
-                            busy = false
-                            return@launch
-                        }
-                        val trackers = trackersText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                        viewModel.createTorrent(
-                            sourcePath = srcFile.absolutePath,
-                            outputPath = outFile.absolutePath,
-                            pieceLength = pieceSize,
-                            trackers = trackers,
-                            comment = comment.ifBlank { null },
-                            isPrivate = isPrivate,
-                            nameOverride = effectiveNameOverride,
-                            version = version
-                        ).onSuccess { res ->
-                            result = res
-                            val postResult = runCatching {
-                                withContext(Dispatchers.IO) {
-                                    StorageHelper.exportToPublicDownloads(context, outFile)
-                                    if (startSeeding) {
-                                        val torrentBytes = outFile.readBytes()
-                                        val expectedName = effectiveNameOverride ?: srcFile.name
-                                        val saveRoot = if (tempCacheRoot != null || expectedName != srcFile.name) {
-                                            val dst = File(outDir, expectedName)
-                                            if (!StorageHelper.isWithinDir(outDir, dst)) {
-                                                error("Unsafe destination path for seeding")
+                        try {
+                            val outDir = StorageHelper.defaultDownloadDir(context)
+                            val srcFile = File(srcTrimmed)
+                            val rawBase = nameOverride.ifBlank { srcFile.name.ifBlank { "torrent" } }
+                            val baseName = rawBase
+                                .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                                .replace("..", "_")
+                                .trim { it == '.' || it.isWhitespace() }
+                                .ifBlank { "torrent" }
+                            val effectiveNameOverride = if (nameOverride.isNotBlank()) baseName else null
+                            var outFile = File(outDir, "$baseName.torrent")
+                            var suffix = 1
+                            while (outFile.exists() && suffix <= 999) {
+                                outFile = File(outDir, "$baseName ($suffix).torrent")
+                                suffix++
+                            }
+                            if (!StorageHelper.isWithinDir(outDir, outFile)) {
+                                errorText = "Invalid torrent name"
+                                return@launch
+                            }
+                            val trackers = trackersText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                            viewModel.createTorrent(
+                                sourcePath = srcFile.absolutePath,
+                                outputPath = outFile.absolutePath,
+                                pieceLength = pieceSize,
+                                trackers = trackers,
+                                comment = comment.ifBlank { null },
+                                isPrivate = isPrivate,
+                                nameOverride = effectiveNameOverride,
+                                version = selectedVersion
+                            ).onSuccess { res ->
+                                result = res
+                                createdVersion = selectedVersion
+                                val postResult = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        StorageHelper.exportToPublicDownloads(context, outFile)
+                                        if (startSeeding) {
+                                            val torrentBytes = outFile.readBytes()
+                                            val expectedName = effectiveNameOverride ?: srcFile.name
+                                            val saveRoot = if (activeCacheRoot != null || expectedName != srcFile.name) {
+                                                val dst = File(outDir, expectedName)
+                                                if (!StorageHelper.isWithinDir(outDir, dst)) {
+                                                    error("Unsafe destination path for seeding")
+                                                }
+                                                if (dst.exists()) {
+                                                    error("Destination '${dst.name}' already exists; refusing to overwrite")
+                                                }
+                                                val free = StorageHelper.availableBytes(outDir.absolutePath)
+                                                if (free in 0L until (res.totalBytes + 16L * 1024L * 1024L)) {
+                                                    error("Not enough free space to copy source for seeding")
+                                                }
+                                                if (srcFile.isDirectory) srcFile.copyRecursively(dst, overwrite = false)
+                                                else srcFile.copyTo(dst, overwrite = false)
+                                                outDir.absolutePath
+                                            } else {
+                                                srcFile.parentFile?.absolutePath ?: outDir.absolutePath
                                             }
-                                            if (srcFile.isDirectory) srcFile.copyRecursively(dst, overwrite = true)
-                                            else srcFile.copyTo(dst, overwrite = true)
-                                            outDir.absolutePath
-                                        } else {
-                                            srcFile.parentFile?.absolutePath ?: outDir.absolutePath
+                                            viewModel.addTorrentBytes(
+                                                bytes = torrentBytes,
+                                                saveDir = saveRoot,
+                                                priorities = null,
+                                                sequential = false,
+                                                startNow = true,
+                                                recheckAfterAdd = true
+                                            )
                                         }
-                                        viewModel.addTorrentBytes(
-                                            bytes = torrentBytes,
-                                            saveDir = saveRoot,
-                                            priorities = null,
-                                            sequential = false,
-                                            startNow = true,
-                                            recheckAfterAdd = true
-                                        )
+                                        activeCacheRoot?.deleteRecursively()
                                     }
-                                    tempCacheRoot?.deleteRecursively()
                                 }
+                                if (postResult.isSuccess) {
+                                    tempCacheRoot = null
+                                    viewModel.notifyMessage("Created ${outFile.name}")
+                                } else {
+                                    errorText = "Created .torrent, but post-processing failed: ${postResult.exceptionOrNull()?.message}"
+                                }
+                            }.onFailure {
+                                errorText = it.message ?: "Failed to create torrent"
                             }
-                            if (postResult.isSuccess) {
-                                tempCacheRoot = null
-                                viewModel.notifyMessage("Created ${outFile.name}")
-                            } else {
-                                errorText = "Created .torrent, but post-processing failed: ${postResult.exceptionOrNull()?.message}"
-                            }
-                        }.onFailure {
-                            errorText = it.message ?: "Failed to create torrent"
+                        } finally {
+                            hashingInFlight = false
+                            busy = false
                         }
-                        busy = false
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -480,7 +523,7 @@ fun CreateTorrentScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Torrent Created (${version.label})", style = MaterialTheme.typography.titleMedium)
+                        Text("Torrent Created (${(createdVersion ?: version).label})", style = MaterialTheme.typography.titleMedium)
                         SelectionContainer {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("Hash: ${res.infoHash}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
@@ -506,6 +549,10 @@ fun CreateTorrentScreen(
                                         runCatching {
                                             val uri = withContext(Dispatchers.IO) {
                                                 val shareDir = StorageHelper.shareCacheDir(context)
+                                                // Clean stale shared .torrent files before staging the new one.
+                                                shareDir.listFiles()?.forEach { old ->
+                                                    if (old.isFile) runCatching { old.delete() }
+                                                }
                                                 val src = File(res.outputPath)
                                                 val shareFile = File(shareDir, src.name)
                                                 if (src.absolutePath != shareFile.absolutePath) {

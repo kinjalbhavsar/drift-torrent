@@ -26,38 +26,51 @@ object RssParser {
         val trimmed = pattern.trim()
         if (trimmed.isEmpty()) return null
         if (trimmed.length > MAX_REGEX_LEN) return "Exceeds $MAX_REGEX_LEN characters"
-        if (Regex("""\\[1-9]""").containsMatchIn(trimmed)) {
+        if (Regex("""\\[1-9]|\\k<""").containsMatchIn(trimmed)) {
             return "Backreferences not allowed"
+        }
+        if (Regex("""\(\?(=|!|<=|<!|>|\()""").containsMatchIn(trimmed)) {
+            return "Lookarounds and atomic groups not allowed"
         }
         if (trimmed.count { it == '|' } > 10) {
             return "Too many '|' alternations (max 10)"
         }
         val stack = ArrayDeque<GroupState>()
         var inCharClass = false
+        var prevAtomUnbounded = false
+        var currentAtomCanQuantify = false
+        var branchUnboundedCount = 0
         var i = 0
         while (i < trimmed.length) {
             val c = trimmed[i]
             if (c == '\\') {
+                if (currentAtomCanQuantify) prevAtomUnbounded = false
+                currentAtomCanQuantify = true
                 i += 2
                 continue
             }
             if (inCharClass) {
-                if (c == ']') inCharClass = false
+                if (c == ']') {
+                    inCharClass = false
+                    currentAtomCanQuantify = true
+                }
                 i++
                 continue
             }
             when (c) {
-                '[' -> inCharClass = true
+                '[' -> {
+                    if (currentAtomCanQuantify) prevAtomUnbounded = false
+                    inCharClass = true
+                    currentAtomCanQuantify = false
+                }
                 '(' -> {
+                    if (currentAtomCanQuantify) prevAtomUnbounded = false
                     stack.addLast(GroupState())
+                    currentAtomCanQuantify = false
                     if (i + 1 < trimmed.length && trimmed[i + 1] == '?') {
                         i += 2
-                        if (i < trimmed.length && (trimmed[i] == ':' || trimmed[i] == '=' || trimmed[i] == '!')) {
+                        if (i < trimmed.length && trimmed[i] == ':') {
                             i++
-                            continue
-                        }
-                        if (i + 1 < trimmed.length && trimmed[i] == '<' && (trimmed[i + 1] == '=' || trimmed[i + 1] == '!')) {
-                            i += 2
                             continue
                         }
                         continue
@@ -75,10 +88,58 @@ object RssParser {
                             parent.hasQuantifier = parent.hasQuantifier || group.hasQuantifier || groupQuantified
                             parent.hasAlternation = parent.hasAlternation || group.hasAlternation
                         }
+                        prevAtomUnbounded = next == '*' || next == '+' || next == '{'
+                        currentAtomCanQuantify = !groupQuantified
                     }
                 }
-                '|' -> stack.lastOrNull()?.hasAlternation = true
-                '*', '+', '?', '{' -> stack.lastOrNull()?.hasQuantifier = true
+                '|' -> {
+                    stack.lastOrNull()?.hasAlternation = true
+                    prevAtomUnbounded = false
+                    currentAtomCanQuantify = false
+                    branchUnboundedCount = 0
+                }
+                '*', '+' -> {
+                    if (prevAtomUnbounded) {
+                        return "Adjacent unbounded quantifiers not allowed"
+                    }
+                    branchUnboundedCount++
+                    if (branchUnboundedCount > 3) {
+                        return "Too many unbounded quantifiers in one branch (max 3)"
+                    }
+                    prevAtomUnbounded = true
+                    currentAtomCanQuantify = false
+                    stack.lastOrNull()?.hasQuantifier = true
+                }
+                '?' -> {
+                    currentAtomCanQuantify = false
+                    stack.lastOrNull()?.hasQuantifier = true
+                }
+                '{' -> {
+                    val close = trimmed.indexOf('}', i + 1)
+                    if (close > i) {
+                        val body = trimmed.substring(i + 1, close)
+                        val isUnbounded = body.contains(',') && (body.endsWith(',') || body.substringAfter(',').trim().isEmpty())
+                        if (isUnbounded) {
+                            if (prevAtomUnbounded) {
+                                return "Adjacent unbounded quantifiers not allowed"
+                            }
+                            branchUnboundedCount++
+                            if (branchUnboundedCount > 3) {
+                                return "Too many unbounded quantifiers in one branch (max 3)"
+                            }
+                            prevAtomUnbounded = true
+                        } else {
+                            prevAtomUnbounded = false
+                        }
+                        currentAtomCanQuantify = false
+                        stack.lastOrNull()?.hasQuantifier = true
+                        i = close
+                    }
+                }
+                else -> {
+                    if (currentAtomCanQuantify) prevAtomUnbounded = false
+                    currentAtomCanQuantify = true
+                }
             }
             i++
         }
@@ -122,7 +183,8 @@ object RssParser {
     }
 
     fun parse(xml: String): List<ParsedRssEntry> {
-        if (xml.contains("<!DOCTYPE", ignoreCase = true)) {
+        val withoutCdata = xml.replace(Regex("""<!\[CDATA\[.*?]]>""", RegexOption.DOT_MATCHES_ALL), "")
+        if (withoutCdata.contains("<!DOCTYPE", ignoreCase = true)) {
             throw IllegalArgumentException("XML DOCTYPE is not allowed")
         }
         val entries = mutableListOf<ParsedRssEntry>()

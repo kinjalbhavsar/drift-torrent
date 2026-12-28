@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.drift.torrent.engine.PieceStates
 import kotlin.math.ceil
 import kotlin.math.min
 
@@ -36,7 +37,7 @@ import kotlin.math.min
  */
 @Composable
 fun PieceMapVisualizer(
-    pieceStates: List<Byte>,
+    pieceStates: PieceStates,
     modifier: Modifier = Modifier,
     height: Dp = 64.dp,
     showLegend: Boolean = true
@@ -57,7 +58,7 @@ fun PieceMapVisualizer(
             var activeTotal = 0
             var missingTotal = 0
             var skippedTotal = 0
-            for (b in pieceStates) {
+            for (b in pieceStates.bytes) {
                 when (b.toInt()) {
                     2 -> verifiedTotal++
                     1 -> activeTotal++

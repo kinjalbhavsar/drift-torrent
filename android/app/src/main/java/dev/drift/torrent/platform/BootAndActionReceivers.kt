@@ -8,11 +8,10 @@ import android.content.pm.PackageManager
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import android.os.Handler
+import android.os.Looper
 import dev.drift.torrent.DriftApplication
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Restarts Drift transfers cleanly after reboot when `startOnBoot` is enabled.
@@ -50,34 +49,42 @@ class BootReceiver : BroadcastReceiver() {
 
 /**
  * Handles ongoing transfer notification button actions safely for both UIDT and FGS modes.
+ * Uses an independent main-thread timeout so blocking FFI calls can never cause a broadcast ANR.
  */
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val app = context.applicationContext as? DriftApplication ?: return
         val action = intent?.action ?: return
         val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
+        val finished = AtomicBoolean(false)
+        val finishOnce = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                runCatching { pending.finish() }
+            }
+        }
+        val handler = Handler(Looper.getMainLooper())
+        handler.postDelayed(finishOnce, 8_000L)
+        app.engineRepo.backgroundScopeLaunch {
             try {
-                withTimeoutOrNull(8_000L) {
-                    when (action) {
-                        ACTION_PAUSE_ALL -> if (app.engineRepo.isStarted()) {
+                when (action) {
+                    ACTION_PAUSE_ALL -> if (app.engineRepo.isStarted()) {
+                        app.engineRepo.pauseAllFast()
+                    }
+                    ACTION_RESUME_ALL -> {
+                        app.engineRepo.ensureStarted()
+                        app.engineRepo.resumeAll()
+                    }
+                    ACTION_STOP -> {
+                        if (app.engineRepo.isStarted()) {
                             app.engineRepo.pauseAllFast()
+                            app.engineRepo.stopWebUiIfRunning()
                         }
-                        ACTION_RESUME_ALL -> {
-                            app.engineRepo.ensureStarted()
-                            app.engineRepo.resumeAll()
-                        }
-                        ACTION_STOP -> {
-                            if (app.engineRepo.isStarted()) {
-                                app.engineRepo.pauseAllFast()
-                                app.engineRepo.stopWebUiIfRunning()
-                            }
-                            TransferCoordinator.stopBackgroundIfIdle(context)
-                        }
+                        TransferCoordinator.stopBackgroundIfIdle(context)
                     }
                 }
             } finally {
-                pending.finish()
+                handler.removeCallbacks(finishOnce)
+                finishOnce.run()
             }
         }
     }

@@ -252,6 +252,7 @@ fun AddTorrentSheet(
                                 runCatching {
                                     openTorrentLauncher.launch(arrayOf("application/x-bittorrent", "*/*"))
                                 }.onFailure {
+                                    (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                                     viewModel.notifyMessage(noPickerMsg)
                                 }
                             },
@@ -309,6 +310,7 @@ fun AddTorrentSheet(
                                 runCatching {
                                     openTorrentLauncher.launch(arrayOf("application/x-bittorrent", "*/*"))
                                 }.onFailure {
+                                    (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                                     viewModel.notifyMessage(noPickerMsg)
                                 }
                             },
@@ -363,7 +365,9 @@ fun AddTorrentSheet(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                if (!directPlayRam) {
+                val isMagnetInput = torrentBytes == null && magnetOrUrlInput.trim().startsWith("magnet:", ignoreCase = true)
+                val effectiveDirectPlay = directPlayRam && isMagnetInput
+                if (!effectiveDirectPlay) {
                     OutlinedTextField(
                         value = saveDir,
                         onValueChange = { if (BuildConfig.IS_FOSS) saveDir = it },
@@ -398,20 +402,20 @@ fun AddTorrentSheet(
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Sequential download (streaming ready)", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = sequential || directPlayRam, onCheckedChange = { sequential = it }, enabled = !directPlayRam)
+                    Switch(checked = sequential || effectiveDirectPlay, onCheckedChange = { sequential = it }, enabled = !effectiveDirectPlay)
                 }
-                if (torrentBytes == null) {
+                if (isMagnetInput) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Direct Play in RAM (${state.settings.directPlayRamMb} MB)", style = MaterialTheme.typography.bodyMedium)
-                            Text("Stream without writing torrent payload to disk", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Stream magnet payload without writing to disk", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = directPlayRam, onCheckedChange = { directPlayRam = it })
                     }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Start immediately", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = startImmediately || directPlayRam, onCheckedChange = { startImmediately = it }, enabled = !directPlayRam)
+                    Switch(checked = startImmediately || effectiveDirectPlay, onCheckedChange = { startImmediately = it }, enabled = !effectiveDirectPlay)
                 }
                 Spacer(Modifier.height(12.dp))
             }

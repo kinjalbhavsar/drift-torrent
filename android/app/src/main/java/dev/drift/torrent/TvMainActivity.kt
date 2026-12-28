@@ -49,12 +49,16 @@ class TvMainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (app.shouldApplySecureScreenSync()) {
+            applySecureFlag(true)
+        }
         app.engineRepo.ensureStarted()
 
         lifecycleScope.launch {
             val s = app.settingsRepo.settings.first()
             applyLocale(s.appLanguageTag)
-            applySecureFlag(s.secureScreen)
+            app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+            applySecureFlag(s.secureScreen || s.biometricLock)
             if (s.biometricLock && !app.isUnlocked.value) {
                 lockedState = true
                 lockStateLoaded = true
@@ -71,7 +75,10 @@ class TvMainActivity : AppCompatActivity() {
             }
         }
         lifecycleScope.launch {
-            app.settingsRepo.settings.collect { s -> applySecureFlag(s.secureScreen) }
+            app.settingsRepo.settings.collect { s ->
+                app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+                applySecureFlag(s.secureScreen || s.biometricLock)
+            }
         }
 
         setContent {
@@ -115,6 +122,18 @@ class TvMainActivity : AppCompatActivity() {
         if (lockStateLoaded && lockedState) {
             promptUnlock()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.clearRelockSuppression()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations && app.isBiometricLockEnabledSync()) {
+            app.onActivityStoppedNonConfig()
+        }
+        super.onStop()
     }
 
     private fun applyLocale(tag: String) {

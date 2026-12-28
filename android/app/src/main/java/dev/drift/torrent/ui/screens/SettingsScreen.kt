@@ -287,6 +287,7 @@ fun SettingsScreen(
                     runCatching {
                         blocklistPicker.launch(arrayOf("text/plain", "application/gzip", "*/*"))
                     }.onFailure {
+                        (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                         viewModel.notifyMessage(noPickerMsg)
                     }
                 },
@@ -304,21 +305,17 @@ fun SettingsScreen(
         }
 
         SettingsSection("Proxy (SOCKS5 / HTTP)", initiallyExpanded = false) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ProxyOption.entries.forEach { kind ->
-                    FilterChip(
-                        selected = s.proxyKind == kind,
-                        onClick = { viewModel.updateSettings { it.copy(proxyKind = kind) } },
-                        label = { Text(if (kind == ProxyOption.HTTP_CONNECT) "HTTP" else kind.name.lowercase().replaceFirstChar { it.uppercase() }) }
-                    )
-                }
-            }
-            if (s.proxyKind != ProxyOption.NONE) {
-                EditSummaryRow(
-                    title = "Proxy endpoint & credentials",
-                    summary = if (s.proxyHost.isBlank()) "Not configured — tap to set host & port" else "${s.proxyHost}:${s.proxyPort}${if (s.proxyUsername.isNotBlank()) " (${s.proxyUsername})" else ""}",
-                    onClick = { showProxyDialog = true }
-                )
+            val proxyActive = s.proxyKind != ProxyOption.NONE
+            EditSummaryRow(
+                title = "Proxy mode & endpoint",
+                summary = when {
+                    !proxyActive -> "Disabled — tap to configure SOCKS5 or HTTP"
+                    s.proxyHost.isBlank() -> "${s.proxyKind.name} (host missing — blocking direct traffic if kill switch on)"
+                    else -> "${s.proxyKind.name} · ${s.proxyHost}:${s.proxyPort}${if (s.proxyUsername.isNotBlank()) " (${s.proxyUsername})" else ""}"
+                },
+                onClick = { showProxyDialog = true }
+            )
+            if (proxyActive) {
                 SwitchRow("Tunnel peer connections", "Route TCP peers via proxy", s.proxyPeers) { v -> viewModel.updateSettings { it.copy(proxyPeers = v) } }
                 SwitchRow("Tunnel trackers & HTTP", "Route announces and URL fetches via proxy", s.proxyTrackers) { v -> viewModel.updateSettings { it.copy(proxyTrackers = v) } }
                 SwitchRow("Proxy hostnames (remote DNS)", "Prevent local DNS leaks on proxy connections", s.proxyHostnames) { v -> viewModel.updateSettings { it.copy(proxyHostnames = v) } }
@@ -351,6 +348,7 @@ fun SettingsScreen(
                         runCatching {
                             safExportPicker.launch(null)
                         }.onFailure {
+                            (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                             viewModel.notifyMessage(noPickerMsg)
                         }
                     },
@@ -365,7 +363,6 @@ fun SettingsScreen(
                 OutlinedButton(
                     onClick = {
                         runCatching {
-                            (context.applicationContext as? DriftApplication)?.suppressRelockForExternalPicker()
                             val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                                 data = Uri.parse("package:${context.packageName}")
                             }
@@ -429,7 +426,7 @@ fun SettingsScreen(
             SwitchRow("Charging only", "Run transfers only while connected to power", s.chargingOnly) { v -> viewModel.updateSettings { it.copy(chargingOnly = v) } }
             SwitchRow("Pause on low battery", "Pause below 15% when not charging", s.pauseOnLowBattery) { v -> viewModel.updateSettings { it.copy(pauseOnLowBattery = v) } }
             SwitchRow("Start on boot", "Resume background engine after device reboot", s.startOnBoot) { v -> viewModel.updateSettings { it.copy(startOnBoot = v) } }
-            SwitchRow("Auto-shutdown when done", "Stop foreground service once all active downloads finish", s.autoShutdownWhenDone) { v -> viewModel.updateSettings { it.copy(autoShutdownWhenDone = v) } }
+            SwitchRow("Auto-shutdown when done", "Pause transfers once all active downloads finish", s.autoShutdownWhenDone) { v -> viewModel.updateSettings { it.copy(autoShutdownWhenDone = v) } }
             HorizontalDivider()
             EditSummaryRow(
                 title = "Default seeding rules",
@@ -440,7 +437,7 @@ fun SettingsScreen(
 
         SettingsSection("Encrypted Backup & Restore", initiallyExpanded = false) {
             Text(
-                "Exports settings, magnets, tags, RSS feeds, watched folders, and indexers encrypted with PBKDF2-HMAC-SHA256 + AES-256-GCM.",
+                "Exports settings, magnets, tags, RSS feeds, watched folders, search indexers, and remote server profiles (including decrypted credentials and API keys inside the encrypted payload) using PBKDF2-HMAC-SHA256 + AES-256-GCM.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -451,6 +448,7 @@ fun SettingsScreen(
                         runCatching {
                             createBackupLauncher.launch("drift-backup.drfb")
                         }.onFailure {
+                            (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                             viewModel.notifyMessage(noPickerMsg)
                         }
                     },
@@ -466,6 +464,7 @@ fun SettingsScreen(
                         runCatching {
                             openBackupLauncher.launch(arrayOf("*/*"))
                         }.onFailure {
+                            (context.applicationContext as? DriftApplication)?.clearRelockSuppression()
                             viewModel.notifyMessage(noPickerMsg)
                         }
                     },
@@ -530,51 +529,109 @@ fun SettingsScreen(
     }
 
     if (showProxyDialog) {
+        var kind by remember(s.proxyKind) { mutableStateOf(s.proxyKind) }
         var host by remember(s.proxyHost) { mutableStateOf(s.proxyHost) }
         var port by remember(s.proxyPort) { mutableStateOf(s.proxyPort.toString()) }
         var user by remember(s.proxyUsername) { mutableStateOf(s.proxyUsername) }
-        var pass by remember(s.proxyPassword) { mutableStateOf(s.proxyPassword) }
+        // Write-only password field: never pre-populate or reveal an existing saved password.
+        var newPass by remember { mutableStateOf("") }
+        var clearSavedPass by remember { mutableStateOf(false) }
         var showPass by remember { mutableStateOf(false) }
+        val hostMissingError = kind != ProxyOption.NONE && host.trim().isEmpty()
         AlertDialog(
             onDismissRequest = { showProxyDialog = false },
-            title = { Text("Proxy Endpoint") },
+            title = { Text("Proxy Configuration") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host") }, singleLine = true)
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter { c -> c.isDigit() } },
-                        label = { Text("Port") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true
-                    )
-                    OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username (optional)") }, singleLine = true)
-                    OutlinedTextField(
-                        value = pass,
-                        onValueChange = { pass = it },
-                        label = { Text("Password (optional)") },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showPass = !showPass }) {
-                                Icon(if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Toggle password visibility")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ProxyOption.entries.forEach { opt ->
+                            FilterChip(
+                                selected = kind == opt,
+                                onClick = { kind = opt },
+                                label = { Text(if (opt == ProxyOption.HTTP_CONNECT) "HTTP" else opt.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                            )
+                        }
+                    }
+                    if (kind != ProxyOption.NONE) {
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it },
+                            label = { Text("Host") },
+                            isError = hostMissingError,
+                            supportingText = if (hostMissingError) ({ Text("Required when proxy is enabled") }) else null,
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = port,
+                            onValueChange = { port = it.filter { c -> c.isDigit() } },
+                            label = { Text("Port") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true
+                        )
+                        OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username (optional)") }, singleLine = true)
+                        OutlinedTextField(
+                            value = newPass,
+                            onValueChange = {
+                                newPass = it
+                                if (it.isNotEmpty()) clearSavedPass = false
+                            },
+                            label = {
+                                Text(
+                                    when {
+                                        s.proxyPasswordDecryptFailed -> "New password (saved key unreadable)"
+                                        s.hasSavedProxyPassword && !clearSavedPass -> "New password (blank keeps saved)"
+                                        else -> "Password (optional)"
+                                    }
+                                )
+                            },
+                            visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showPass = !showPass }) {
+                                    Icon(if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Toggle password visibility")
+                                }
+                            },
+                            singleLine = true
+                        )
+                        if (s.hasSavedProxyPassword && !clearSavedPass) {
+                            TextButton(onClick = { clearSavedPass = true; newPass = "" }) {
+                                Text("Clear saved password")
                             }
-                        },
-                        singleLine = true
-                    )
+                        }
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    viewModel.updateSettingsWithMessage("Proxy settings saved (Keystore-encrypted)") {
-                        it.copy(
-                            proxyHost = host.trim(),
-                            proxyPort = (port.toIntOrNull() ?: 1080).coerceIn(1, 65535),
-                            proxyUsername = user.trim(),
-                            proxyPassword = pass
-                        )
+                Button(
+                    enabled = !hostMissingError,
+                    onClick = {
+                        viewModel.updateSettingsWithMessage(
+                            if (kind == ProxyOption.NONE) "Proxy disabled" else "Proxy settings saved (Keystore-encrypted)"
+                        ) { cur ->
+                            val cleanHost = host.trim()
+                            val cleanPort = (port.toIntOrNull() ?: 1080).coerceIn(1, 65535)
+                            val updatedPassword = when {
+                                kind == ProxyOption.NONE || clearSavedPass -> ""
+                                newPass.isNotEmpty() -> newPass
+                                else -> cur.proxyPassword
+                            }
+                            val keepSaved = when {
+                                kind == ProxyOption.NONE || clearSavedPass -> false
+                                newPass.isNotEmpty() -> true
+                                else -> cur.hasSavedProxyPassword
+                            }
+                            cur.copy(
+                                proxyKind = kind,
+                                proxyHost = if (kind == ProxyOption.NONE) "" else cleanHost,
+                                proxyPort = cleanPort,
+                                proxyUsername = if (kind == ProxyOption.NONE) "" else user.trim(),
+                                proxyPassword = updatedPassword,
+                                hasSavedProxyPassword = keepSaved,
+                                proxyPasswordDecryptFailed = if (kind == ProxyOption.NONE || clearSavedPass || newPass.isNotEmpty()) false else cur.proxyPasswordDecryptFailed
+                            )
+                        }
+                        showProxyDialog = false
                     }
-                    showProxyDialog = false
-                }) { Text("Save") }
+                ) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showProxyDialog = false }) { Text("Cancel") } }
         )

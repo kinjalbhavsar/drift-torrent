@@ -125,7 +125,7 @@ fun TorrentDetailScreen(
         viewModel.selectTorrent(infoHash)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                viewModel.refreshSelectedDetail()
+                viewModel.refreshSelectedDetailSuspend(infoHash)
                 delay(1_000L)
             }
         }
@@ -133,7 +133,7 @@ fun TorrentDetailScreen(
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val detail by viewModel.selectedDetail.collectAsStateWithLifecycle()
-    val d = detail
+    val d = detail?.takeIf { it.summary.infoHash == infoHash }
     val tags = state.torrentTags[infoHash].orEmpty()
 
     Scaffold(
@@ -294,13 +294,7 @@ fun TorrentDetailScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                     Button(
                                         onClick = {
-                                            scope.launch {
-                                                viewModel.streamUrl(infoHash, firstMedia.index)
-                                                    .onSuccess { url ->
-                                                        MediaPlayerActivity.launch(context, url, firstMedia.path.substringAfterLast('/'), infoHash)
-                                                    }
-                                                    .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                                            }
+                                            MediaPlayerActivity.launch(context, infoHash, firstMedia.index, firstMedia.path.substringAfterLast('/'))
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) {
@@ -518,13 +512,7 @@ fun TorrentDetailScreen(
                                     ) {
                                         FilledTonalButton(
                                             onClick = {
-                                                scope.launch {
-                                                    viewModel.streamUrl(infoHash, firstMedia.index)
-                                                        .onSuccess { url ->
-                                                            MediaPlayerActivity.launch(context, url, firstMedia.path.substringAfterLast('/'), infoHash)
-                                                        }
-                                                        .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                                                }
+                                                MediaPlayerActivity.launch(context, infoHash, firstMedia.index, firstMedia.path.substringAfterLast('/'))
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -548,34 +536,30 @@ fun TorrentDetailScreen(
                                         }
                                     }
                                 }
-                                FolderTreeFilePicker(
-                                    files = d.files,
-                                    priorities = d.files.map { it.priority },
-                                    showProgress = true,
-                                    onPrioritiesChanged = { viewModel.setFilePriorities(infoHash, it) },
-                                    onStreamFile = { file: TorrentFileUi ->
-                                        scope.launch {
-                                            viewModel.streamUrl(infoHash, file.index)
-                                                .onSuccess { url ->
-                                                    val name = file.path.substringAfterLast('/')
-                                                    MediaPlayerActivity.launch(context, url, name, infoHash)
-                                                }
-                                                .onFailure { viewModel.notifyMessage(it.message ?: "Stream unavailable") }
-                                        }
-                                    },
-                                    onOpenFile = { file: TorrentFileUi ->
-                                        val baseDir = File(d.summary.saveDir)
-                                        val local = File(baseDir, file.path)
-                                        if (!StorageHelper.isWithinDir(baseDir, local)) {
-                                            viewModel.notifyMessage("Blocked unsafe file path")
-                                        } else if (StorageHelper.isHighRiskFile(local.name)) {
-                                            pendingRiskyFile = local
-                                        } else if (!StorageHelper.openLocalFile(context, local)) {
-                                            viewModel.notifyMessage("File not found on disk yet")
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                                )
+                                androidx.compose.runtime.key(infoHash) {
+                                    FolderTreeFilePicker(
+                                        files = d.files,
+                                        priorities = d.files.map { it.priority },
+                                        showProgress = true,
+                                        onPrioritiesChanged = { viewModel.setFilePriorities(infoHash, it) },
+                                        onStreamFile = { file: TorrentFileUi ->
+                                            val name = file.path.substringAfterLast('/')
+                                            MediaPlayerActivity.launch(context, infoHash, file.index, name)
+                                        },
+                                        onOpenFile = { file: TorrentFileUi ->
+                                            val baseDir = File(d.summary.saveDir)
+                                            val local = File(baseDir, file.path)
+                                            if (!StorageHelper.isWithinDir(baseDir, local)) {
+                                                viewModel.notifyMessage("Blocked unsafe file path")
+                                            } else if (StorageHelper.isHighRiskFile(local.name)) {
+                                                pendingRiskyFile = local
+                                            } else if (!StorageHelper.openLocalFile(context, local)) {
+                                                viewModel.notifyMessage("File not found on disk yet")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -750,23 +734,38 @@ fun TorrentDetailScreen(
             onDismissRequest = { showMoveStorage = false },
             title = { Text("Move Storage") },
             text = {
-                OutlinedTextField(
-                    value = newDir,
-                    onValueChange = { newDir = it },
-                    label = { Text("Destination directory") },
-                    singleLine = true
-                )
+                if (dev.drift.torrent.BuildConfig.IS_FOSS) {
+                    OutlinedTextField(
+                        value = newDir,
+                        onValueChange = { newDir = it },
+                        label = { Text("Destination directory") },
+                        singleLine = true
+                    )
+                } else {
+                    Text(
+                        "On Google Play, downloads stay inside app-owned storage. Use SAF Export Folder in Settings to copy completed files elsewhere.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             },
             confirmButton = {
-                Button(
-                    enabled = newDir.isNotBlank(),
-                    onClick = {
-                        viewModel.moveTorrentStorage(infoHash, newDir.trim())
-                        showMoveStorage = false
-                    }
-                ) { Text("Move") }
+                if (dev.drift.torrent.BuildConfig.IS_FOSS) {
+                    Button(
+                        enabled = newDir.isNotBlank(),
+                        onClick = {
+                            val target = newDir.trim()
+                            if (StorageHelper.isInternalAppPrivatePath(context, target)) {
+                                viewModel.notifyMessage("Blocked unsafe path inside app-private storage")
+                            } else {
+                                viewModel.moveTorrentStorage(infoHash, target)
+                                showMoveStorage = false
+                            }
+                        }
+                    ) { Text("Move") }
+                }
             },
-            dismissButton = { TextButton(onClick = { showMoveStorage = false }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { showMoveStorage = false }) { Text(if (dev.drift.torrent.BuildConfig.IS_FOSS) "Cancel" else "Close") } }
         )
     }
 

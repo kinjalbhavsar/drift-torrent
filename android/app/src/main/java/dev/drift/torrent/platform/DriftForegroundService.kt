@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import dev.drift.torrent.DriftApplication
@@ -21,14 +23,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Fallback foreground service for API 31–33 and active LAN WebUI sessions.
- * Stays alive on `BLOCKED_BY_VPN`, stops WebUI on API 35 `onTimeout()`, pauses cleanly before cancel,
- * and manages WifiLock/WakeLock safely.
+ * Stays alive on `BLOCKED_BY_VPN`, stops immediately on API 35 `onTimeout()` via an independent
+ * main-thread timer so blocking FFI calls can never trigger `ForegroundServiceDidNotStopInTimeException`,
+ * and synchronizes WifiLock/WakeLock access across threads.
  */
 class DriftForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stopped = AtomicBoolean(false)
+    private val lockGuard = Any()
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -36,6 +43,7 @@ class DriftForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        stopped.set(false)
         val app = application as DriftApplication
         val initialNotif = NotificationChannels.buildTransferNotification(
             this, "Drift is active", "Starting transfer monitor...", null
@@ -64,14 +72,17 @@ class DriftForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_STOP -> {
-                scope.launch {
+                val forceStop = Runnable { stopSelfSafely() }
+                mainHandler.postDelayed(forceStop, TIMEOUT_STOP_DELAY_MS)
+                app.engineRepo.backgroundScopeLaunch {
                     try {
-                        withTimeoutOrNull(3_000L) {
+                        withTimeoutOrNull(2_000L) {
                             app.engineRepo.pauseAllFast()
                             app.engineRepo.stopWebUiIfRunning()
                         }
                     } finally {
-                        stopSelfSafely()
+                        mainHandler.removeCallbacks(forceStop)
+                        mainHandler.post { stopSelfSafely() }
                     }
                 }
                 return START_NOT_STICKY
@@ -86,16 +97,15 @@ class DriftForegroundService : Service() {
                 app.engineRepo.refreshNowOnce()
                 val nm = getSystemService(NotificationManager::class.java)
                 var lastWakeRenewMs = 0L
-                while (isActive) {
+                while (isActive && !stopped.get()) {
                     val snap = app.engineRepo.snapshot.value
                     val webUi = app.engineRepo.webUiStatus.value
                     val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
                     val active = snap.torrents.filter { it.state.isActive }
+                    val webUiOnlyMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                     if (active.isNotEmpty()) {
                         val nowMs = android.os.SystemClock.elapsedRealtime()
-                        if (wakeLock?.isHeld != true || wifiLock?.isHeld != true ||
-                            nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS
-                        ) {
+                        if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                             acquireLocks()
                             lastWakeRenewMs = nowMs
                         }
@@ -103,19 +113,24 @@ class DriftForegroundService : Service() {
                         releaseLocks()
                         lastWakeRenewMs = 0L
                     }
-                    if (active.isEmpty() && !webUi.running && !vpnBlocked) {
-                        stopSelfSafely()
+                    val shouldStayAlive = if (webUiOnlyMode) {
+                        webUi.running
+                    } else {
+                        active.isNotEmpty() || webUi.running || vpnBlocked
+                    }
+                    if (!shouldStayAlive) {
+                        mainHandler.post { stopSelfSafely() }
                         break
                     }
                     val notif = when {
-                        vpnBlocked -> NotificationChannels.buildTransferNotification(
+                        vpnBlocked && !webUiOnlyMode -> NotificationChannels.buildTransferNotification(
                             this@DriftForegroundService,
                             getString(R.string.alert_vpn_disconnected),
                             "Kill switch active — waiting for VPN",
                             null,
                             pauseAction = false
                         )
-                        active.isNotEmpty() -> {
+                        active.isNotEmpty() && !webUiOnlyMode -> {
                             val pct = (active.map { it.progress }.average() * 100).toInt()
                             NotificationChannels.buildTransferNotification(
                                 this@DriftForegroundService,
@@ -136,7 +151,9 @@ class DriftForegroundService : Service() {
                             )
                         }
                     }
-                    nm?.notify(NotificationChannels.TRANSFER_NOTIFICATION_ID, notif)
+                    if (!stopped.get()) {
+                        nm?.notify(NotificationChannels.TRANSFER_NOTIFICATION_ID, notif)
+                    }
                     delay(2_000L)
                 }
             }
@@ -146,19 +163,27 @@ class DriftForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         val app = application as DriftApplication
-        scope.launch {
+        // Guarantee stopSelfSafely() runs before Android 15+'s ~3s deadline even if FFI blocks.
+        val forceStop = Runnable { stopSelfSafely() }
+        mainHandler.postDelayed(forceStop, TIMEOUT_STOP_DELAY_MS)
+        app.engineRepo.backgroundScopeLaunch {
             try {
-                withTimeoutOrNull(3_000L) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     app.engineRepo.pauseAllFast()
-                    app.engineRepo.stopWebUiIfRunning()
                 }
+                app.engineRepo.stopWebUiIfRunning()
             } finally {
-                stopSelfSafely()
+                mainHandler.removeCallbacks(forceStop)
+                mainHandler.post { stopSelfSafely() }
             }
         }
     }
 
-    private fun acquireLocks() {
+    private fun locksHeld(): Boolean = synchronized(lockGuard) {
+        wakeLock?.isHeld == true && wifiLock?.isHeld == true
+    }
+
+    private fun acquireLocks() = synchronized(lockGuard) {
         runCatching {
             val pm = getSystemService(PowerManager::class.java)
             if (wakeLock == null) {
@@ -182,19 +207,23 @@ class DriftForegroundService : Service() {
         }
     }
 
-    private fun releaseLocks() {
+    private fun releaseLocks() = synchronized(lockGuard) {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
     }
 
     private fun stopSelfSafely() {
+        if (!stopped.compareAndSet(false, true)) return
+        monitorJob?.cancel()
         releaseLocks()
         TransferCoordinator.markFgsStopped()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf() }
     }
 
     override fun onDestroy() {
+        stopped.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
         monitorJob?.cancel()
         releaseLocks()
         TransferCoordinator.markFgsStopped()
@@ -206,6 +235,7 @@ class DriftForegroundService : Service() {
         const val ACTION_PAUSE_ALL = "dev.drift.torrent.PAUSE_ALL"
         const val ACTION_RESUME_ALL = "dev.drift.torrent.RESUME_ALL"
         const val ACTION_STOP = "dev.drift.torrent.STOP"
+        private const val TIMEOUT_STOP_DELAY_MS = 2_500L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 5 * 60 * 1000L
     }

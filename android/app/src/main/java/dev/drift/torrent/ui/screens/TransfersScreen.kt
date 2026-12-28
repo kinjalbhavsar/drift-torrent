@@ -464,6 +464,7 @@ fun TransfersScreen(
                                                     runCatching {
                                                         openTorrentFile.launch(arrayOf("application/x-bittorrent", "*/*"))
                                                     }.onFailure {
+                                                        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
                                                         viewModel.notifyMessage(noPickerMsg)
                                                     }
                                                 }) {

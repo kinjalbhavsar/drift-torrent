@@ -24,16 +24,35 @@ data class RemoteTorrentItem(
  */
 object RemoteClient {
     private const val MAX_REMOTE_BYTES = 4L * 1024L * 1024L
+    private val HEX_HASH_REGEX = Regex("^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+
+    fun validateBaseUrlSecurity(baseUrl: String, pinnedCertSha256: String): String? {
+        val base = baseUrl.trim()
+        val pin = pinnedCertSha256.trim()
+        if (!base.startsWith("https://", ignoreCase = true) && !base.startsWith("http://", ignoreCase = true)) {
+            return "Remote URL must use https:// or http://"
+        }
+        if (base.startsWith("http://", ignoreCase = true) && pin.isNotEmpty()) {
+            return "TLS certificate pinning requires https://"
+        }
+        return null
+    }
+
+    private fun requireValidEndpoint(profile: RemoteProfileEntity): Pair<String, String?> {
+        val base = profile.baseUrl.trimEnd('/')
+        val pin = profile.pinnedCertSha256.trim().takeIf { it.isNotBlank() }
+        validateBaseUrlSecurity(base, pin.orEmpty())?.let { throw IllegalArgumentException(it) }
+        return base to pin
+    }
 
     private fun loginCookie(engine: EngineClient, profile: RemoteProfileEntity): String {
-        val base = profile.baseUrl.trimEnd('/')
+        val (base, pin) = requireValidEndpoint(profile)
         val password = if (profile.passwordEnc.isNotBlank()) {
-            KeystoreCrypto.decryptResult(profile.passwordEnc).getOrThrow()
+            KeystoreCrypto.decryptResult(profile.passwordEnc, aad = "remote_profile_password").getOrThrow()
         } else {
             ""
         }
         val isQbt = profile.apiFlavor.equals("QBT_V2", ignoreCase = true)
-        val pin = profile.pinnedCertSha256.trim().takeIf { it.isNotBlank() }
 
         val loginUrl = if (isQbt) "$base/api/v2/auth/login" else "$base/api/login"
         val contentType = if (isQbt) "application/x-www-form-urlencoded" else "application/json"
@@ -64,9 +83,8 @@ object RemoteClient {
     }
 
     fun listTorrents(engine: EngineClient, profile: RemoteProfileEntity): Result<List<RemoteTorrentItem>> = runCatching {
-        val base = profile.baseUrl.trimEnd('/')
+        val (base, pin) = requireValidEndpoint(profile)
         val isQbt = profile.apiFlavor.equals("QBT_V2", ignoreCase = true)
-        val pin = profile.pinnedCertSha256.trim().takeIf { it.isNotBlank() }
         val cookie = loginCookie(engine, profile)
 
         val listUrl = if (isQbt) "$base/api/v2/torrents/info" else "$base/api/status"
@@ -126,49 +144,55 @@ object RemoteClient {
         hash: String,
         action: String
     ): Result<Unit> = runCatching {
-        val base = profile.baseUrl.trimEnd('/')
+        val cleanHash = hash.trim()
+        if (!HEX_HASH_REGEX.matches(cleanHash)) {
+            throw IllegalArgumentException("Invalid torrent info hash")
+        }
+        val (base, pin) = requireValidEndpoint(profile)
         val isQbt = profile.apiFlavor.equals("QBT_V2", ignoreCase = true)
-        val pin = profile.pinnedCertSha256.trim().takeIf { it.isNotBlank() }
         val cookie = loginCookie(engine, profile)
         val baseHeaders = if (cookie.isNotBlank()) listOf("Cookie" to cookie) else emptyList()
 
         val resp = if (isQbt) {
-            val endpoint = when (action) {
-                "pause" -> "$base/api/v2/torrents/pause"
-                "resume" -> "$base/api/v2/torrents/resume"
-                "delete" -> "$base/api/v2/torrents/delete"
+            val form = if (action == "delete") {
+                "hashes=${URLEncoder.encode(cleanHash, "UTF-8")}&deleteFiles=false"
+            } else {
+                "hashes=${URLEncoder.encode(cleanHash, "UTF-8")}"
+            }
+            val (primary, fallback) = when (action) {
+                "pause" -> "$base/api/v2/torrents/stop" to "$base/api/v2/torrents/pause"
+                "resume" -> "$base/api/v2/torrents/start" to "$base/api/v2/torrents/resume"
+                "delete" -> "$base/api/v2/torrents/delete" to null
                 else -> error("Unsupported action: $action")
             }
-            val form = if (action == "delete") {
-                "hashes=${URLEncoder.encode(hash, "UTF-8")}&deleteFiles=false"
-            } else {
-                "hashes=${URLEncoder.encode(hash, "UTF-8")}"
-            }
-            engine.remoteHttpRequest(
-                url = endpoint,
+            var r = engine.remoteHttpRequest(
+                url = primary,
                 method = "POST",
                 headers = baseHeaders + ("Content-Type" to "application/x-www-form-urlencoded"),
                 body = form.toByteArray(Charsets.UTF_8),
                 pinnedCertSha256 = pin,
                 maxBytes = 64L * 1024L
             )
+            if (r.status == 404 && fallback != null) {
+                r = engine.remoteHttpRequest(
+                    url = fallback,
+                    method = "POST",
+                    headers = baseHeaders + ("Content-Type" to "application/x-www-form-urlencoded"),
+                    body = form.toByteArray(Charsets.UTF_8),
+                    pinnedCertSha256 = pin,
+                    maxBytes = 64L * 1024L
+                )
+            }
+            r
         } else {
-            val method: String
             val endpoint: String
             var reqHeaders = baseHeaders
             var reqBody: ByteArray? = null
             when (action) {
-                "pause" -> {
-                    method = "POST"
-                    endpoint = "$base/api/torrents/$hash/pause"
-                }
-                "resume" -> {
-                    method = "POST"
-                    endpoint = "$base/api/torrents/$hash/resume"
-                }
+                "pause" -> endpoint = "$base/api/torrents/$cleanHash/pause"
+                "resume" -> endpoint = "$base/api/torrents/$cleanHash/resume"
                 "delete" -> {
-                    method = "POST"
-                    endpoint = "$base/api/torrents/$hash/delete"
+                    endpoint = "$base/api/torrents/$cleanHash/delete"
                     reqHeaders = baseHeaders + ("Content-Type" to "application/json")
                     reqBody = """{"delete_files":false}""".toByteArray(Charsets.UTF_8)
                 }
@@ -176,7 +200,7 @@ object RemoteClient {
             }
             engine.remoteHttpRequest(
                 url = endpoint,
-                method = method,
+                method = "POST",
                 headers = reqHeaders,
                 body = reqBody,
                 pinnedCertSha256 = pin,

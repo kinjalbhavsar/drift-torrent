@@ -71,11 +71,23 @@ class RssParserTest {
         assertTrue(RssParser.validateRegex("((a+))+") != null)
         assertTrue(RssParser.validateRegex("""(\w+\s?a)+""") != null)
         assertTrue(RssParser.validateRegex("((a|aa))+") != null)
+        assertTrue(RssParser.validateRegex("a*a*a*a*b") != null)
+        assertTrue(RssParser.validateRegex(".*.*") != null)
+        assertTrue(RssParser.validateRegex("""(?<n>a)\k<n>""") != null)
+        assertTrue(RssParser.validateRegex("""(?=a)a""") != null)
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun rejectsDoctypeXml() {
         RssParser.parse("""<!DOCTYPE rss [<!ENTITY xxe "bad">]><rss><channel><item><title>&xxe;</title><link>magnet:?xt=urn:btih:1234</link></item></channel></rss>""")
+    }
+
+    @Test
+    fun ignoresDoctypeInsideCdata() {
+        val xml = """<rss><channel><item><title><![CDATA[Notes about <!DOCTYPE html>]]></title><link>https://example.org/u.torrent</link></item></channel></rss>"""
+        val items = RssParser.parse(xml)
+        assertEquals(1, items.size)
+        assertTrue(items[0].title.contains("<!DOCTYPE html>"))
     }
 
     @Test

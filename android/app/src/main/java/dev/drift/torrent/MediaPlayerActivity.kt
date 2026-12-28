@@ -78,6 +78,8 @@ import kotlinx.coroutines.withContext
 class MediaPlayerActivity : AppCompatActivity() {
     private var player: ExoPlayer? = null
     private var currentStreamUrl: String = ""
+    private var currentFileIndex: Int = -1
+    private var loadedStreamKey: String = ""
     private var currentTitle by mutableStateOf("")
     private var currentInfoHash by mutableStateOf("")
     private var subtitleUriState by mutableStateOf<Uri?>(null)
@@ -87,11 +89,13 @@ class MediaPlayerActivity : AppCompatActivity() {
     private var lockStateLoaded by mutableStateOf(false)
     private var lockedState by mutableStateOf(false)
     private var lockError by mutableStateOf<String?>(null)
+    private var promptInFlight = false
 
     private val subtitlePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         launchingSubtitlePicker = false
+        (application as? DriftApplication)?.clearRelockSuppression()
         if (uri != null) {
             subtitleUriState = uri
         }
@@ -100,17 +104,18 @@ class MediaPlayerActivity : AppCompatActivity() {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = application as DriftApplication
+        if (app.shouldApplySecureScreenSync()) {
+            applySecureFlag(true)
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applySystemBars(hidden = true)
 
-        currentStreamUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
-        currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Drift Player" }
-        currentInfoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty()
-        val app = application as DriftApplication
+        readIntentTarget(intent)
         app.engineRepo.ensureStarted()
 
-        if (currentStreamUrl.isBlank()) {
+        if (currentInfoHash.isBlank() || currentFileIndex < 0) {
             finish()
             return
         }
@@ -127,7 +132,8 @@ class MediaPlayerActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val s = app.settingsRepo.settings.first()
-            applySecureFlag(s.secureScreen)
+            app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+            applySecureFlag(s.secureScreen || s.biometricLock)
             if (s.biometricLock && !app.isUnlocked.value) {
                 lockedState = true
                 lockStateLoaded = true
@@ -135,14 +141,14 @@ class MediaPlayerActivity : AppCompatActivity() {
             } else {
                 lockedState = false
                 lockStateLoaded = true
-                if (exo.mediaItemCount == 0) {
-                    loadMedia(exo, currentStreamUrl, subtitleUriState)
-                    appliedSubtitleUri = subtitleUriState
-                }
+                ensureCurrentMediaLoaded(app, exo, subtitleUriState)
             }
         }
         lifecycleScope.launch {
-            app.settingsRepo.settings.collect { s -> applySecureFlag(s.secureScreen) }
+            app.settingsRepo.settings.collect { s ->
+                app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+                applySecureFlag(s.secureScreen || s.biometricLock)
+            }
         }
         lifecycleScope.launch {
             app.isUnlocked.collect { isOpen ->
@@ -170,7 +176,7 @@ class MediaPlayerActivity : AppCompatActivity() {
 
             LaunchedEffect(subtitleUriState, lockedState, lockStateLoaded) {
                 val sub = subtitleUriState
-                if (lockStateLoaded && !lockedState && sub != null && sub != appliedSubtitleUri) {
+                if (lockStateLoaded && !lockedState && sub != null && sub != appliedSubtitleUri && currentStreamUrl.isNotBlank()) {
                     val pos = exo.currentPosition
                     loadMedia(exo, currentStreamUrl, sub, pos)
                     appliedSubtitleUri = sub
@@ -288,6 +294,7 @@ class MediaPlayerActivity : AppCompatActivity() {
                                             subtitlePicker.launch(arrayOf("text/*", "application/x-subrip", "application/octet-stream"))
                                         }.onFailure {
                                             launchingSubtitlePicker = false
+                                            app.clearRelockSuppression()
                                             Toast.makeText(
                                                 this@MediaPlayerActivity,
                                                 getString(R.string.no_file_picker_available),
@@ -336,20 +343,60 @@ class MediaPlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun readIntentTarget(intent: Intent) {
+        currentInfoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty()
+        currentFileIndex = intent.getIntExtra(EXTRA_FILE_INDEX, -1)
+        currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Drift Player" }
+    }
+
+    private fun targetKey(): String = "$currentInfoHash:$currentFileIndex"
+
+    private suspend fun ensureCurrentMediaLoaded(app: DriftApplication, exo: ExoPlayer, subtitleUri: Uri?) {
+        val key = targetKey()
+        if (currentInfoHash.isBlank() || currentFileIndex < 0) return
+        if (loadedStreamKey == key && exo.mediaItemCount > 0) {
+            exo.playWhenReady = true
+            return
+        }
+        val url = withContext(Dispatchers.IO) {
+            runCatching {
+                app.engineRepo.awaitReady()?.streamUrl(currentInfoHash, currentFileIndex)
+            }.getOrNull()
+        }
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "Stream unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentStreamUrl = url
+        loadedStreamKey = key
+        loadMedia(exo, url, subtitleUri, 0L)
+        appliedSubtitleUri = subtitleUri
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val app = application as DriftApplication
+        if (lockStateLoaded && lockedState) {
+            promptUnlock(app)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val newUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
-        if (newUrl.isBlank()) return
-        currentStreamUrl = newUrl
-        currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Drift Player" }
-        currentInfoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty()
-        subtitleUriState = null
-        appliedSubtitleUri = null
+        val prevKey = targetKey()
+        readIntentTarget(intent)
+        if (currentInfoHash.isBlank() || currentFileIndex < 0) return
+        if (targetKey() != prevKey) {
+            currentStreamUrl = ""
+            subtitleUriState = null
+            appliedSubtitleUri = null
+        }
+        val app = application as DriftApplication
         if (lockStateLoaded && !lockedState) {
             player?.let { exo ->
                 lifecycleScope.launch {
-                    loadMedia(exo, currentStreamUrl, null, 0L)
+                    ensureCurrentMediaLoaded(app, exo, subtitleUriState)
                 }
             }
         }
@@ -378,25 +425,25 @@ class MediaPlayerActivity : AppCompatActivity() {
     }
 
     private fun promptUnlock(app: DriftApplication) {
+        if (promptInFlight) return
+        promptInFlight = true
         lockError = null
         BiometricLockHelper.authenticate(
             activity = this,
             onSuccess = {
+                promptInFlight = false
                 app.markUnlocked()
                 lockedState = false
                 player?.let { exo ->
-                    if (exo.mediaItemCount == 0) {
-                        val sub = subtitleUriState
-                        lifecycleScope.launch {
-                            loadMedia(exo, currentStreamUrl, sub)
-                            appliedSubtitleUri = sub
-                        }
-                    } else {
-                        exo.playWhenReady = true
+                    lifecycleScope.launch {
+                        ensureCurrentMediaLoaded(app, exo, subtitleUriState)
                     }
                 }
             },
-            onError = { lockError = it }
+            onError = {
+                promptInFlight = false
+                lockError = it
+            }
         )
     }
 
@@ -435,12 +482,17 @@ class MediaPlayerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         launchingSubtitlePicker = false
+        (application as? DriftApplication)?.clearRelockSuppression()
         if (!inPipMode) applySystemBars(hidden = true)
     }
 
     override fun onStop() {
         if (!inPipMode) {
             player?.playWhenReady = false
+            val app = application as DriftApplication
+            if (!isChangingConfigurations && app.isBiometricLockEnabledSync()) {
+                app.onActivityStoppedNonConfig()
+            }
         }
         super.onStop()
     }
@@ -465,15 +517,15 @@ class MediaPlayerActivity : AppCompatActivity() {
     }
 
     companion object {
-        const val EXTRA_URL = "stream_url"
-        const val EXTRA_TITLE = "stream_title"
         const val EXTRA_INFO_HASH = "info_hash"
+        const val EXTRA_FILE_INDEX = "file_index"
+        const val EXTRA_TITLE = "stream_title"
 
-        fun launch(context: Context, url: String, title: String, infoHash: String = "") {
+        fun launch(context: Context, infoHash: String, fileIndex: Int, title: String) {
             val intent = Intent(context, MediaPlayerActivity::class.java).apply {
-                putExtra(EXTRA_URL, url)
-                putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_INFO_HASH, infoHash)
+                putExtra(EXTRA_FILE_INDEX, fileIndex)
+                putExtra(EXTRA_TITLE, title)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(intent)

@@ -68,4 +68,39 @@ class TorznabParserTest {
         org.junit.Assert.assertFalse(TorznabClient.isPrivateHostUrl("https://index.example.org/torznab"))
         org.junit.Assert.assertFalse(TorznabClient.isPrivateHostUrl("https://1.1.1.1/api"))
     }
+
+    @Test
+    fun enforcesSameOriginAllowPrivateIpsAndOpenSearchSeparator() {
+        val openSearchWithQuery = SearchIndexerEntity(
+            name = "OS",
+            baseUrl = "https://index.example.org/search?fmt=rss",
+            kind = "OPENSEARCH"
+        )
+        assertEquals(
+            "https://index.example.org/search?fmt=rss&q=debian",
+            TorznabClient.buildQueryUrl(openSearchWithQuery, "debian")
+        )
+
+        val xml = """
+            <rss><channel>
+              <item>
+                <title>SameOrigin</title>
+                <enclosure url="http://192.168.1.10:9696/dl/1.torrent" />
+              </item>
+              <item>
+                <title>CrossOriginSsrf</title>
+                <enclosure url="http://127.0.0.1:8080/api/status" />
+              </item>
+            </channel></rss>
+        """.trimIndent()
+        val parsed = TorznabClient.parseTorznabXml(
+            xml = xml,
+            indexerName = "LAN",
+            allowPrivateIps = true,
+            indexerBaseUrl = "http://192.168.1.10:9696/1/api"
+        )
+        assertEquals(2, parsed.size)
+        assertTrue(parsed[0].allowPrivateIps)
+        org.junit.Assert.assertFalse(parsed[1].allowPrivateIps)
+    }
 }

@@ -8,6 +8,7 @@ import androidx.compose.runtime.Immutable
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import dev.drift.torrent.data.db.DriftDatabase
 import dev.drift.torrent.data.db.RemoteProfileEntity
 import dev.drift.torrent.data.db.RssFeedEntity
@@ -69,8 +70,17 @@ enum class TransferFilter(val label: String) {
     DOWNLOADING("Downloading"),
     SEEDING("Seeding"),
     COMPLETED("Completed"),
-    PAUSED("Paused")
+    PAUSED("Paused"),
+    ERROR("Error")
 }
+
+@Immutable
+data class RemoteUiState(
+    val profileId: Long? = null,
+    val rows: List<RemoteTorrentItem> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null
+)
 
 enum class TransferSort(val label: String) {
     ADDED_NEWEST("Newest"),
@@ -137,11 +147,15 @@ class DriftViewModel(
     private var detailRefreshJob: Job? = null
     private var searchJob: Job? = null
     private var remoteRefreshJob: Job? = null
+    private var tvPinExpiryJob: Job? = null
 
     private val _searchResults = MutableStateFlow<List<SearchResultItem>>(emptyList())
     val searchResults: StateFlow<List<SearchResultItem>> = _searchResults.asStateFlow()
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
+
+    private val _remoteUiState = MutableStateFlow(RemoteUiState())
+    val remoteUiState: StateFlow<RemoteUiState> = _remoteUiState.asStateFlow()
 
     private val _remoteTorrents = MutableStateFlow<List<RemoteTorrentItem>>(emptyList())
     val remoteTorrents: StateFlow<List<RemoteTorrentItem>> = _remoteTorrents.asStateFlow()
@@ -197,6 +211,7 @@ class DriftViewModel(
                     TransferFilter.SEEDING -> t.state == TorrentStatus.SEEDING
                     TransferFilter.COMPLETED -> t.state == TorrentStatus.COMPLETED
                     TransferFilter.PAUSED -> t.state == TorrentStatus.PAUSED || t.state == TorrentStatus.BLOCKED_BY_VPN || t.state == TorrentStatus.QUEUED
+                    TransferFilter.ERROR -> t.state == TorrentStatus.ERROR
                 }
                 val tagOk = fi.selectedTag == null || tagsByHash[t.infoHash]?.contains(fi.selectedTag) == true
                 val textOk = q.isEmpty() || t.name.lowercase().contains(q) || t.infoHash.contains(q)
@@ -246,7 +261,11 @@ class DriftViewModel(
     fun setSelectedTag(tag: String?) { _selectedTag.value = tag }
     fun setSearchQuery(q: String) { _searchQuery.value = q }
     fun selectTorrent(hash: String?) {
+        val prev = _selectedHash.value
         _selectedHash.value = hash
+        if (prev != hash) {
+            selectedDetail.value = null
+        }
         refreshSelectedDetail()
     }
 
@@ -275,6 +294,13 @@ class DriftViewModel(
             if (_selectedHash.value == hash) {
                 selectedDetail.value = detail
             }
+        }
+    }
+
+    suspend fun refreshSelectedDetailSuspend(hash: String) {
+        val detail = withContext(ioDispatcher) { runCatching { engine.torrentDetail(hash) }.getOrNull() }
+        if (_selectedHash.value == hash) {
+            selectedDetail.value = detail
         }
     }
 
@@ -366,7 +392,15 @@ class DriftViewModel(
     fun batchRemove(hashes: Set<String>, deleteFiles: Boolean) {
         viewModelScope.launch {
             runCatching {
-                withContext(ioDispatcher) { hashes.forEach { engine.remove(it, deleteFiles) } }
+                withContext(ioDispatcher) {
+                    hashes.forEach { engine.remove(it, deleteFiles) }
+                    database?.withTransaction {
+                        hashes.forEach { h ->
+                            database.torrentTagDao().deleteForHash(h)
+                            database.exportedTorrentDao().deleteForHash(h)
+                        }
+                    }
+                }
             }.onSuccess {
                 if (_selectedHash.value in hashes) {
                     _selectedHash.value = null
@@ -403,7 +437,15 @@ class DriftViewModel(
 
     fun remove(hash: String, deleteFiles: Boolean) {
         viewModelScope.launch {
-            runCatching { withContext(ioDispatcher) { engine.remove(hash, deleteFiles) } }
+            runCatching {
+                withContext(ioDispatcher) {
+                    engine.remove(hash, deleteFiles)
+                    database?.withTransaction {
+                        database.torrentTagDao().deleteForHash(hash)
+                        database.exportedTorrentDao().deleteForHash(hash)
+                    }
+                }
+            }
                 .onSuccess {
                     if (_selectedHash.value == hash) {
                         _selectedHash.value = null
@@ -454,7 +496,8 @@ class DriftViewModel(
     suspend fun createLanCastUrl(hash: String, fileIndex: Int): Result<String> =
         withContext(ioDispatcher) {
             runCatching {
-                val lanIp = DriftEngineRepository.localIpv4Address() ?: "127.0.0.1"
+                val lanIp = appContext?.let { DriftEngineRepository.localIpv4Address(it) }
+                    ?: error("No LAN Wi-Fi/Ethernet interface available")
                 engine.createLanCastUrl(lanIp, hash, fileIndex, 3600L)
             }
         }
@@ -560,10 +603,14 @@ class DriftViewModel(
         useTls: Boolean,
         bindLanOnly: Boolean
     ) {
+        tvPinExpiryJob?.cancel()
+        tvPinExpiryJob = null
+        if (!enabled) {
+            _activeTvPairingPin.value = null
+        }
         viewModelScope.launch {
             runCatching {
                 val cur = settingsFlow.first()
-                // Only hash a newly typed password when enabling or explicitly changing it.
                 val hash = if (enabled && !rawPassword.isNullOrBlank()) {
                     withContext(ioDispatcher) { engine.hashWebUiPassword(rawPassword) }
                 } else {
@@ -593,23 +640,75 @@ class DriftViewModel(
         }
     }
 
+    /**
+     * Starts an ephemeral LAN WebUI pairing session with an in-memory PIN that expires after
+     * 10 minutes and never overwrites the persisted `webUiPasswordHash` in DataStore.
+     */
+    fun startTvPairingPin(
+        pin: String,
+        port: Int,
+        username: String,
+        useTls: Boolean,
+        bindLanOnly: Boolean,
+        ttlMs: Long = 10 * 60 * 1000L
+    ) {
+        tvPinExpiryJob?.cancel()
+        viewModelScope.launch {
+            runCatching {
+                val tempHash = withContext(ioDispatcher) { engine.hashWebUiPassword(pin) }
+                val status = onConfigureWebUiFn(true, port, username, tempHash, useTls, bindLanOnly)
+                if (!status.running) error("WebUI failed to start")
+                status
+            }.onSuccess { status ->
+                _activeTvPairingPin.value = pin
+                _messages.tryEmit("Temporary pairing PIN active for 10 min (port ${status.port})")
+                tvPinExpiryJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(ttlMs)
+                    stopTvPairingPin(port, username, useTls, bindLanOnly)
+                }
+            }.onFailure { err ->
+                _activeTvPairingPin.value = null
+                _messages.tryEmit(err.message ?: "Failed to start TV pairing PIN")
+            }
+        }
+    }
+
+    fun stopTvPairingPin(port: Int, username: String, useTls: Boolean, bindLanOnly: Boolean) {
+        tvPinExpiryJob?.cancel()
+        tvPinExpiryJob = null
+        _activeTvPairingPin.value = null
+        viewModelScope.launch {
+            runCatching {
+                onConfigureWebUiFn(false, port, username, "", useTls, bindLanOnly)
+            }
+            _messages.tryEmit("TV pairing session ended")
+        }
+    }
+
     fun runSearch(query: String) {
         if (query.isBlank()) return
         searchJob?.cancel()
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             _isSearching.value = true
             try {
-                val results = withContext(ioDispatcher) {
+                val (results, errors) = withContext(ioDispatcher) {
                     val indexers = database?.searchIndexerDao()?.getEnabled().orEmpty()
                     val all = mutableListOf<SearchResultItem>()
+                    val errs = mutableListOf<String>()
                     for (idx in indexers) {
-                        runCatching { all.addAll(TorznabClient.search(engine, idx, query)) }
+                        runCatching { TorznabClient.search(engine, idx, query) }
+                            .onSuccess { all.addAll(it) }
+                            .onFailure { errs.add("${idx.name}: ${it.message ?: "failed"}") }
                     }
-                    all.sortedByDescending { it.seeders }
+                    all.sortedByDescending { it.seeders } to errs
                 }
                 if (kotlin.coroutines.coroutineContext[Job] === searchJob) {
                     _searchResults.value = results
-                    if (results.isEmpty()) _messages.tryEmit("No results (check configured indexers)")
+                    if (errors.isNotEmpty()) {
+                        _messages.tryEmit("Search error — ${errors.first()}")
+                    } else if (results.isEmpty()) {
+                        _messages.tryEmit("No results (check configured indexers)")
+                    }
                 }
             } finally {
                 if (kotlin.coroutines.coroutineContext[Job] === searchJob) {
@@ -623,8 +722,13 @@ class DriftViewModel(
 
     fun addSearchIndexer(name: String, baseUrl: String, kind: String, apiKey: String) {
         viewModelScope.launch(ioDispatcher) {
+            val cleanUrl = baseUrl.trim()
+            if (!cleanUrl.startsWith("https://", true) && !cleanUrl.startsWith("http://", true)) {
+                _messages.tryEmit("Indexer URL must use https:// or http://")
+                return@launch
+            }
             val enc = if (apiKey.isNotBlank()) {
-                KeystoreCrypto.encryptResult(apiKey).getOrElse { err ->
+                KeystoreCrypto.encryptResult(apiKey, aad = "indexer_api_key").getOrElse { err ->
                     _messages.tryEmit("Keystore encryption failed: ${err.message}")
                     return@launch
                 }
@@ -632,7 +736,7 @@ class DriftViewModel(
                 ""
             }
             database?.searchIndexerDao()?.insert(
-                SearchIndexerEntity(name = name.trim(), baseUrl = baseUrl.trim(), kind = kind, apiKeyEnc = enc)
+                SearchIndexerEntity(name = name.trim(), baseUrl = cleanUrl, kind = kind, apiKeyEnc = enc)
             )
             _messages.tryEmit("Indexer '$name' saved")
         }
@@ -644,8 +748,14 @@ class DriftViewModel(
 
     fun addRemoteProfile(name: String, baseUrl: String, username: String, password: String, flavor: String, pin: String) {
         viewModelScope.launch(ioDispatcher) {
+            val cleanUrl = baseUrl.trim()
+            val cleanPin = pin.trim()
+            RemoteClient.validateBaseUrlSecurity(cleanUrl, cleanPin)?.let { err ->
+                _messages.tryEmit(err)
+                return@launch
+            }
             val enc = if (password.isNotBlank()) {
-                KeystoreCrypto.encryptResult(password).getOrElse { err ->
+                KeystoreCrypto.encryptResult(password, aad = "remote_profile_password").getOrElse { err ->
                     _messages.tryEmit("Keystore encryption failed: ${err.message}")
                     return@launch
                 }
@@ -655,11 +765,11 @@ class DriftViewModel(
             database?.remoteProfileDao()?.insert(
                 RemoteProfileEntity(
                     name = name.trim(),
-                    baseUrl = baseUrl.trim(),
+                    baseUrl = cleanUrl,
                     username = username.trim(),
                     passwordEnc = enc,
                     apiFlavor = flavor,
-                    pinnedCertSha256 = pin.trim()
+                    pinnedCertSha256 = cleanPin
                 )
             )
             _messages.tryEmit("Remote server saved")
@@ -674,34 +784,52 @@ class DriftViewModel(
                 _activeRemoteProfileId.value = null
                 _remoteTorrents.value = emptyList()
                 _isLoadingRemote.value = false
+                _remoteUiState.value = RemoteUiState()
             }
         }
     }
 
     fun selectAndRefreshRemoteProfile(profile: RemoteProfileEntity) {
+        if (_activeRemoteProfileId.value != profile.id) {
+            _remoteTorrents.value = emptyList()
+            _remoteUiState.value = RemoteUiState(profileId = profile.id, rows = emptyList(), loading = true, error = null)
+        }
         _activeRemoteProfileId.value = profile.id
         refreshRemoteProfile(profile)
     }
 
     fun refreshRemoteProfile(profile: RemoteProfileEntity) {
+        val switching = _activeRemoteProfileId.value != profile.id
         _activeRemoteProfileId.value = profile.id
         remoteRefreshJob?.cancel()
+        val prevRows = if (switching) emptyList() else _remoteUiState.value.rows
+        _remoteTorrents.value = prevRows
         _isLoadingRemote.value = true
+        _remoteUiState.value = RemoteUiState(profileId = profile.id, rows = prevRows, loading = true, error = null)
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val res = withContext(ioDispatcher) { RemoteClient.listTorrents(engine, profile) }
                 if (kotlin.coroutines.coroutineContext[Job] === remoteRefreshJob &&
                     _activeRemoteProfileId.value == profile.id
                 ) {
-                    res.onSuccess {
-                        _remoteTorrents.value = it
-                    }.onFailure { _messages.tryEmit(it.message ?: "Remote connection failed") }
+                    res.onSuccess { rows ->
+                        _remoteTorrents.value = rows
+                        _remoteUiState.value = RemoteUiState(profileId = profile.id, rows = rows, loading = false, error = null)
+                    }.onFailure { err ->
+                        val msg = err.message ?: "Remote connection failed"
+                        _remoteTorrents.value = emptyList()
+                        _remoteUiState.value = RemoteUiState(profileId = profile.id, rows = emptyList(), loading = false, error = msg)
+                        _messages.tryEmit(msg)
+                    }
                 }
             } finally {
                 if (kotlin.coroutines.coroutineContext[Job] === remoteRefreshJob &&
                     _activeRemoteProfileId.value == profile.id
                 ) {
                     _isLoadingRemote.value = false
+                    if (_remoteUiState.value.loading) {
+                        _remoteUiState.value = _remoteUiState.value.copy(loading = false)
+                    }
                 }
             }
         }
@@ -716,7 +844,9 @@ class DriftViewModel(
             }
             res.onSuccess {
                 _messages.tryEmit("Remote $action sent")
-                refreshRemoteProfile(profile)
+                if (_activeRemoteProfileId.value == profile.id) {
+                    refreshRemoteProfile(profile)
+                }
             }.onFailure {
                 _messages.tryEmit(it.message ?: "Remote $action failed")
             }
@@ -755,7 +885,7 @@ class DriftViewModel(
             val indexers = JSONArray().apply {
                 database?.searchIndexerDao()?.getAll().orEmpty().forEach { i ->
                     val apiKey = if (i.apiKeyEnc.isNotBlank()) {
-                        KeystoreCrypto.decryptResult(i.apiKeyEnc).getOrThrow()
+                        KeystoreCrypto.decryptResult(i.apiKeyEnc, aad = "indexer_api_key").getOrThrow()
                     } else {
                         ""
                     }
@@ -768,7 +898,7 @@ class DriftViewModel(
             val remotes = JSONArray().apply {
                 database?.remoteProfileDao()?.getAll().orEmpty().forEach { p ->
                     val pass = if (p.passwordEnc.isNotBlank()) {
-                        KeystoreCrypto.decryptResult(p.passwordEnc).getOrThrow()
+                        KeystoreCrypto.decryptResult(p.passwordEnc, aad = "remote_profile_password").getOrThrow()
                     } else {
                         ""
                     }
@@ -805,10 +935,17 @@ class DriftViewModel(
         }
     }
 
+    private fun isHttpOrHttpsUrl(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true)
+    }
+
     fun restoreEncryptedBackup(blob: ByteArray, passphrase: String) {
         viewModelScope.launch {
             var restoredLang: String? = null
-            var restoredSafFolderCount = 0
+            var restoredFolderCount = 0
+            var securityDowngradesBlocked = false
             runCatching {
                 withContext(ioDispatcher) {
                     val jsonStr = BackupHelper.decryptBackup(blob, passphrase).getOrThrow()
@@ -820,49 +957,119 @@ class DriftViewModel(
                             restoredLang = nextLang
                             val nextRatio = sObj.optDouble("defaultMaxRatio", cur.defaultMaxRatio)
                                 .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: cur.defaultMaxRatio
+
+                            val parsedEnc = runCatching {
+                                EncryptionOption.valueOf(sObj.optString("encryption", cur.encryption.name))
+                            }.getOrDefault(cur.encryption)
+                            // Never silently downgrade MSE/PE encryption strength.
+                            val nextEnc = if (parsedEnc.ordinal < cur.encryption.ordinal) {
+                                securityDowngradesBlocked = true
+                                cur.encryption
+                            } else {
+                                parsedEnc
+                            }
+
+                            val nextProxyKind = runCatching {
+                                ProxyOption.valueOf(sObj.optString("proxyKind", cur.proxyKind.name))
+                            }.getOrDefault(cur.proxyKind)
+                            val nextProxyHost = sObj.optString("proxyHost", cur.proxyHost).trim()
+                            val nextProxyPort = sObj.optInt("proxyPort", cur.proxyPort).coerceIn(1, 65535)
+                            val proxyEndpointChanged = nextProxyKind != cur.proxyKind ||
+                                nextProxyHost != cur.proxyHost ||
+                                nextProxyPort != cur.proxyPort
+                            val effectiveProxyKind = if (cur.proxyKind != ProxyOption.NONE && nextProxyKind == ProxyOption.NONE) {
+                                securityDowngradesBlocked = true
+                                cur.proxyKind
+                            } else {
+                                nextProxyKind
+                            }
+                            val effectiveHost = if (effectiveProxyKind == cur.proxyKind && proxyEndpointChanged && nextProxyKind == ProxyOption.NONE) {
+                                cur.proxyHost
+                            } else {
+                                nextProxyHost
+                            }
+                            val effectivePort = if (effectiveProxyKind == cur.proxyKind && proxyEndpointChanged && nextProxyKind == ProxyOption.NONE) {
+                                cur.proxyPort
+                            } else {
+                                nextProxyPort
+                            }
+                            val actuallyChangedEndpoint = effectiveProxyKind != cur.proxyKind ||
+                                effectiveHost != cur.proxyHost ||
+                                effectivePort != cur.proxyPort
+
+                            // Prevent leaking existing Keystore proxy credentials to a different proxy host.
+                            val nextProxyUser = if (sObj.has("proxyUsername")) {
+                                sObj.optString("proxyUsername", "")
+                            } else if (actuallyChangedEndpoint) {
+                                ""
+                            } else {
+                                cur.proxyUsername
+                            }
+                            val nextProxyPass = if (sObj.has("proxyPassword")) {
+                                sObj.optString("proxyPassword", "")
+                            } else if (actuallyChangedEndpoint) {
+                                ""
+                            } else {
+                                cur.proxyPassword
+                            }
+                            val nextHasSavedPass = if (sObj.has("proxyPassword")) {
+                                nextProxyPass.isNotEmpty()
+                            } else if (actuallyChangedEndpoint) {
+                                false
+                            } else {
+                                cur.hasSavedProxyPassword
+                            }
+
+                            val nextAnon = cur.anonymousMode || sObj.optBoolean("anonymousMode", cur.anonymousMode)
+                            val nextHttpsOnly = cur.httpsOnlyTrackers || sObj.optBoolean("httpsOnlyTrackers", cur.httpsOnlyTrackers)
+                            val nextProxyPeers = if (cur.proxyKind != ProxyOption.NONE && cur.proxyPeers) true else sObj.optBoolean("proxyPeers", cur.proxyPeers)
+                            val nextProxyTrackers = if (cur.proxyKind != ProxyOption.NONE && cur.proxyTrackers) true else sObj.optBoolean("proxyTrackers", cur.proxyTrackers)
+                            val nextProxyHostnames = if (cur.proxyKind != ProxyOption.NONE && cur.proxyHostnames) true else sObj.optBoolean("proxyHostnames", cur.proxyHostnames)
+
                             cur.copy(
                                 themeMode = runCatching { ThemeMode.valueOf(sObj.optString("themeMode", cur.themeMode.name)) }.getOrDefault(cur.themeMode),
                                 dynamicColor = sObj.optBoolean("dynamicColor", cur.dynamicColor),
                                 amoledBlack = sObj.optBoolean("amoledBlack", cur.amoledBlack),
                                 appLanguageTag = nextLang,
-                                // Preserve stricter local kill-switch settings on restore.
+                                // Preserve stricter local privacy & kill-switch settings on restore.
                                 vpnOnlyMode = cur.vpnOnlyMode || sObj.optBoolean("vpnOnlyMode", cur.vpnOnlyMode),
-                                encryption = runCatching { EncryptionOption.valueOf(sObj.optString("encryption", cur.encryption.name)) }.getOrDefault(cur.encryption),
-                                anonymousMode = sObj.optBoolean("anonymousMode", cur.anonymousMode),
-                                httpsOnlyTrackers = sObj.optBoolean("httpsOnlyTrackers", cur.httpsOnlyTrackers),
-                                proxyKind = runCatching { ProxyOption.valueOf(sObj.optString("proxyKind", cur.proxyKind.name)) }.getOrDefault(cur.proxyKind),
-                                proxyHost = sObj.optString("proxyHost", cur.proxyHost),
-                                proxyPort = sObj.optInt("proxyPort", cur.proxyPort),
-                                proxyUsername = sObj.optString("proxyUsername", cur.proxyUsername),
-                                proxyPassword = sObj.optString("proxyPassword", cur.proxyPassword),
-                                proxyPeers = sObj.optBoolean("proxyPeers", cur.proxyPeers),
-                                proxyTrackers = sObj.optBoolean("proxyTrackers", cur.proxyTrackers),
-                                proxyHostnames = sObj.optBoolean("proxyHostnames", cur.proxyHostnames),
+                                encryption = nextEnc,
+                                anonymousMode = nextAnon,
+                                httpsOnlyTrackers = nextHttpsOnly,
+                                proxyKind = effectiveProxyKind,
+                                proxyHost = effectiveHost,
+                                proxyPort = effectivePort,
+                                proxyUsername = nextProxyUser,
+                                proxyPassword = nextProxyPass,
+                                hasSavedProxyPassword = nextHasSavedPass,
+                                proxyPeers = nextProxyPeers,
+                                proxyTrackers = nextProxyTrackers,
+                                proxyHostnames = nextProxyHostnames,
                                 proxyKillSwitch = cur.proxyKillSwitch || sObj.optBoolean("proxyKillSwitch", cur.proxyKillSwitch),
-                                listenPort = sObj.optInt("listenPort", cur.listenPort),
+                                listenPort = sObj.optInt("listenPort", cur.listenPort).coerceIn(0, 65535),
                                 enableDht = sObj.optBoolean("enableDht", cur.enableDht),
                                 enablePex = sObj.optBoolean("enablePex", cur.enablePex),
                                 enableUtp = sObj.optBoolean("enableUtp", cur.enableUtp),
                                 enableUpnp = sObj.optBoolean("enableUpnp", cur.enableUpnp),
                                 enableLsd = sObj.optBoolean("enableLsd", cur.enableLsd),
                                 enableWebSeeds = sObj.optBoolean("enableWebSeeds", cur.enableWebSeeds),
-                                downloadLimitBps = sObj.optLong("downloadLimitBps", cur.downloadLimitBps),
-                                uploadLimitBps = sObj.optLong("uploadLimitBps", cur.uploadLimitBps),
-                                maxActiveDownloads = sObj.optInt("maxActiveDownloads", cur.maxActiveDownloads),
-                                maxActiveSeeds = sObj.optInt("maxActiveSeeds", cur.maxActiveSeeds),
+                                downloadLimitBps = sObj.optLong("downloadLimitBps", cur.downloadLimitBps).coerceAtLeast(0L),
+                                uploadLimitBps = sObj.optLong("uploadLimitBps", cur.uploadLimitBps).coerceAtLeast(0L),
+                                maxActiveDownloads = sObj.optInt("maxActiveDownloads", cur.maxActiveDownloads).coerceIn(1, 50),
+                                maxActiveSeeds = sObj.optInt("maxActiveSeeds", cur.maxActiveSeeds).coerceIn(1, 50),
                                 defaultMaxRatio = nextRatio,
-                                defaultMaxSeedMinutes = sObj.optLong("defaultMaxSeedMinutes", cur.defaultMaxSeedMinutes),
+                                defaultMaxSeedMinutes = sObj.optLong("defaultMaxSeedMinutes", cur.defaultMaxSeedMinutes).coerceIn(0L, 1_000_000L),
                                 wifiOnly = sObj.optBoolean("wifiOnly", cur.wifiOnly),
                                 chargingOnly = sObj.optBoolean("chargingOnly", cur.chargingOnly),
                                 pauseOnLowBattery = sObj.optBoolean("pauseOnLowBattery", cur.pauseOnLowBattery),
                                 startOnBoot = sObj.optBoolean("startOnBoot", cur.startOnBoot),
                                 autoShutdownWhenDone = sObj.optBoolean("autoShutdownWhenDone", cur.autoShutdownWhenDone),
                                 schedulerEnabled = sObj.optBoolean("schedulerEnabled", cur.schedulerEnabled),
-                                schedulerStartHour = sObj.optInt("schedulerStartHour", cur.schedulerStartHour),
-                                schedulerEndHour = sObj.optInt("schedulerEndHour", cur.schedulerEndHour),
-                                schedulerDaysMask = sObj.optInt("schedulerDaysMask", cur.schedulerDaysMask),
-                                schedulerAltDlKbps = sObj.optLong("schedulerAltDlKbps", cur.schedulerAltDlKbps),
-                                schedulerAltUlKbps = sObj.optLong("schedulerAltUlKbps", cur.schedulerAltUlKbps),
+                                schedulerStartHour = sObj.optInt("schedulerStartHour", cur.schedulerStartHour).coerceIn(0, 23),
+                                schedulerEndHour = sObj.optInt("schedulerEndHour", cur.schedulerEndHour).coerceIn(0, 23),
+                                schedulerDaysMask = sObj.optInt("schedulerDaysMask", cur.schedulerDaysMask) and 0b1111111,
+                                schedulerAltDlKbps = sObj.optLong("schedulerAltDlKbps", cur.schedulerAltDlKbps).coerceAtLeast(0L),
+                                schedulerAltUlKbps = sObj.optLong("schedulerAltUlKbps", cur.schedulerAltUlKbps).coerceAtLeast(0L),
                                 directPlayRamMb = sObj.optInt("directPlayRamMb", cur.directPlayRamMb).coerceIn(16, 512)
                             )
                         }
@@ -872,89 +1079,104 @@ class DriftViewModel(
                             runCatching { engine.addMagnet(arr.getString(i), null, false, false) }
                         }
                     }
-                    root.optJSONArray("tags")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            database?.torrentTagDao()?.insert(TorrentTagEntity(o.getString("infoHash"), o.getString("tag")))
+                    database?.withTransaction {
+                        root.optJSONArray("tags")?.let { arr ->
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val hash = o.optString("infoHash").trim()
+                                val tag = o.optString("tag").trim()
+                                if (hash.isNotEmpty() && tag.isNotEmpty()) {
+                                    database.torrentTagDao().insert(TorrentTagEntity(hash, tag))
+                                }
+                            }
                         }
-                    }
-                    root.optJSONArray("feeds")?.let { arr ->
-                        val existingUrls = database?.rssFeedDao()?.getAll().orEmpty().map { it.url }.toMutableSet()
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val feedUrl = o.getString("url")
-                            if (existingUrls.add(feedUrl)) {
-                                database?.rssFeedDao()?.insert(
-                                    RssFeedEntity(
-                                        title = o.getString("title"),
-                                        url = feedUrl,
-                                        includeRegex = o.optString("includeRegex"),
-                                        excludeRegex = o.optString("excludeRegex"),
-                                        autoDownload = o.optBoolean("autoDownload", true),
-                                        refreshMinutes = o.optInt("refreshMinutes", 30)
+                        root.optJSONArray("feeds")?.let { arr ->
+                            val existingUrls = database.rssFeedDao().getAll().map { it.url }.toMutableSet()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val feedUrl = o.optString("url").trim()
+                                if (isHttpOrHttpsUrl(feedUrl) && existingUrls.add(feedUrl)) {
+                                    database.rssFeedDao().insert(
+                                        RssFeedEntity(
+                                            title = o.optString("title", feedUrl).ifBlank { feedUrl },
+                                            url = feedUrl,
+                                            includeRegex = o.optString("includeRegex"),
+                                            excludeRegex = o.optString("excludeRegex"),
+                                            autoDownload = o.optBoolean("autoDownload", false),
+                                            refreshMinutes = o.optInt("refreshMinutes", 30).coerceIn(15, 1440)
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        root.optJSONArray("watchFolders")?.let { arr ->
+                            val folderDao = database.watchedFolderDao()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val uriOrPath = o.optString("uriOrPath").trim()
+                                if (uriOrPath.isEmpty()) continue
+                                val isSaf = o.optBoolean("isSafUri", true)
+                                restoredFolderCount++
+                                // Always restore watch folders disabled so users must review & re-enable (especially deleteSourceAfterAdd).
+                                folderDao.upsertPreservingId(
+                                    WatchedFolderEntity(
+                                        label = o.optString("label", uriOrPath),
+                                        uriOrPath = uriOrPath,
+                                        isSafUri = isSaf,
+                                        autoStart = o.optBoolean("autoStart", true),
+                                        deleteSourceAfterAdd = o.optBoolean("deleteSourceAfterAdd", false),
+                                        enabled = false
                                     )
                                 )
                             }
                         }
-                    }
-                    root.optJSONArray("watchFolders")?.let { arr ->
-                        val folderDao = database?.watchedFolderDao()
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val uriOrPath = o.getString("uriOrPath")
-                            val isSaf = o.optBoolean("isSafUri", true)
-                            if (isSaf) restoredSafFolderCount++
-                            // Restored SAF folders lack persistable URI grants until re-authorized by the user.
-                            folderDao?.upsertPreservingId(
-                                WatchedFolderEntity(
-                                    label = o.optString("label", uriOrPath),
-                                    uriOrPath = uriOrPath,
-                                    isSafUri = isSaf,
-                                    autoStart = o.optBoolean("autoStart", true),
-                                    deleteSourceAfterAdd = o.optBoolean("deleteSourceAfterAdd", false),
-                                    enabled = !isSaf
-                                )
-                            )
-                        }
-                    }
-                    root.optJSONArray("indexers")?.let { arr ->
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val key = o.optString("apiKey")
-                            val enc = if (key.isNotBlank()) KeystoreCrypto.encryptResult(key).getOrThrow() else ""
-                            database?.searchIndexerDao()?.insert(
-                                SearchIndexerEntity(
-                                    name = o.getString("name"),
-                                    baseUrl = o.getString("baseUrl"),
-                                    kind = o.optString("kind", "TORZNAB"),
-                                    apiKeyEnc = enc
-                                )
-                            )
-                        }
-                    }
-                    root.optJSONArray("remoteProfiles")?.let { arr ->
-                        val existingKeys = database?.remoteProfileDao()?.getAll().orEmpty()
-                            .map { Triple(it.baseUrl, it.username, it.apiFlavor) }
-                            .toMutableSet()
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val baseUrl = o.getString("baseUrl")
-                            val username = o.optString("username")
-                            val flavor = o.optString("apiFlavor", "QBT_V2")
-                            val key = Triple(baseUrl, username, flavor)
-                            if (existingKeys.add(key)) {
-                                val pass = o.optString("password")
-                                val enc = if (pass.isNotBlank()) KeystoreCrypto.encryptResult(pass).getOrThrow() else ""
-                                database?.remoteProfileDao()?.insert(
-                                    RemoteProfileEntity(
-                                        name = o.optString("name", baseUrl),
+                        root.optJSONArray("indexers")?.let { arr ->
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val baseUrl = o.optString("baseUrl").trim()
+                                if (!isHttpOrHttpsUrl(baseUrl)) continue
+                                val key = o.optString("apiKey")
+                                val enc = if (key.isNotBlank()) {
+                                    KeystoreCrypto.encryptResult(key, aad = "indexer_api_key").getOrThrow()
+                                } else ""
+                                database.searchIndexerDao().insert(
+                                    SearchIndexerEntity(
+                                        name = o.optString("name", baseUrl).ifBlank { baseUrl },
                                         baseUrl = baseUrl,
-                                        username = username,
-                                        passwordEnc = enc,
-                                        apiFlavor = flavor,
-                                        pinnedCertSha256 = o.optString("pinnedCertSha256")
+                                        kind = o.optString("kind", "TORZNAB"),
+                                        apiKeyEnc = enc
                                     )
                                 )
+                            }
+                        }
+                        root.optJSONArray("remoteProfiles")?.let { arr ->
+                            val existingKeys = database.remoteProfileDao().getAll()
+                                .map { Triple(it.baseUrl, it.username, it.apiFlavor) }
+                                .toMutableSet()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                val baseUrl = o.optString("baseUrl").trim()
+                                val pin = o.optString("pinnedCertSha256").trim()
+                                if (RemoteClient.validateBaseUrlSecurity(baseUrl, pin) != null) continue
+                                val username = o.optString("username")
+                                val flavor = o.optString("apiFlavor", "QBT_V2")
+                                val key = Triple(baseUrl, username, flavor)
+                                if (existingKeys.add(key)) {
+                                    val pass = o.optString("password")
+                                    val enc = if (pass.isNotBlank()) {
+                                        KeystoreCrypto.encryptResult(pass, aad = "remote_profile_password").getOrThrow()
+                                    } else ""
+                                    database.remoteProfileDao().insert(
+                                        RemoteProfileEntity(
+                                            name = o.optString("name", baseUrl).ifBlank { baseUrl },
+                                            baseUrl = baseUrl,
+                                            username = username,
+                                            passwordEnc = enc,
+                                            apiFlavor = flavor,
+                                            pinnedCertSha256 = pin
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
@@ -973,12 +1195,12 @@ class DriftViewModel(
                     }
                 }
                 onRequestRefresh()
-                val note = if (restoredSafFolderCount > 0) {
-                    "Backup restored (re-authorize $restoredSafFolderCount SAF watch folder(s))"
-                } else {
-                    "Encrypted backup restored"
+                val notes = buildList {
+                    if (restoredFolderCount > 0) add("review & re-enable $restoredFolderCount watch folder(s)")
+                    if (securityDowngradesBlocked) add("stricter local privacy settings preserved")
                 }
-                _messages.tryEmit(note)
+                val msg = if (notes.isEmpty()) "Encrypted backup restored" else "Backup restored (${notes.joinToString("; ")})"
+                _messages.tryEmit(msg)
             }.onFailure { err ->
                 _messages.tryEmit(err.message ?: "Restore failed (wrong passphrase?)")
             }

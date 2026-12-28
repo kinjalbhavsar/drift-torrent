@@ -82,11 +82,15 @@ class MainActivity : AppCompatActivity() {
             )
         )
         super.onCreate(savedInstanceState)
+        if (app.shouldApplySecureScreenSync()) {
+            applySecureFlag(true)
+        }
         app.engineRepo.ensureStarted()
 
         // Fail-closed: hold any incoming intent until lock status is verified & unlocked.
-        // Only enqueue on fresh launch so rotation/locale recreation never re-opens a consumed sheet.
-        isFreshLaunch = savedInstanceState == null
+        // Only enqueue on fresh launch not coming from Recents history.
+        isFreshLaunch = savedInstanceState == null &&
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
         if (isFreshLaunch) {
             pendingIntent = intent
         }
@@ -94,7 +98,8 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val s = app.settingsRepo.settings.first()
             applyLocale(s.appLanguageTag)
-            applySecureFlag(s.secureScreen)
+            app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+            applySecureFlag(s.secureScreen || s.biometricLock)
             if (s.biometricLock && !app.isUnlocked.value) {
                 lockedState = true
                 unlocked = false
@@ -123,7 +128,8 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             app.settingsRepo.settings.collect { s ->
-                applySecureFlag(s.secureScreen)
+                app.updateSecureScreenCache(s.secureScreen, s.biometricLock)
+                applySecureFlag(s.secureScreen || s.biometricLock)
             }
         }
 
@@ -165,7 +171,6 @@ class MainActivity : AppCompatActivity() {
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
                     notifRequested = true
-                    app.suppressRelockForExternalPicker()
                     runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 }
             }
@@ -225,8 +230,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        app.clearRelockSuppression()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations && app.isBiometricLockEnabledSync()) {
+            app.onActivityStoppedNonConfig()
+        }
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         setIntent(intent)
         pendingIntent = intent
         if (unlocked && !lockedState && lockStateLoaded) {
@@ -277,9 +295,28 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun isDisallowedExternalUri(uri: Uri): Boolean {
+        val selfAuthority = "${packageName}.fileprovider"
+        if (uri.scheme.equals("content", ignoreCase = true) &&
+            uri.authority.equals(selfAuthority, ignoreCase = true)
+        ) {
+            return true
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path ?: return true
+            val targetCanon = runCatching { java.io.File(path).canonicalPath }.getOrNull() ?: return true
+            val dataCanon = runCatching { dataDir.canonicalPath }.getOrNull()
+            if (dataCanon != null && (targetCanon == dataCanon || targetCanon.startsWith("$dataCanon/"))) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun consumePendingIntent() {
         val intent = pendingIntent ?: return
         pendingIntent = null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val action = intent.action ?: return
         when (action) {
             Intent.ACTION_VIEW -> {
@@ -287,14 +324,20 @@ class MainActivity : AppCompatActivity() {
                 if (uri.scheme.equals("magnet", ignoreCase = true)) {
                     viewModel.inspectMagnet(uri.toString())
                 } else {
-                    // Read .torrent URI off main thread with strict 16 MB cap.
+                    if (isDisallowedExternalUri(uri)) {
+                        viewModel.showMessage("Blocked unsupported internal URI")
+                        return
+                    }
+                    // Read .torrent URI off main thread with strict 16 MB cap and 10s timeout.
                     lifecycleScope.launch {
-                        val bytes = withContext(Dispatchers.IO) {
-                            runCatching {
-                                contentResolver.openInputStream(uri)?.use {
-                                    StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                                }
-                            }.getOrNull()
+                        val bytes = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    contentResolver.openInputStream(uri)?.use {
+                                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                    }
+                                }.getOrNull()
+                            }
                         }
                         if (bytes != null && bytes.isNotEmpty()) {
                             viewModel.inspectTorrentBytes(bytes)

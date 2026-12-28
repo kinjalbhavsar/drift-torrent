@@ -6,6 +6,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -27,7 +28,8 @@ private const val MAX_FEED_BYTES = 4L * 1024L * 1024L
 
 /**
  * Fetches enabled RSS/Atom feeds via Rust `fetchUrlGated` (enforces VPN kill switch, proxy,
- * IP blocklist, HTTPS-only, SSRF guard, and body cap), honors `refreshMinutes`, and updates
+ * IP blocklist, HTTPS-only, SSRF guard, and body cap), honors `refreshMinutes`, re-evaluates
+ * include/exclude regex filters on every sync while preserving `downloaded`, and updates
  * `downloaded` status accurately.
  */
 class RssSyncWorker(
@@ -72,18 +74,25 @@ class RssSyncWorker(
                 val filter = RssParser.CompiledFilter(feed.includeRegex, feed.excludeRegex)
                 for (entry in items) {
                     val existing = itemDao.findByFeedAndGuid(feed.id, entry.guid)
-                    val matched = existing?.matched ?: filter.matches(entry.title)
-                    val rowId = existing?.id ?: itemDao.insert(
-                        RssItemEntity(
-                            feedId = feed.id,
-                            guid = entry.guid,
-                            title = entry.title,
-                            link = entry.link,
-                            publishedEpochMs = now,
-                            matched = matched,
-                            downloaded = false
+                    val matched = filter.matches(entry.title)
+                    val rowId = if (existing != null) {
+                        if (existing.matched != matched || existing.title != entry.title || existing.link != entry.link) {
+                            itemDao.updateItemMatch(existing.id, entry.title, entry.link, matched)
+                        }
+                        existing.id
+                    } else {
+                        itemDao.insert(
+                            RssItemEntity(
+                                feedId = feed.id,
+                                guid = entry.guid,
+                                title = entry.title,
+                                link = entry.link,
+                                publishedEpochMs = now,
+                                matched = matched,
+                                downloaded = false
+                            )
                         )
-                    )
+                    }
                     val alreadyDownloaded = existing?.downloaded ?: false
                     if (matched && feed.autoDownload && !alreadyDownloaded) {
                         val added = runCatching {
@@ -116,6 +125,7 @@ class RssSyncWorker(
 
     companion object {
         private const val UNIQUE_NAME = "drift_rss_sync"
+        private const val UNIQUE_RUN_NOW_NAME = "drift_rss_sync_now"
         private const val KEY_FORCE = "force"
 
         private fun networkConstraints(): Constraints =
@@ -139,7 +149,11 @@ class RssSyncWorker(
                 .setConstraints(networkConstraints())
                 .setInputData(workDataOf(KEY_FORCE to force))
                 .build()
-            WorkManager.getInstance(context).enqueue(req)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_RUN_NOW_NAME,
+                ExistingWorkPolicy.KEEP,
+                req
+            )
         }
     }
 }
@@ -206,7 +220,6 @@ class WatchFolderWorker(
                                 }
                             }.onFailure { err ->
                                 if (isNonTransientTorrentError(err)) {
-                                    // Record corrupt fingerprint so it isn't retried forever, keeping source file intact.
                                     importedDao.insert(WatchedImportedEntity(folder.id, fp, now))
                                 }
                             }
@@ -258,6 +271,7 @@ class WatchFolderWorker(
 
     companion object {
         private const val UNIQUE_NAME = "drift_watch_folder"
+        private const val UNIQUE_RUN_NOW_NAME = "drift_watch_folder_now"
 
         fun schedulePeriodic(context: Context) {
             val req = PeriodicWorkRequestBuilder<WatchFolderWorker>(15, TimeUnit.MINUTES).build()
@@ -269,16 +283,20 @@ class WatchFolderWorker(
         }
 
         fun runNow(context: Context) {
-            val req = androidx.work.OneTimeWorkRequestBuilder<WatchFolderWorker>().build()
-            WorkManager.getInstance(context).enqueue(req)
+            val req = OneTimeWorkRequestBuilder<WatchFolderWorker>().build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_RUN_NOW_NAME,
+                ExistingWorkPolicy.KEEP,
+                req
+            )
         }
     }
 }
 
 /**
  * Safely restores engine state after device reboot when `startOnBoot` is enabled.
- * Never starts a foreground service directly from `BOOT_COMPLETED` when restricted on Android 12+;
- * instead posts an alert notification letting the user tap to resume.
+ * Delegates background service/UIDT activation and failure alerting to `refreshNowOnce()`
+ * so duplicate notifications are never posted.
  */
 class BootResumeWorker(
     appContext: Context,
@@ -294,25 +312,6 @@ class BootResumeWorker(
         app.engineRepo.ensureStarted()
         app.engineRepo.awaitReady() ?: return@withContext Result.retry()
         app.engineRepo.refreshNowOnce()
-        val snap = app.engineRepo.snapshot.value
-        val active = snap.torrents.filter { it.state.isActive }
-        val vpnBlocked = snap.torrents.any { it.state == dev.drift.torrent.engine.TorrentStatus.BLOCKED_BY_VPN }
-        if (active.isNotEmpty() || vpnBlocked) {
-            val remaining = active.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
-            val started = TransferCoordinator.ensureBackgroundActive(
-                context = applicationContext,
-                estimatedRemainingBytes = remaining,
-                wifiOnly = settings.wifiOnly,
-                webUiRunning = app.engineRepo.webUiStatus.value.running
-            )
-            if (!started) {
-                NotificationChannels.postAlert(
-                    applicationContext,
-                    applicationContext.getString(R.string.app_name),
-                    "${active.size.coerceAtLeast(1)} transfer(s) ready to resume — tap to open Drift"
-                )
-            }
-        }
         Result.success()
     }
 

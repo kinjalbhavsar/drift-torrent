@@ -213,6 +213,7 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                     runCatching {
                         watchFolderPicker.launch(null)
                     }.onFailure {
+                        (context.applicationContext as? dev.drift.torrent.DriftApplication)?.clearRelockSuppression()
                         viewModel.notifyMessage(noPickerMsg)
                     }
                 }) {

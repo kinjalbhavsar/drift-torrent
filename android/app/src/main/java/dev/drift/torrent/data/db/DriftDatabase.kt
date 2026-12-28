@@ -56,6 +56,9 @@ interface RssItemDao {
     @Query("UPDATE rss_items SET downloaded = 1 WHERE id = :id")
     suspend fun markDownloaded(id: Long)
 
+    @Query("UPDATE rss_items SET title = :title, link = :link, matched = :matched WHERE id = :id")
+    suspend fun updateItemMatch(id: Long, title: String, link: String, matched: Boolean)
+
     @Query("DELETE FROM rss_items WHERE feedId = :feedId")
     suspend fun deleteForFeed(feedId: Long)
 }
@@ -117,6 +120,9 @@ interface ExportedTorrentDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: ExportedTorrentEntity)
+
+    @Query("DELETE FROM exported_torrents WHERE infoHash = :infoHash")
+    suspend fun deleteForHash(infoHash: String)
 }
 
 @Dao
@@ -132,6 +138,9 @@ interface TorrentTagDao {
 
     @Delete
     suspend fun delete(entity: TorrentTagEntity)
+
+    @Query("DELETE FROM torrent_tags WHERE infoHash = :infoHash")
+    suspend fun deleteForHash(infoHash: String)
 }
 
 @Dao
@@ -197,7 +206,7 @@ interface RemoteProfileDao {
         SearchIndexerEntity::class,
         RemoteProfileEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class DriftDatabase : RoomDatabase() {
@@ -212,6 +221,29 @@ abstract class DriftDatabase : RoomDatabase() {
     abstract fun remoteProfileDao(): RemoteProfileDao
 
     companion object {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `exported_torrents_new` (
+                        `infoHash` TEXT NOT NULL,
+                        `exportedAtEpochMs` INTEGER NOT NULL,
+                        `treeUri` TEXT NOT NULL,
+                        PRIMARY KEY(`infoHash`, `treeUri`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `exported_torrents_new` (`infoHash`, `exportedAtEpochMs`, `treeUri`)
+                    SELECT `infoHash`, `exportedAtEpochMs`, `treeUri` FROM `exported_torrents`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `exported_torrents`")
+                db.execSQL("ALTER TABLE `exported_torrents_new` RENAME TO `exported_torrents`")
+            }
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -302,7 +334,7 @@ abstract class DriftDatabase : RoomDatabase() {
                     DriftDatabase::class.java,
                     "drift.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

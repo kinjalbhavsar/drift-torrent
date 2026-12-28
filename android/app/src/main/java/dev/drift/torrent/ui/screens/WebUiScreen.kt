@@ -79,9 +79,10 @@ fun WebUiScreen(viewModel: DriftViewModel) {
     val status = state.webUiStatus
     val settings = state.settings
     val remoteProfiles by viewModel.remoteProfiles.collectAsStateWithLifecycle()
-    val remoteTorrents by viewModel.remoteTorrents.collectAsStateWithLifecycle()
-    val activeRemoteId by viewModel.activeRemoteProfileId.collectAsStateWithLifecycle()
-    val isLoadingRemote by viewModel.isLoadingRemote.collectAsStateWithLifecycle()
+    val remoteUi by viewModel.remoteUiState.collectAsStateWithLifecycle()
+    val remoteTorrents = remoteUi.rows
+    val activeRemoteId = remoteUi.profileId
+    val isLoadingRemote = remoteUi.loading
     val activeRemoteProfile = remoteProfiles.find { it.id == activeRemoteId }
 
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
@@ -99,7 +100,7 @@ fun WebUiScreen(viewModel: DriftViewModel) {
 
     val lanIp by produceState(initialValue = "127.0.0.1", key1 = ipRefreshKey, key2 = state.networkState) {
         value = withContext(Dispatchers.IO) {
-            DriftEngineRepository.localIpv4Address() ?: "127.0.0.1"
+            DriftEngineRepository.localIpv4Address(context) ?: "127.0.0.1"
         }
     }
     val hasLanIp = lanIp != "127.0.0.1"
@@ -401,7 +402,15 @@ fun WebUiScreen(viewModel: DriftViewModel) {
                             style = MaterialTheme.typography.titleMedium
                         )
                     }
-                    if (remoteTorrents.isEmpty() && !isLoadingRemote) {
+                    if (!remoteUi.error.isNullOrBlank()) {
+                        item {
+                            Text(
+                                remoteUi.error.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else if (remoteTorrents.isEmpty() && !isLoadingRemote) {
                         item {
                             Text(
                                 "No torrents reported by ${prof.name}.",
@@ -468,6 +477,9 @@ fun WebUiScreen(viewModel: DriftViewModel) {
         var pass by remember { mutableStateOf("") }
         var flavor by remember { mutableStateOf("QBT_V2") }
         var pin by remember { mutableStateOf("") }
+        val urlErr = dev.drift.torrent.platform.RemoteClient.validateBaseUrlSecurity(baseUrl, pin)
+        val isPublicHttp = baseUrl.trim().startsWith("http://", ignoreCase = true) &&
+            !dev.drift.torrent.platform.TorznabClient.isPrivateHostUrl(baseUrl)
 
         AlertDialog(
             onDismissRequest = { showAddProfile = false },
@@ -483,7 +495,18 @@ fun WebUiScreen(viewModel: DriftViewModel) {
                         }
                     }
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true)
-                    OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL") }, singleLine = true)
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("Base URL") },
+                        isError = baseUrl.length > 8 && urlErr != null,
+                        supportingText = when {
+                            baseUrl.length > 8 && urlErr != null -> ({ Text(urlErr) })
+                            isPublicHttp -> ({ Text("Warning: unencrypted HTTP sends credentials in cleartext", color = MaterialTheme.colorScheme.error) })
+                            else -> null
+                        },
+                        singleLine = true
+                    )
                     OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username") }, singleLine = true)
                     OutlinedTextField(value = pass, onValueChange = { pass = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
                     OutlinedTextField(value = pin, onValueChange = { pin = it }, label = { Text("TLS SHA-256 Pin (optional)") }, singleLine = true)
@@ -491,10 +514,7 @@ fun WebUiScreen(viewModel: DriftViewModel) {
             },
             confirmButton = {
                 Button(
-                    enabled = name.isNotBlank() && (
-                        baseUrl.trim().startsWith("http://", ignoreCase = true) ||
-                            baseUrl.trim().startsWith("https://", ignoreCase = true)
-                        ),
+                    enabled = name.isNotBlank() && urlErr == null,
                     onClick = {
                         viewModel.addRemoteProfile(name, baseUrl, user, pass, flavor, pin)
                         showAddProfile = false

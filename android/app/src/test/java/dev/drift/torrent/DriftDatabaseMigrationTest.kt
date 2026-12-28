@@ -133,12 +133,12 @@ class DriftDatabaseMigrationTest {
         v1Helper.close()
 
         val db = Room.databaseBuilder(context, DriftDatabase::class.java, dbName)
-            .addMigrations(DriftDatabase.MIGRATION_1_2)
+            .addMigrations(DriftDatabase.MIGRATION_1_2, DriftDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
         try {
-            // Triggers open + MIGRATION_1_2 + Room table schema validation.
+            // Triggers open + MIGRATION_1_2 + MIGRATION_2_3 + Room table schema validation.
             assertEquals(1, db.rssFeedDao().getAll().size)
             assertTrue(db.rssItemDao().exists(1L, "g1"))
             assertFalse(db.rssItemDao().exists(999L, "g_orphan"))
@@ -154,8 +154,14 @@ class DriftDatabaseMigrationTest {
             assertFalse(db.watchedImportedDao().exists(1L, "a.torrent|100|1"))
             assertTrue(db.watchedImportedDao().exists(2L, "b.torrent|200|2"))
 
-            db.exportedTorrentDao().insert(ExportedTorrentEntity("abc", 5000L, "content://tree/out"))
-            assertTrue(db.exportedTorrentDao().exists("abc", "content://tree/out"))
+            // Verify v3 composite primary key (infoHash, treeUri) allows exporting to multiple trees.
+            db.exportedTorrentDao().insert(ExportedTorrentEntity("abc", 5000L, "content://tree/out1"))
+            db.exportedTorrentDao().insert(ExportedTorrentEntity("abc", 5001L, "content://tree/out2"))
+            assertTrue(db.exportedTorrentDao().exists("abc", "content://tree/out1"))
+            assertTrue(db.exportedTorrentDao().exists("abc", "content://tree/out2"))
+            db.exportedTorrentDao().deleteForHash("abc")
+            assertFalse(db.exportedTorrentDao().exists("abc", "content://tree/out1"))
+            assertFalse(db.exportedTorrentDao().exists("abc", "content://tree/out2"))
 
             db.searchIndexerDao().insert(SearchIndexerEntity(name = "NAS", baseUrl = "http://nas:9696/1/api"))
             assertEquals(1, db.searchIndexerDao().getAll().size)
@@ -268,7 +274,7 @@ class DriftDatabaseMigrationTest {
         v1Helper.close()
 
         val db = Room.databaseBuilder(context, DriftDatabase::class.java, dbName)
-            .addMigrations(DriftDatabase.MIGRATION_1_2)
+            .addMigrations(DriftDatabase.MIGRATION_1_2, DriftDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         try {
