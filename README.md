@@ -43,23 +43,23 @@ A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, f
 | **Magnets & Discovery** | BEP 9 `ut_metadata` (hex & Base32), BEP 11 `ut_pex`, BEP 5/42 Mainline DHT with global UDP rate limiting & token rotation |
 | **Trackers** | HTTP/HTTPS (`rustls` + `ring`, redirects, chunked decoding, HTTPS-only toggle) & BEP 15 UDP |
 | **Encryption** | Full MSE/PE Diffie-Hellman + RC4-drop1024 (`Off`, `Prefer`, `Require`) — both initiator & multi-infohash responder |
-| **Private Torrents** | Strict BEP 27 enforcement: automatically disables DHT, PEX, and LSD |
-| **VPN Kill Switch** | App-level `TRANSPORT_VPN` monitoring cutting active peer sockets immediately on drop + shortcut to Android's OS-level *Always-on VPN + Block connections without VPN* |
-| **Proxy & DNS Safety** | SOCKS5 (`ATYP=0x03` remote DNS tunneling) & HTTP CONNECT; skips unproxied UDP trackers & DHT when tracker proxy is active |
-| **Storage Safety** | CWE-22 path-traversal sanitizer (`..`, absolute paths, drive prefixes, NUL/control chars, symlink rejection on create); `.drift.parts` sidecar avoids creating skipped files |
-| **Local Streaming** | `127.0.0.1` ephemeral port with 128-bit capability URL, `HEAD`/`GET`, `206 Partial Content`, seek-aware picker cursor |
-| **Remote WebUI** | Disabled by default; PBKDF2-HMAC-SHA256 (100k iters), `HttpOnly; SameSite=Strict` cookie, 5-failure → 300s HTTP `429` lockout, zero external CDN dependencies |
-| **Android Hardening** | `android:allowBackup="false"`, BiometricPrompt lock, `FLAG_SECURE`, Android Keystore AES-256-GCM secrets, executable-file open warning (`.apk`, `.sh`, `.jar`, etc.) |
+| **Private Torrents** | BEP 27 enforcement: disables DHT, PEX, and LSD for `.torrent` files and dynamically purges non-tracker peers and disables PEX if BEP 9 magnet metadata sets `private=1` |
+| **VPN Kill Switch** | App-level `TRANSPORT_VPN` (`VALIDATED` + `NOT_SUSPENDED`) monitoring cutting peer, DHT bootstrap, MSE `Require`, and LAN cast traffic on drop + shortcut to Android's OS-level *Always-on VPN + Block connections without VPN*. Note: `TRANSPORT_VPN` reports interface presence (including split-tunnel or local DNS-filtering VPNs), so OS-level Always-on VPN is recommended for strict tunnel enforcement. |
+| **Proxy & DNS Safety** | SOCKS5 (`ATYP=0x03` remote DNS tunneling) & HTTP CONNECT; skips unproxied UDP trackers & DHT when tracker proxy is active; fails closed by default (`proxyKillSwitch = true`) when a proxy kind is configured without a valid host |
+| **Storage Safety** | CWE-22 path-traversal sanitizer, `O_NOFOLLOW`/`openat` traversal, `FdCache` read-write upgrade, non-destructive `move_storage` (`EXDEV`-only copy), non-destructive SAF export (unique sibling naming), and `.drift.parts` sidecar under `state_dir/parts/` |
+| **Local Streaming** | `127.0.0.1` ephemeral port with 128-bit capability URL, `HEAD`/`GET`, `206 Partial Content`, seek-aware picker cursor, connection limits, and write timeouts |
+| **Remote WebUI** | Disabled by default; PBKDF2-HMAC-SHA256 (100k iters), `HttpOnly; SameSite=Strict` cookie, pre-auth route/body caps, `Origin`↔`Host` matching, IPv4/IPv6 `/64` + loopback-unified 429 lockout, persisted self-signed TLS cert with SANs, CSP, and zero external CDN dependencies |
+| **Android Hardening** | `android:allowBackup="false"`, BiometricPrompt lock with `ACTION_SCREEN_OFF`/keyguard relock and short external-picker grace period, synchronous `FLAG_SECURE` when `secureScreen` or `biometricLock` is enabled, redacted `VISIBILITY_PRIVATE` notifications with authenticated actions, Android Keystore AES-256-GCM secrets (per-field AAD), and expanded risky-file open warnings |
 
 ---
 
 ## Android Platform Compliance
 
 - **SDK Target:** `minSdk = 31` (Android 12+), `compileSdk = 36`, `targetSdk = 36`.
-- **16 KB Memory Page Sizes:** Both `libdrift_core.so` (built with NDK `29.0.14206865` + `-Wl,-z,max-page-size=16384`) and `libjnidispatch.so` (JNA `5.19.1`) ship uncompressed (`useLegacyPackaging = false`) with verified `0x4000` ELF LOAD alignment.
-- **Background Transfers:** Uses **User-Initiated Data Transfer (UIDT)** jobs (`JobScheduler` + `setUserInitiated(true)`) on Android 14–16 to stay exempt from App Standby Buckets and the 6-hour `dataSync` foreground service limit, with `DriftForegroundService` fallback (including Android 15+ `onTimeout()` graceful checkpointing).
+- **16 KB Memory Page Sizes:** Both `libdrift_core.so` (built with NDK `29.0.14206865` + `-Wl,-z,max-page-size=16384`) and `libjnidispatch.so` (JNA `5.19.1`) ship uncompressed (`useLegacyPackaging = false`) with verified `0x4000` ELF LOAD alignment and 16 KB ZIP offset alignment (`scripts/verify-16kb.sh`).
+- **Background Transfers:** Uses **User-Initiated Data Transfer (UIDT)** jobs (`JobScheduler` + `setUserInitiated(true)`, `removeCapability(NET_CAPABILITY_NOT_VPN)`) on Android 14–16 to keep transfers running over VPNs and exempt from App Standby Buckets and the 6-hour `dataSync` foreground service limit, with `DriftForegroundService` fallback (including Android 15+ `onTimeout()` independent main-thread stop timer) for API 31–33 and active LAN WebUI sessions.
 - **Dual Distribution Flavors:**
-  - `play` (`dev.drift.torrent`): Strictly Google Play compliant — Scoped Storage, MediaStore `Downloads/Drift` export, and SAF `ACTION_OPEN_DOCUMENT_TREE`. **No** `MANAGE_EXTERNAL_STORAGE`.
+  - `play` (`dev.drift.torrent`): Strictly Google Play compliant — Scoped Storage, MediaStore `Downloads/Drift` export, and SAF `ACTION_OPEN_DOCUMENT_TREE`. **No** `MANAGE_EXTERNAL_STORAGE`. Free-form filesystem paths (`Add`, `Move Storage`, `Create .torrent`) are restricted to the `foss` flavor, and app-internal private directories are blocked on all flavors.
   - `foss` (`dev.drift.torrent.foss`): Adds optional `MANAGE_EXTERNAL_STORAGE` for direct POSIX access to external SD cards and arbitrary folders.
 
 ---
@@ -68,24 +68,24 @@ A polished, modern, secure, ad-free BitTorrent client for **Android** (phones, f
 
 Drift includes a dedicated `TvMainActivity` (`LEANBACK_LAUNCHER`) built with **Compose for TV Material 3 (`1.1.0`)**:
 - Overscan-safe margins (`48dp` horizontal / `27dp` vertical) with clear D-Pad focus highlights
-- Live transfer grid with speed stats & VPN badge
-- Direct streaming handoff to external TV video players
-- **Add from Phone (QR)** view spinning up the password-protected LAN WebUI with a large scannable QR code
+- Live transfer grid with speed stats & `VPN interface active` / `Direct` / `VPN BLOCKED` badge
+- Built-in Media3 ExoPlayer playback (`MediaPlayerActivity`) resolving capability stream URLs in-process after unlock; opening non-media/executable files on TV is blocked
+- **Add from Phone (QR)** view starting the encrypted LAN WebUI with an ephemeral in-memory 10-minute pairing PIN (does not overwrite saved WebUI passwords) and a large scannable QR code
+- Battery-less TV handling (`pauseOnLowBattery` defaults off on Leanback and ignores invalid battery capacity reports)
 
 ---
 
 ## Build & Verify
 
 ### Prerequisites
-- Rust `1.85+` with targets: `aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`
+- Rust `1.88+` with targets: `aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`
 - `cargo-ndk` v4+
 - Android SDK Platform 36 & NDK `29.0.14206865`
 - JDK 17+
 
 ### 1. Run Rust Unit & E2E Swarm Tests
 ```bash
-cd rust
-cargo test --workspace
+(cd rust && cargo test --workspace)
 ```
 
 ### 2. Cross-Compile Rust Core & Generate UniFFI Kotlin Bindings
@@ -96,10 +96,7 @@ cargo test --workspace
 
 ### 3. Build & Test Android APKs
 ```bash
-cd android
-./gradlew testPlayDebugUnitTest testFossDebugUnitTest
-./gradlew assemblePlayDebug assembleFossDebug assemblePlayRelease
-./gradlew lintPlayDebug
+(cd android && ./gradlew testPlayDebugUnitTest testFossDebugUnitTest assemblePlayDebug assembleFossDebug assemblePlayRelease assembleFossRelease lintPlayDebug)
 ```
 
 ### 4. Verify 16 KB Alignment Inside Built APKs

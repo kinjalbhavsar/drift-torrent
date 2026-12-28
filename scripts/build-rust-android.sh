@@ -80,5 +80,7 @@ PY
 fi
 
 echo "Verifying generated outputs:"
-ls -lh "${JNILIBS_DIR}"/*/libdrift_core.so
+if [[ "${BINDINGS_ONLY}" == "false" ]]; then
+  ls -lh "${JNILIBS_DIR}"/*/libdrift_core.so
+fi
 find "${KOTLIN_OUT}/uniffi/drift_core" -maxdepth 2 -name "*.kt"
