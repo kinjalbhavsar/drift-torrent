@@ -93,6 +93,21 @@ class NetworkGuardTest {
     @Test
     fun isVpnActiveSnapshotReturnsFalseWhenNoVpnAndTrueWhenVpnPresent() {
         val context: Context = RuntimeEnvironment.getApplication()
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+        val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+        shadowCm.setNetworkCapabilities(cm.activeNetwork, org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().apply {
+            val s = org.robolectric.Shadows.shadowOf(this)
+            s.addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        })
         assertFalse(NetworkGuard.isVpnActiveSnapshot(context))
+
+        val vpnCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().apply {
+            val s = org.robolectric.Shadows.shadowOf(this)
+            s.addTransportType(android.net.NetworkCapabilities.TRANSPORT_VPN)
+            s.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            s.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+        }
+        shadowCm.setNetworkCapabilities(cm.activeNetwork, vpnCaps)
+        assertTrue(NetworkGuard.isVpnActiveSnapshot(context))
     }
 }

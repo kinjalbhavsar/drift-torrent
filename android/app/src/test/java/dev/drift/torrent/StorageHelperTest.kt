@@ -101,7 +101,11 @@ class StorageHelperTest {
         // Default check (saveDir / moveDir / outputPath / settings) must still block create_src.
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, stagedFile.absolutePath))
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, stagingRoot.absolutePath, allowCreateStaging = true))
-        // Only createTorrent sourcePath opt-in allows files strictly inside cacheDir/create_src.
+        // Only createTorrent sourcePath opt-in allows files strictly inside cacheDir/create_src (including per-attempt UUID subdirs).
+        val uuidStagedFile = File(File(stagingRoot, "123e4567-e89b-12d3-a456-426614174000"), "sample.iso")
+        assertTrue(StorageHelper.isCreateTorrentStagingPath(context, uuidStagedFile.absolutePath))
+        assertTrue(StorageHelper.isInternalAppPrivatePath(context, uuidStagedFile.absolutePath))
+        assertFalse(StorageHelper.isInternalAppPrivatePath(context, uuidStagedFile.absolutePath, allowCreateStaging = true))
         assertFalse(StorageHelper.isInternalAppPrivatePath(context, stagedFile.absolutePath, allowCreateStaging = true))
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, File(context.cacheDir, "other/file.iso").absolutePath, allowCreateStaging = true))
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, context.cacheDir.absolutePath, allowCreateStaging = true))
