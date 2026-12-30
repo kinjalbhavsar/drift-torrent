@@ -21,12 +21,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Dual-flavor storage helper with StatFs free-space queries, canonicalPath containment,
  * DISPLAY_NAME resolution, sensitive clipboard flags, recursive SAF export, and risky-file checks.
  */
 object StorageHelper {
+    private val activeSafTempNames = ConcurrentHashMap.newKeySet<String>()
+    private val sweptSafTrees = ConcurrentHashMap.newKeySet<String>()
+    private val orphanedDriftPartRegex = Regex("^\\.drift-part-[0-9a-f]{8}-.+$")
+
     private val HIGH_RISK_EXTENSIONS = setOf(
         "apk", "apks", "apkm", "xapk", "aab", "apex",
         "sh", "dex", "jar", "exe", "bat", "msi", "so",
@@ -201,53 +206,70 @@ object StorageHelper {
             finalName = "$stem ($suffix)$ext"
             suffix++
         }
-        val tempName = ".drift-part-${java.util.UUID.randomUUID().toString().take(8)}-$finalName"
-        val tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
-        if (!tempDoc.isFile) {
-            runCatching { tempDoc.delete() }
-            return false
-        }
-        val expectedLen = sourceFile.length()
-        var finalized = false
-        return runCatching {
-            val pfd = context.contentResolver.openFileDescriptor(tempDoc.uri, "w")
-                ?: error("Output descriptor unavailable")
-            pfd.use { fd ->
-                val st = runCatching { android.system.Os.fstatvfs(fd.fileDescriptor) }.getOrNull()
-                if (st != null && expectedLen > 0L && st.f_blocks > 0L) {
-                    val blockSize = if (st.f_frsize > 0L) st.f_frsize else st.f_bsize
-                    if (blockSize > 0L && st.f_bavail >= 0L && st.f_bavail <= Long.MAX_VALUE / blockSize) {
-                        val availBytes = st.f_bavail * blockSize
-                        if (availBytes < expectedLen) {
-                            error("Insufficient space on SAF destination")
-                        }
+        val dirKey = dir.uri.toString()
+        if (sweptSafTrees.add(dirKey)) {
+            runCatching {
+                dir.listFiles().forEach { child ->
+                    val name = child.name ?: return@forEach
+                    if (child.isFile && orphanedDriftPartRegex.matches(name) && !activeSafTempNames.contains(name)) {
+                        runCatching { child.delete() }
                     }
                 }
-                java.io.FileOutputStream(fd.fileDescriptor).use { out ->
-                    sourceFile.inputStream().use { input -> input.copyTo(out) }
-                    out.flush()
-                    runCatching { fd.fileDescriptor.sync() }
-                }
             }
-            val renamed = runCatching {
-                android.provider.DocumentsContract.renameDocument(
-                    context.contentResolver,
-                    tempDoc.uri,
-                    finalName
-                )
-            }.getOrNull()
-            if (renamed != null) {
-                finalized = true
-                true
-            } else {
+        }
+        val tempName = ".drift-part-${java.util.UUID.randomUUID().toString().take(8)}-$finalName"
+        activeSafTempNames.add(tempName)
+        var tempDoc: DocumentFile? = null
+        var finalized = false
+        try {
+            tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
+            if (!tempDoc.isFile) {
+                runCatching { tempDoc.delete() }
+                return false
+            }
+            val expectedLen = sourceFile.length()
+            val docRef = tempDoc
+            return runCatching {
+                val pfd = context.contentResolver.openFileDescriptor(docRef.uri, "w")
+                    ?: error("Output descriptor unavailable")
+                pfd.use { fd ->
+                    val st = runCatching { android.system.Os.fstatvfs(fd.fileDescriptor) }.getOrNull()
+                    if (st != null && expectedLen > 0L && st.f_blocks > 0L) {
+                        val blockSize = if (st.f_frsize > 0L) st.f_frsize else st.f_bsize
+                        if (blockSize > 0L && st.f_bavail >= 0L && st.f_bavail <= Long.MAX_VALUE / blockSize) {
+                            val availBytes = st.f_bavail * blockSize
+                            if (availBytes < expectedLen) {
+                                error("Insufficient space on SAF destination")
+                            }
+                        }
+                    }
+                    java.io.FileOutputStream(fd.fileDescriptor).use { out ->
+                        sourceFile.inputStream().use { input -> input.copyTo(out) }
+                        out.flush()
+                        runCatching { fd.fileDescriptor.sync() }
+                    }
+                }
+                val renamed = runCatching {
+                    android.provider.DocumentsContract.renameDocument(
+                        context.contentResolver,
+                        docRef.uri,
+                        finalName
+                    )
+                }.getOrNull()
+                if (renamed != null) {
+                    finalized = true
+                    true
+                } else {
+                    false
+                }
+            }.getOrElse {
                 false
             }
-        }.getOrElse {
-            false
-        }.also {
-            if (!finalized) {
+        } finally {
+            if (!finalized && tempDoc != null) {
                 runCatching { tempDoc.delete() }
             }
+            activeSafTempNames.remove(tempName)
         }
     }
 

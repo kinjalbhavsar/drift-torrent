@@ -112,6 +112,37 @@ sealed class IncomingAddRequest {
     data class TorrentBytes(val bytes: ByteArray) : IncomingAddRequest()
 }
 
+data class AddTorrentDraft(
+    val magnetOrUrlInput: String = "",
+    val torrentBytes: ByteArray? = null,
+    val inspected: InspectedTorrentUi? = null,
+    val priorities: List<FilePriorityModel> = emptyList(),
+    val saveDir: String = "",
+    val tagInput: String = "",
+    val sequential: Boolean = false,
+    val directPlayRam: Boolean = false,
+    val startImmediately: Boolean = true,
+    val fetchingUrl: Boolean = false,
+    val errorText: String? = null,
+    val seedKey: String? = null
+)
+
+data class CreateTorrentDraft(
+    val nameOverride: String = "",
+    val trackersText: String = "udp://tracker.opentrackr.org:1337/announce",
+    val comment: String = "",
+    val isPrivate: Boolean = false,
+    val startSeeding: Boolean = false,
+    val version: TorrentVersionModel = TorrentVersionModel.HYBRID,
+    val createdVersion: TorrentVersionModel? = null,
+    val pieceSize: Long = 0L,
+    val busy: Boolean = false,
+    val hashingInFlight: Boolean = false,
+    val busyStatus: String = "Hashing pieces…",
+    val errorText: String? = null,
+    val result: CreateTorrentResultUi? = null
+)
+
 class DriftViewModel(
     private val appContext: Context? = null,
     private val engine: EngineClient,
@@ -165,6 +196,466 @@ class DriftViewModel(
     val createSourcePath = MutableStateFlow("")
     val createSourceLabel = MutableStateFlow("")
     val createTempCacheRootPath = MutableStateFlow<String?>(null)
+
+    // Hoisted TV navigation state so biometric relock preserves active TV screen and detail selection.
+    val tvSectionOrdinal = MutableStateFlow(0)
+    val tvSelectedHash = MutableStateFlow<String?>(null)
+
+    // Hoisted AddTorrentSheet draft state & picker/fetch actions running in viewModelScope.
+    val addTorrentDraft = MutableStateFlow(AddTorrentDraft())
+
+    fun updateAddTorrentDraft(transform: (AddTorrentDraft) -> AddTorrentDraft) {
+        addTorrentDraft.value = transform(addTorrentDraft.value)
+    }
+
+    fun resetAddTorrentDraft(defaultSaveDir: String = "") {
+        addTorrentDraft.value = AddTorrentDraft(saveDir = defaultSaveDir)
+    }
+
+    fun openTorrentFromUri(context: Context, uri: Uri, intoDraftOnly: Boolean = false) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    appCtx.contentResolver.openInputStream(uri)?.use {
+                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                    } ?: error("Unable to read selected file")
+                }
+            }.onSuccess { bytes ->
+                if (intoDraftOnly) {
+                    val inspectedRes = inspectTorrentBytesResult(bytes)
+                    inspectedRes.onSuccess { meta ->
+                        addTorrentDraft.value = addTorrentDraft.value.copy(
+                            torrentBytes = bytes,
+                            directPlayRam = false,
+                            inspected = meta,
+                            priorities = List(meta.files.size) { FilePriorityModel.NORMAL },
+                            errorText = null
+                        )
+                    }.onFailure { err ->
+                        addTorrentDraft.value = addTorrentDraft.value.copy(
+                            torrentBytes = bytes,
+                            directPlayRam = false,
+                            inspected = null,
+                            priorities = emptyList(),
+                            errorText = err.message ?: "Invalid .torrent file"
+                        )
+                    }
+                } else {
+                    inspectTorrentBytes(bytes)
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Unable to read .torrent file"
+                if (intoDraftOnly) {
+                    addTorrentDraft.value = addTorrentDraft.value.copy(errorText = msg)
+                } else {
+                    _messages.tryEmit(msg)
+                }
+            }
+        }
+    }
+
+    fun fetchTorrentUrlIntoDraft(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        addTorrentDraft.value = addTorrentDraft.value.copy(fetchingUrl = true, errorText = null)
+        viewModelScope.launch {
+            fetchTorrentFromUrl(trimmed)
+                .onSuccess { bytes ->
+                    inspectTorrentBytesResult(bytes)
+                        .onSuccess { meta ->
+                            addTorrentDraft.value = addTorrentDraft.value.copy(
+                                torrentBytes = bytes,
+                                directPlayRam = false,
+                                inspected = meta,
+                                priorities = List(meta.files.size) { FilePriorityModel.NORMAL },
+                                fetchingUrl = false,
+                                errorText = null
+                            )
+                        }
+                        .onFailure { err ->
+                            addTorrentDraft.value = addTorrentDraft.value.copy(
+                                fetchingUrl = false,
+                                errorText = err.message ?: "Invalid .torrent file"
+                            )
+                        }
+                }
+                .onFailure { err ->
+                    addTorrentDraft.value = addTorrentDraft.value.copy(
+                        fetchingUrl = false,
+                        errorText = err.message ?: "Failed to fetch .torrent URL"
+                    )
+                }
+        }
+    }
+
+    // Hoisted blocklist picker action (resolves display name on IO then imports).
+    fun importBlocklistFromPickedUri(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            val label = withContext(ioDispatcher) {
+                StorageHelper.queryDisplayName(appCtx, uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "blocklist"
+            }
+            importIpBlocklistFromUri(appCtx, uri, label)
+        }
+    }
+
+    // Hoisted watched folder SAF pick state & action.
+    val pendingWatchFolderDialog = MutableStateFlow<Pair<String, String>?>(null)
+
+    fun dismissWatchFolderDialog() {
+        pendingWatchFolderDialog.value = null
+    }
+
+    fun handleWatchedFolderPick(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            val granted = runCatching {
+                appCtx.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }.isSuccess
+            if (!granted) {
+                _messages.tryEmit("Could not persist folder permission")
+                return@launch
+            }
+            val label = withContext(ioDispatcher) {
+                androidx.documentfile.provider.DocumentFile.fromTreeUri(appCtx, uri)?.name ?: "Watched Folder"
+            }
+            pendingWatchFolderDialog.value = label to uri.toString()
+        }
+    }
+
+    // Hoisted CreateTorrentScreen draft state & per-attempt UUID staging/hashing jobs.
+    val createTorrentDraft = MutableStateFlow(CreateTorrentDraft())
+    private var createStagingJob: Job? = null
+    private var createDisposedDuringHash = false
+
+    fun updateCreateTorrentDraft(transform: (CreateTorrentDraft) -> CreateTorrentDraft) {
+        createTorrentDraft.value = transform(createTorrentDraft.value)
+    }
+
+    fun clearCreateStagingIfMatches(rootPath: String?) {
+        if (rootPath.isNullOrBlank()) return
+        val draft = createTorrentDraft.value
+        if (draft.hashingInFlight) {
+            createDisposedDuringHash = true
+            return
+        }
+        val target = File(rootPath)
+        viewModelScope.launch(ioDispatcher) {
+            runCatching { target.deleteRecursively() }
+        }
+        if (createTempCacheRootPath.value == rootPath) {
+            createTempCacheRootPath.value = null
+            createSourcePath.value = ""
+            createSourceLabel.value = ""
+        }
+    }
+
+    private fun sanitizeSafSegment(raw: String, fallback: String): String {
+        val cleaned = raw
+            .replace(Regex("""[/\\:*?"<>|\u0000-\u001F]"""), "_")
+            .replace("..", "_")
+            .trim { it == '.' || it.isWhitespace() }
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") fallback else cleaned
+    }
+
+    private fun allocateUniqueFile(parent: File, requestedName: String, cacheRoot: File): File {
+        val dot = requestedName.lastIndexOf('.')
+        val stem = if (dot > 0) requestedName.substring(0, dot) else requestedName
+        val ext = if (dot > 0) requestedName.substring(dot) else ""
+        var candidate = File(parent, requestedName)
+        var suffix = 1
+        while (true) {
+            if (!StorageHelper.isWithinDir(cacheRoot, candidate)) {
+                error("Unsafe destination path outside staging directory")
+            }
+            if (!candidate.exists() && candidate.createNewFile()) {
+                return candidate
+            }
+            if (suffix > 999) error("Too many filename collisions for '$requestedName'")
+            candidate = File(parent, "$stem ($suffix)$ext")
+            suffix++
+        }
+    }
+
+    private fun allocateUniqueDir(parent: File, requestedName: String, cacheRoot: File): File {
+        var candidate = File(parent, requestedName)
+        var suffix = 1
+        while (true) {
+            if (!StorageHelper.isWithinDir(cacheRoot, candidate)) {
+                error("Unsafe destination directory outside staging directory")
+            }
+            if (!candidate.exists() && candidate.mkdirs()) {
+                return candidate
+            }
+            if (suffix > 999) error("Too many folder collisions for '$requestedName'")
+            candidate = File(parent, "$requestedName ($suffix)")
+            suffix++
+        }
+    }
+
+    private fun copyStreamCheckingSpace(input: java.io.InputStream, dst: File, cacheRoot: File) {
+        if (!StorageHelper.isWithinDir(cacheRoot, dst)) {
+            error("Unsafe destination path outside staging directory")
+        }
+        dst.outputStream().use { out ->
+            val buf = ByteArray(16 * 1024)
+            var bytesSinceCheck = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                bytesSinceCheck += n
+                if (bytesSinceCheck >= 1024L * 1024L) {
+                    val free = StorageHelper.availableBytes(cacheRoot.absolutePath)
+                    if (free in 0L until (16L * 1024L * 1024L)) {
+                        error("Not enough free space to stage source files")
+                    }
+                    bytesSinceCheck = 0L
+                }
+                out.write(buf, 0, n)
+            }
+        }
+    }
+
+    fun stageCreateTorrentFile(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        createStagingJob?.cancel()
+        val prevRoot = createTempCacheRootPath.value
+        val attemptDir = File(File(appCtx.cacheDir, "create_src"), java.util.UUID.randomUUID().toString())
+        createStagingJob = viewModelScope.launch {
+            createTorrentDraft.value = createTorrentDraft.value.copy(busy = true, busyStatus = "Copying source file…", errorText = null)
+            var succeeded = false
+            try {
+                val res = withContext(ioDispatcher) {
+                    attemptDir.mkdirs()
+                    val rawName = StorageHelper.queryDisplayName(appCtx, uri)
+                        ?: uri.lastPathSegment?.substringAfterLast('/')
+                        ?: "payload.bin"
+                    val safeName = sanitizeSafSegment(rawName, "payload.bin")
+                    val free = StorageHelper.availableBytes(attemptDir.absolutePath)
+                    if (free in 0L until (16L * 1024L * 1024L)) {
+                        error("Not enough free space to stage source file")
+                    }
+                    val dst = allocateUniqueFile(attemptDir, safeName, attemptDir)
+                    appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                        copyStreamCheckingSpace(input, dst, attemptDir)
+                    } ?: error("Cannot read selected file")
+                    Triple(attemptDir.absolutePath, dst.absolutePath, rawName)
+                }
+                createTempCacheRootPath.value = res.first
+                createSourcePath.value = res.second
+                createSourceLabel.value = res.third
+                createTorrentDraft.value = createTorrentDraft.value.copy(errorText = null)
+                if (!prevRoot.isNullOrBlank() && prevRoot != res.first) {
+                    withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                        runCatching { File(prevRoot).deleteRecursively() }
+                    }
+                }
+                succeeded = true
+            } catch (t: Throwable) {
+                createTorrentDraft.value = createTorrentDraft.value.copy(errorText = t.message)
+                if (t is kotlinx.coroutines.CancellationException) throw t
+            } finally {
+                if (!succeeded) {
+                    withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                        runCatching { attemptDir.deleteRecursively() }
+                    }
+                }
+                createTorrentDraft.value = createTorrentDraft.value.copy(busy = false)
+            }
+        }
+    }
+
+    fun stageCreateTorrentFolder(context: Context, treeUri: Uri) {
+        val appCtx = context.applicationContext
+        createStagingJob?.cancel()
+        val prevRoot = createTempCacheRootPath.value
+        val attemptDir = File(File(appCtx.cacheDir, "create_src"), java.util.UUID.randomUUID().toString())
+        createStagingJob = viewModelScope.launch {
+            createTorrentDraft.value = createTorrentDraft.value.copy(busy = true, busyStatus = "Copying folder contents…", errorText = null)
+            var succeeded = false
+            try {
+                val res = withContext(ioDispatcher) {
+                    val rootDoc = androidx.documentfile.provider.DocumentFile.fromTreeUri(appCtx, treeUri)
+                        ?: error("Cannot open folder")
+                    attemptDir.mkdirs()
+                    val rawFolder = rootDoc.name ?: "folder"
+                    val folderName = sanitizeSafSegment(rawFolder, "folder")
+                    val targetDir = allocateUniqueDir(attemptDir, folderName, attemptDir)
+                    fun copyDoc(doc: androidx.documentfile.provider.DocumentFile, dstDir: File) {
+                        doc.listFiles().forEach { child ->
+                            val rawChild = child.name ?: error("Folder contains an unnamed unreadable entry")
+                            val nm = sanitizeSafSegment(rawChild, "item")
+                            if (child.isDirectory) {
+                                val childDst = allocateUniqueDir(dstDir, nm, attemptDir)
+                                copyDoc(child, childDst)
+                            } else if (child.isFile) {
+                                val uniqueDst = allocateUniqueFile(dstDir, nm, attemptDir)
+                                val input = appCtx.contentResolver.openInputStream(child.uri)
+                                    ?: error("Cannot read '$rawChild' in selected folder")
+                                input.use { copyStreamCheckingSpace(it, uniqueDst, attemptDir) }
+                            }
+                        }
+                    }
+                    copyDoc(rootDoc, targetDir)
+                    Triple(attemptDir.absolutePath, targetDir.absolutePath, rawFolder)
+                }
+                createTempCacheRootPath.value = res.first
+                createSourcePath.value = res.second
+                createSourceLabel.value = "Folder: ${res.third}"
+                createTorrentDraft.value = createTorrentDraft.value.copy(errorText = null)
+                if (!prevRoot.isNullOrBlank() && prevRoot != res.first) {
+                    withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                        runCatching { File(prevRoot).deleteRecursively() }
+                    }
+                }
+                succeeded = true
+            } catch (t: Throwable) {
+                createTorrentDraft.value = createTorrentDraft.value.copy(errorText = t.message)
+                if (t is kotlinx.coroutines.CancellationException) throw t
+            } finally {
+                if (!succeeded) {
+                    withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                        runCatching { attemptDir.deleteRecursively() }
+                    }
+                }
+                createTorrentDraft.value = createTorrentDraft.value.copy(busy = false)
+            }
+        }
+    }
+
+    fun runCreateTorrent(context: Context) {
+        val appCtx = context.applicationContext
+        val srcTrimmed = createSourcePath.value.trim()
+        if (srcTrimmed.isEmpty()) return
+        if (StorageHelper.isInternalAppPrivatePath(appCtx, srcTrimmed, allowCreateStaging = true)) {
+            createTorrentDraft.value = createTorrentDraft.value.copy(
+                errorText = "Cannot create a torrent from internal app-private files"
+            )
+            return
+        }
+        val snapDraft = createTorrentDraft.value
+        val activeRootPath = createTempCacheRootPath.value
+        val activeCacheRoot = activeRootPath?.let { File(it) }
+        createDisposedDuringHash = false
+        createTorrentDraft.value = snapDraft.copy(
+            busy = true,
+            hashingInFlight = true,
+            busyStatus = "Hashing pieces…",
+            errorText = null
+        )
+        viewModelScope.launch {
+            try {
+                val outDir = StorageHelper.defaultDownloadDir(appCtx)
+                val srcFile = File(srcTrimmed)
+                val rawBase = snapDraft.nameOverride.ifBlank { srcFile.name.ifBlank { "torrent" } }
+                val baseName = sanitizeSafSegment(rawBase, "torrent")
+                val effectiveNameOverride = if (snapDraft.nameOverride.isNotBlank()) baseName else null
+                var outFile = File(outDir, "$baseName.torrent")
+                var suffix = 1
+                while (outFile.exists() && suffix <= 999) {
+                    outFile = File(outDir, "$baseName ($suffix).torrent")
+                    suffix++
+                }
+                if (!StorageHelper.isWithinDir(outDir, outFile)) {
+                    createTorrentDraft.value = createTorrentDraft.value.copy(errorText = "Invalid torrent name")
+                    return@launch
+                }
+                val trackers = snapDraft.trackersText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                createTorrent(
+                    sourcePath = srcFile.absolutePath,
+                    outputPath = outFile.absolutePath,
+                    pieceLength = snapDraft.pieceSize,
+                    trackers = trackers,
+                    comment = snapDraft.comment.ifBlank { null },
+                    isPrivate = snapDraft.isPrivate,
+                    nameOverride = effectiveNameOverride,
+                    version = snapDraft.version
+                ).onSuccess { res ->
+                    createTorrentDraft.value = createTorrentDraft.value.copy(
+                        result = res,
+                        createdVersion = snapDraft.version
+                    )
+                    val postResult = runCatching {
+                        withContext(ioDispatcher) {
+                            StorageHelper.exportToPublicDownloads(appCtx, outFile)
+                            if (snapDraft.startSeeding) {
+                                val torrentBytes = outFile.readBytes()
+                                val expectedName = effectiveNameOverride ?: srcFile.name
+                                val saveRoot = if (activeCacheRoot != null || expectedName != srcFile.name) {
+                                    val dst = File(outDir, expectedName)
+                                    if (!StorageHelper.isWithinDir(outDir, dst)) {
+                                        error("Unsafe destination path for seeding")
+                                    }
+                                    if (dst.exists()) {
+                                        error("Destination '${dst.name}' already exists; refusing to overwrite")
+                                    }
+                                    val free = StorageHelper.availableBytes(outDir.absolutePath)
+                                    if (free in 0L until (res.totalBytes + 16L * 1024L * 1024L)) {
+                                        error("Not enough free space to copy source for seeding")
+                                    }
+                                    if (srcFile.isDirectory) {
+                                        if (!srcFile.copyRecursively(dst, overwrite = false)) {
+                                            error("Failed to copy directory contents for seeding")
+                                        }
+                                    } else {
+                                        srcFile.copyTo(dst, overwrite = false)
+                                    }
+                                    outDir.absolutePath
+                                } else {
+                                    srcFile.parentFile?.absolutePath ?: outDir.absolutePath
+                                }
+                                addTorrentBytes(
+                                    bytes = torrentBytes,
+                                    saveDir = saveRoot,
+                                    priorities = null,
+                                    sequential = false,
+                                    startNow = true,
+                                    recheckAfterAdd = true
+                                )
+                            }
+                            activeCacheRoot?.deleteRecursively()
+                        }
+                    }
+                    if (postResult.isSuccess) {
+                        if (activeRootPath != null && createTempCacheRootPath.value == activeRootPath) {
+                            createTempCacheRootPath.value = null
+                            createSourcePath.value = ""
+                            createSourceLabel.value = ""
+                        }
+                        _messages.tryEmit("Created ${outFile.name}")
+                    } else {
+                        createTorrentDraft.value = createTorrentDraft.value.copy(
+                            errorText = "Created .torrent, but post-processing failed: ${postResult.exceptionOrNull()?.message}"
+                        )
+                    }
+                }.onFailure { err ->
+                    createTorrentDraft.value = createTorrentDraft.value.copy(
+                        errorText = err.message ?: "Failed to create torrent"
+                    )
+                }
+            } finally {
+                val shouldCleanAfter = createDisposedDuringHash && activeCacheRoot != null
+                createDisposedDuringHash = false
+                if (shouldCleanAfter) {
+                    withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+                        runCatching { activeCacheRoot?.deleteRecursively() }
+                    }
+                    if (activeRootPath != null && createTempCacheRootPath.value == activeRootPath) {
+                        createTempCacheRootPath.value = null
+                        createSourcePath.value = ""
+                        createSourceLabel.value = ""
+                    }
+                }
+                createTorrentDraft.value = createTorrentDraft.value.copy(busy = false, hashingInFlight = false)
+            }
+        }
+    }
 
     fun loadRestoreBackupFromUri(context: Context, uri: Uri) {
         val appCtx = context.applicationContext
@@ -513,11 +1004,18 @@ class DriftViewModel(
 
     fun remove(hash: String, deleteFiles: Boolean) {
         viewModelScope.launch {
+            var removed = false
             runCatching {
-                withContext(ioDispatcher) {
-                    engine.remove(hash, deleteFiles)
+                try {
+                    withContext(ioDispatcher) {
+                        engine.remove(hash, deleteFiles)
+                        removed = true
+                    }
+                } finally {
+                    if (removed) {
+                        cleanupRemovedTorrents(listOf(hash))
+                    }
                 }
-                cleanupRemovedTorrents(listOf(hash))
             }
                 .onSuccess {
                     if (_selectedHash.value == hash) {

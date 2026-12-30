@@ -74,7 +74,7 @@ fun FeedsScreen(viewModel: DriftViewModel) {
     val folders by viewModel.watchedFolders.collectAsStateWithLifecycle()
     var editingFeed by remember { mutableStateOf<RssFeedEntity?>(null) }
     var showFeedDialog by remember { mutableStateOf(false) }
-    var showAddFolderDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val showAddFolderDialog by viewModel.pendingWatchFolderDialog.collectAsStateWithLifecycle()
     var pendingDeleteFeed by remember { mutableStateOf<RssFeedEntity?>(null) }
     var pendingDeleteFolder by remember { mutableStateOf<WatchedFolderEntity?>(null) }
 
@@ -82,22 +82,7 @@ fun FeedsScreen(viewModel: DriftViewModel) {
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val granted = runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
-            }.isSuccess
-            if (!granted) {
-                viewModel.notifyMessage("Could not persist folder permission")
-                return@launch
-            }
-            val label = withContext(Dispatchers.IO) {
-                DocumentFile.fromTreeUri(context, uri)?.name ?: "Watched Folder"
-            }
-            showAddFolderDialog = label to uri.toString()
-        }
+        viewModel.handleWatchedFolderPick(context, uri)
     }
 
     LazyColumn(
@@ -234,10 +219,12 @@ fun FeedsScreen(viewModel: DriftViewModel) {
             }
         } else {
             items(folders, key = { "folder:${it.id}" }) { folder ->
-                val hasPersistedRead = remember(folder.uriOrPath, folder.isSafUri, folders) {
+                val hasPersistedGrant = remember(folder.uriOrPath, folder.isSafUri, folder.deleteSourceAfterAdd, folders) {
                     !folder.isSafUri || runCatching {
                         context.contentResolver.persistedUriPermissions.any { perm ->
-                            perm.uri.toString() == folder.uriOrPath && perm.isReadPermission
+                            perm.uri.toString() == folder.uriOrPath &&
+                                perm.isReadPermission &&
+                                (!folder.deleteSourceAfterAdd || perm.isWritePermission)
                         }
                     }.getOrDefault(false)
                 }
@@ -253,7 +240,7 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (folder.enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                             )
-                            if (folder.isSafUri && !hasPersistedRead) {
+                            if (folder.isSafUri && !hasPersistedGrant) {
                                 Text(
                                     "Permission needed — re-pick folder",
                                     style = MaterialTheme.typography.labelSmall,
@@ -263,7 +250,13 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                         }
                         Switch(
                             checked = folder.enabled,
-                            onCheckedChange = { enabled -> viewModel.toggleWatchedFolder(folder, enabled) }
+                            onCheckedChange = { enabled ->
+                                if (enabled && folder.isSafUri && !hasPersistedGrant) {
+                                    viewModel.notifyMessage("Re-pick folder to grant required permission")
+                                } else {
+                                    viewModel.toggleWatchedFolder(folder, enabled)
+                                }
+                            }
                         )
                         IconButton(onClick = { pendingDeleteFolder = folder }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove watched folder")
@@ -397,7 +390,7 @@ fun FeedsScreen(viewModel: DriftViewModel) {
         var autoStart by remember(uriStr) { mutableStateOf(true) }
         var deleteAfter by remember(uriStr) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { showAddFolderDialog = null },
+            onDismissRequest = { viewModel.dismissWatchFolderDialog() },
             title = { Text("Watch \"$label\"") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -423,10 +416,10 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                         )
                     )
                     viewModel.notifyMessage("Watching $label")
-                    showAddFolderDialog = null
+                    viewModel.dismissWatchFolderDialog()
                 }) { Text("Watch") }
             },
-            dismissButton = { TextButton(onClick = { showAddFolderDialog = null }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { viewModel.dismissWatchFolderDialog() }) { Text("Cancel") } }
         )
     }
 

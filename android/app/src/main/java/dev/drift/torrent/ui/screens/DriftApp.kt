@@ -207,6 +207,7 @@ fun DriftApp(viewModel: DriftViewModel) {
             onDismiss = {
                 viewModel.showAddSheet.value = false
                 viewModel.consumeIncomingAdd()
+                viewModel.resetAddTorrentDraft()
             }
         )
     }

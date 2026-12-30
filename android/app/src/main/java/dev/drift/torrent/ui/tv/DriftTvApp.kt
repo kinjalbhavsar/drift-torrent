@@ -107,8 +107,11 @@ internal val DriftTvColors = darkColorScheme(
 @Composable
 fun DriftTvApp(viewModel: DriftViewModel) {
     TvTheme(colorScheme = DriftTvColors) {
-        var section by remember { mutableStateOf(TvSection.TRANSFERS) }
-        var selectedHash by remember { mutableStateOf<String?>(null) }
+        val sectionOrdinal by viewModel.tvSectionOrdinal.collectAsStateWithLifecycle()
+        val section = TvSection.entries.getOrElse(sectionOrdinal) { TvSection.TRANSFERS }
+        val selectedHash by viewModel.tvSelectedHash.collectAsStateWithLifecycle()
+        fun setSection(next: TvSection) { viewModel.tvSectionOrdinal.value = next.ordinal }
+        fun setSelectedHash(next: String?) { viewModel.tvSelectedHash.value = next }
         var toastText by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(Unit) {
@@ -121,10 +124,10 @@ fun DriftTvApp(viewModel: DriftViewModel) {
 
         BackHandler(enabled = selectedHash != null || section != TvSection.TRANSFERS) {
             if (selectedHash != null) {
-                selectedHash = null
+                setSelectedHash(null)
                 viewModel.selectTorrent(null)
             } else {
-                section = TvSection.TRANSFERS
+                setSection(TvSection.TRANSFERS)
             }
         }
 
@@ -146,17 +149,17 @@ fun DriftTvApp(viewModel: DriftViewModel) {
                     )
                     NavigationDrawerItem(
                         selected = section == TvSection.TRANSFERS,
-                        onClick = { section = TvSection.TRANSFERS; selectedHash = null; viewModel.selectTorrent(null) },
+                        onClick = { setSection(TvSection.TRANSFERS); setSelectedHash(null); viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.Downloading, contentDescription = null) }
                     ) { Text(TvSection.TRANSFERS.label) }
                     NavigationDrawerItem(
                         selected = section == TvSection.REMOTE_QR,
-                        onClick = { section = TvSection.REMOTE_QR; selectedHash = null; viewModel.selectTorrent(null) },
+                        onClick = { setSection(TvSection.REMOTE_QR); setSelectedHash(null); viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.QrCode2, contentDescription = null) }
                     ) { Text(TvSection.REMOTE_QR.label) }
                     NavigationDrawerItem(
                         selected = section == TvSection.SETTINGS,
-                        onClick = { section = TvSection.SETTINGS; selectedHash = null; viewModel.selectTorrent(null) },
+                        onClick = { setSection(TvSection.SETTINGS); setSelectedHash(null); viewModel.selectTorrent(null) },
                         leadingContent = { Icon(Icons.Rounded.Settings, contentDescription = null) }
                     ) { Text(TvSection.SETTINGS.label) }
                 }
@@ -179,12 +182,12 @@ fun DriftTvApp(viewModel: DriftViewModel) {
                             selectedHash != null -> TvTorrentDetailView(
                                 infoHash = selectedHash!!,
                                 viewModel = viewModel,
-                                onBack = { selectedHash = null; viewModel.selectTorrent(null) }
+                                onBack = { setSelectedHash(null); viewModel.selectTorrent(null) }
                             )
                             section == TvSection.TRANSFERS -> TvTransfersView(
                                 viewModel = viewModel,
-                                onOpenDetail = { selectedHash = it },
-                                onOpenQr = { section = TvSection.REMOTE_QR }
+                                onOpenDetail = { setSelectedHash(it) },
+                                onOpenQr = { setSection(TvSection.REMOTE_QR) }
                             )
                             section == TvSection.REMOTE_QR -> TvQrRemoteView(viewModel)
                             section == TvSection.SETTINGS -> TvSettingsView(viewModel)

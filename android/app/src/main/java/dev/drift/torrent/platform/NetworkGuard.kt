@@ -79,17 +79,19 @@ class NetworkGuard(private val context: Context) {
         onStateChanged = listener
         val seqBeforeRegister = synchronized(stateLock) { callbackEventSeq }
         var registrationFailed = false
-        if (!networkRegistered) {
+        val needNetworkReg = synchronized(stateLock) { !networkRegistered }
+        if (needNetworkReg) {
             val ok = runCatching {
                 cm.registerDefaultNetworkCallback(callback)
             }.isSuccess
             if (ok) {
-                networkRegistered = true
+                synchronized(stateLock) { networkRegistered = true }
             } else {
                 registrationFailed = true
             }
         }
-        if (!powerRegistered) {
+        val needPowerReg = synchronized(stateLock) { !powerRegistered }
+        if (needPowerReg) {
             runCatching {
                 val filter = IntentFilter().apply {
                     addAction(Intent.ACTION_POWER_CONNECTED)
@@ -99,7 +101,7 @@ class NetworkGuard(private val context: Context) {
                     addAction(Intent.ACTION_BATTERY_CHANGED)
                 }
                 context.registerReceiver(powerReceiver, filter)
-                powerRegistered = true
+                synchronized(stateLock) { powerRegistered = true }
             }
         }
         if (registrationFailed) {
@@ -123,13 +125,21 @@ class NetworkGuard(private val context: Context) {
     }
 
     fun stop() {
-        if (networkRegistered) {
-            runCatching { cm.unregisterNetworkCallback(callback) }
+        val hadNetwork = synchronized(stateLock) {
+            val prev = networkRegistered
             networkRegistered = false
+            prev
         }
-        if (powerRegistered) {
-            runCatching { context.unregisterReceiver(powerReceiver) }
+        if (hadNetwork) {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+        }
+        val hadPower = synchronized(stateLock) {
+            val prev = powerRegistered
             powerRegistered = false
+            prev
+        }
+        if (hadPower) {
+            runCatching { context.unregisterReceiver(powerReceiver) }
         }
         onStateChanged = null
         onVpnDroppedImmediate = null
@@ -141,7 +151,8 @@ class NetworkGuard(private val context: Context) {
      */
     fun refreshAndGet(): NetworkState {
         val (charging, pct, hasBattery) = readBatteryFromIntentOrManager(null)
-        if (!networkRegistered) {
+        val isNetRegistered = synchronized(stateLock) { networkRegistered }
+        if (!isNetRegistered) {
             return applyTransition { prev ->
                 prev.copy(
                     isConnected = false,

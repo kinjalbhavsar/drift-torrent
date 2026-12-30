@@ -49,6 +49,7 @@ import dev.drift.torrent.ui.screens.DriftApp
 import dev.drift.torrent.ui.theme.DriftTheme
 import dev.drift.torrent.ui.viewmodel.DriftViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -343,33 +344,38 @@ class MainActivity : AppCompatActivity() {
                     }
                     // Read .torrent URI off main thread with strict 16 MB cap and interruptible 10s timeout.
                     lifecycleScope.launch {
+                        val cancelSignal = android.os.CancellationSignal()
                         val streamRef = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
+                        val readJob = lifecycleScope.async(Dispatchers.IO) {
+                            runCatching {
+                                val afd = runCatching {
+                                    contentResolver.openAssetFileDescriptor(uri, "r", cancelSignal)
+                                }.getOrNull()
+                                if (afd != null) {
+                                    afd.use { descriptor ->
+                                        val input = descriptor.createInputStream()
+                                        streamRef.set(input)
+                                        input.use {
+                                            StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                        }
+                                    }
+                                } else {
+                                    val input = contentResolver.openInputStream(uri) ?: return@runCatching null
+                                    streamRef.set(input)
+                                    input.use {
+                                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                    }
+                                }
+                            }.getOrNull()
+                        }
                         val bytes = try {
                             kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                                val job = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
-                                val closeHandle = job?.invokeOnCompletion {
-                                    runCatching { streamRef.getAndSet(null)?.close() }
-                                }
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            val s = contentResolver.openInputStream(uri) ?: return@runCatching null
-                                            streamRef.set(s)
-                                            if (job?.isActive == false) {
-                                                runCatching { streamRef.getAndSet(null)?.close() }
-                                                return@runCatching null
-                                            }
-                                            s.use {
-                                                StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                                            }
-                                        }.getOrNull()
-                                    }
-                                } finally {
-                                    closeHandle?.dispose()
-                                }
+                                readJob.await()
                             }
                         } finally {
+                            runCatching { cancelSignal.cancel() }
                             runCatching { streamRef.getAndSet(null)?.close() }
+                            readJob.cancel()
                         }
                         if (bytes != null && bytes.isNotEmpty()) {
                             viewModel.inspectTorrentBytes(bytes)

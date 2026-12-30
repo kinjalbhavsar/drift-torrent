@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -69,6 +70,7 @@ class DriftEngineRepository(
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val startLock = Any()
     private val refreshMutex = Mutex()
     private val stateSyncMutex = Mutex()
     private val webUiMutex = Mutex()
@@ -101,7 +103,8 @@ class DriftEngineRepository(
     private val inForeground = AtomicBoolean(false)
     private val notifiedCompleted = mutableSetOf<String>()
     private val notifiedErrors = mutableSetOf<String>()
-    private val trackedDownloadingHashes = mutableSetOf<String>()
+    private val trackedDownloadingHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val previouslyCompleteHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
     @Volatile
     private var lastVpnBlocked = false
     @Volatile
@@ -179,12 +182,14 @@ class DriftEngineRepository(
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun ensureStarted() {
-        if (!startInitiated.compareAndSet(false, true)) return
-        val currentDeferred = engineDeferredRef.get().let { existing ->
-            if (existing.isCancelled || (existing.isCompleted && existing.getCompletionExceptionOrNull() != null)) {
-                CompletableDeferred<EngineClient>().also { engineDeferredRef.set(it) }
-            } else {
-                existing
+        val currentDeferred = synchronized(startLock) {
+            if (!startInitiated.compareAndSet(false, true)) return
+            engineDeferredRef.get().let { existing ->
+                if (existing.isCancelled || (existing.isCompleted && existing.getCompletionExceptionOrNull() != null)) {
+                    CompletableDeferred<EngineClient>().also { engineDeferredRef.set(it) }
+                } else {
+                    existing
+                }
             }
         }
         scope.launch {
@@ -254,19 +259,28 @@ class DriftEngineRepository(
             // Seed known completed hashes so restarts don't spam completion alerts.
             realEngine.snapshot().torrents.forEach { t ->
                 if (t.totalBytes > 0L && t.completedBytes >= t.totalBytes) {
-                    notifiedCompleted.add(t.infoHash)
+                    synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }
+                    previouslyCompleteHashes.add(t.infoHash)
                 }
             }
 
-            // Seed persisted SAF failure messages for Retry UI.
+            // Seed persisted SAF failure messages and in-memory backoff so exhausted rows avoid 1s Room queries.
             runCatching {
                 val map = mutableMapOf<String, String>()
+                val nowEpoch = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
                 database.safExportAttemptDao().observeAll().first().forEach { row ->
+                    val deltaMs = (row.nextRetryEpochMs - nowEpoch).coerceAtLeast(0L)
+                    exportFailures["${row.infoHash}|${row.treeUri}"] = ExportFailureState(
+                        attempts = row.attempts,
+                        nextRetryElapsedMs = nowElapsed + deltaMs,
+                        alerted = true
+                    )
                     if (!row.lastError.isNullOrBlank()) {
                         map[row.infoHash] = row.lastError
                     }
                 }
-                _safExportFailures.value = map
+                _safExportFailures.update { map }
             }
 
             if (initialSettings.webUiEnabled && initialSettings.webUiPasswordHash.isNotBlank()) {
@@ -381,7 +395,7 @@ class DriftEngineRepository(
         val prefix = "$infoHash|"
         exportFailures.keys.removeAll { it.startsWith(prefix) }
         exportedDoneCache.removeAll { it.startsWith(prefix) }
-        _safExportFailures.value = _safExportFailures.value - infoHash
+        _safExportFailures.update { it - infoHash }
         scope.launch {
             runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
             refreshNowOnce(allowUidtStart = inForeground.get())
@@ -400,17 +414,26 @@ class DriftEngineRepository(
         }
         exportFailures.keys.removeAll { it.startsWith(prefix) }
         exportedDoneCache.removeAll { it.startsWith(prefix) }
+        previouslyCompleteHashes.remove(infoHash)
         synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
         synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
         trackedDownloadingHashes.remove(infoHash)
-        _safExportFailures.value = _safExportFailures.value - infoHash
+        _safExportFailures.update { it - infoHash }
     }
 
     suspend fun clearSafExportStateForTorrent(infoHash: String) {
         val prefix = "$infoHash|"
+        exportJobs.entries.removeAll { (key, job) ->
+            if (key.startsWith(prefix)) {
+                job.cancel()
+                true
+            } else {
+                false
+            }
+        }
         exportFailures.keys.removeAll { it.startsWith(prefix) }
         exportedDoneCache.removeAll { it.startsWith(prefix) }
-        _safExportFailures.value = _safExportFailures.value - infoHash
+        _safExportFailures.update { it - infoHash }
         runCatching { database.exportedTorrentDao().deleteForHash(infoHash) }
         runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
     }
@@ -426,6 +449,16 @@ class DriftEngineRepository(
             shouldVpnBlock = NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, effectiveNet)
         }
         runCatching { eng.setVpnBlocked(shouldVpnBlock) }
+        if (!shouldVpnBlock) {
+            // Post-unblock re-read catches a VPN drop that occurred during the native setVpnBlocked(false) call.
+            val postNet = networkGuard.state.value
+            if (NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, postNet)) {
+                runCatching { eng.setVpnBlocked(true) }
+                _networkState.value = postNet
+                effectiveNet = postNet
+                shouldVpnBlock = true
+            }
+        }
         if (shouldVpnBlock && !lastVpnBlocked) {
             NotificationChannels.postAlert(
                 context,
@@ -497,14 +530,15 @@ class DriftEngineRepository(
             }
         }
 
-        if (TransferCoordinator.needsBackground(snap, wStatus.running)) {
+        val hasActiveExports = exportJobs.isNotEmpty()
+        if (TransferCoordinator.needsBackground(snap, wStatus.running, hasActiveExports = hasActiveExports)) {
             val remaining = activeTorrents.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
             val started = TransferCoordinator.ensureBackgroundActive(
                 context = context,
                 estimatedRemainingBytes = remaining,
                 wifiOnly = latestSettings.wifiOnly,
                 webUiRunning = wStatus.running,
-                hasUserActiveTransfers = userWanted,
+                hasUserActiveTransfers = userWanted || hasActiveExports,
                 allowUidtStart = allowUidtStart
             )
             if (started) {
@@ -553,6 +587,8 @@ class DriftEngineRepository(
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
         val inAppLocked = isInAppLocked()
+        val liveHashes = snap.torrents.mapTo(HashSet()) { it.infoHash }
+        previouslyCompleteHashes.retainAll(liveHashes)
         snap.torrents.forEach { t ->
             if (t.state == TorrentStatus.ERROR && synchronized(notifiedErrors) { notifiedErrors.add(t.infoHash) }) {
                 val body = if (inAppLocked) "A transfer encountered an error" else "${t.name}: ${t.errorMessage ?: "Unknown error"}"
@@ -563,7 +599,13 @@ class DriftEngineRepository(
                     publicMessage = "A transfer encountered an error"
                 )
             }
-            if (t.totalBytes > 0L && t.completedBytes >= t.totalBytes) {
+            val isComplete = t.totalBytes > 0L && t.completedBytes >= t.totalBytes
+            if (!isComplete && previouslyCompleteHashes.remove(t.infoHash)) {
+                // Torrent transitioned from complete back to incomplete (e.g., WebUI unskipped a file).
+                clearSafExportStateForTorrent(t.infoHash)
+            }
+            if (isComplete) {
+                previouslyCompleteHashes.add(t.infoHash)
                 if (synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }) {
                     val body = if (inAppLocked) "A download has completed" else t.name
                     NotificationChannels.postAlert(
@@ -594,7 +636,7 @@ class DriftEngineRepository(
                                 exportedDoneCache.add(failKey)
                                 exportFailures.remove(failKey)
                                 attemptDao.deleteForHash(t.infoHash)
-                                _safExportFailures.value = _safExportFailures.value - t.infoHash
+                                _safExportFailures.update { it - t.infoHash }
                                 return@launch
                             }
                             val safUri = Uri.parse(safUriStr)
@@ -645,7 +687,7 @@ class DriftEngineRepository(
                                 exportedDoneCache.add(failKey)
                                 exportFailures.remove(failKey)
                                 attemptDao.deleteForHash(t.infoHash)
-                                _safExportFailures.value = _safExportFailures.value - t.infoHash
+                                _safExportFailures.update { it - t.infoHash }
                             } else {
                                 recordExportFailure(t.infoHash, safUriStr, failKey, t.name, "One or more files could not be exported")
                             }
@@ -697,7 +739,7 @@ class DriftEngineRepository(
                 )
             )
         }
-        _safExportFailures.value = _safExportFailures.value + (infoHash to reason)
+        _safExportFailures.update { it + (infoHash to reason) }
         if (shouldAlert) {
             val body = if (isInAppLocked()) "A background export failed" else "$torrentName: $reason (use Retry in app)"
             NotificationChannels.postAlert(

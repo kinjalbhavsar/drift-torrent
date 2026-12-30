@@ -141,14 +141,7 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val label = withContext(Dispatchers.IO) {
-                StorageHelper.queryDisplayName(context, uri)
-                    ?: uri.lastPathSegment?.substringAfterLast('/')
-                    ?: "blocklist"
-            }
-            viewModel.importIpBlocklistFromUri(context, uri, label)
-        }
+        viewModel.importBlocklistFromPickedUri(context, uri)
     }
 
     val safExportPicker = rememberLauncherForActivityResult(

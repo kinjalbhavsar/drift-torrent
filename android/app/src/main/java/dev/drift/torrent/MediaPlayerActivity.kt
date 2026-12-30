@@ -90,12 +90,12 @@ class MediaPlayerActivity : AppCompatActivity() {
     private var lockedState by mutableStateOf(false)
     private var lockError by mutableStateOf<String?>(null)
     private var promptInFlight = false
+    private var playerViewRef: java.lang.ref.WeakReference<PlayerView>? = null
 
     private val subtitlePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         launchingSubtitlePicker = false
-        (application as? DriftApplication)?.clearRelockSuppression()
         if (uri != null) {
             subtitleUriState = uri
         }
@@ -176,6 +176,12 @@ class MediaPlayerActivity : AppCompatActivity() {
                 onDispose { exo.removeListener(listener) }
             }
 
+            LaunchedEffect(lockedState) {
+                if (lockedState) {
+                    playerViewRef?.get()?.hideController()
+                }
+            }
+
             LaunchedEffect(subtitleUriState, lockedState, lockStateLoaded) {
                 val sub = subtitleUriState
                 if (lockStateLoaded && !lockedState && sub != null && sub != appliedSubtitleUri && currentStreamUrl.isNotBlank()) {
@@ -237,6 +243,7 @@ class MediaPlayerActivity : AppCompatActivity() {
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
                                     PlayerView(ctx).apply {
+                                        playerViewRef = java.lang.ref.WeakReference(this)
                                         layoutParams = FrameLayout.LayoutParams(
                                             ViewGroup.LayoutParams.MATCH_PARENT,
                                             ViewGroup.LayoutParams.MATCH_PARENT

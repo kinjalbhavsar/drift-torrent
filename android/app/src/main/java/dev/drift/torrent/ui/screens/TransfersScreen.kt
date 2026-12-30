@@ -125,19 +125,7 @@ fun TransfersScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use {
-                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                    } ?: error("Unable to read selected file")
-                }
-            }.onSuccess { bytes ->
-                viewModel.inspectTorrentBytes(bytes)
-            }.onFailure { err ->
-                viewModel.showMessage(err.message ?: "Unable to read .torrent file")
-            }
-        }
+        viewModel.openTorrentFromUri(context, uri)
     }
 
     val selectionMode = multiSelected.isNotEmpty()

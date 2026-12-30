@@ -80,17 +80,18 @@ fun AddTorrentSheet(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
     val defaultDir = state.settings.customSaveDir.ifBlank { viewModel.defaultSaveDir }
-    var magnetOrUrlInput by remember { mutableStateOf(initialMagnet.orEmpty()) }
-    var torrentBytes by remember { mutableStateOf(initialTorrentBytes) }
-    var inspected by remember { mutableStateOf<InspectedTorrentUi?>(null) }
-    var priorities by remember { mutableStateOf<List<FilePriorityModel>>(emptyList()) }
-    var saveDir by remember(defaultDir) { mutableStateOf(defaultDir) }
-    var tagInput by remember { mutableStateOf("") }
-    var sequential by remember { mutableStateOf(false) }
-    var directPlayRam by remember { mutableStateOf(false) }
-    var startImmediately by remember { mutableStateOf(true) }
-    var fetchingUrl by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    val draft by viewModel.addTorrentDraft.collectAsStateWithLifecycle()
+    val magnetOrUrlInput = draft.magnetOrUrlInput
+    val torrentBytes = draft.torrentBytes
+    val inspected = draft.inspected
+    val priorities = draft.priorities
+    val saveDir = draft.saveDir.ifBlank { defaultDir }
+    val tagInput = draft.tagInput
+    val sequential = draft.sequential
+    val directPlayRam = draft.directPlayRam
+    val startImmediately = draft.startImmediately
+    val fetchingUrl = draft.fetchingUrl
+    val errorText = draft.errorText
 
     val freeSpaceBytes by produceState(initialValue = -1L, key1 = saveDir) {
         value = if (saveDir.isNotBlank()) {
@@ -100,30 +101,58 @@ fun AddTorrentSheet(
         }
     }
 
-    LaunchedEffect(initialMagnet, initialTorrentBytes) {
-        magnetOrUrlInput = initialMagnet.orEmpty()
-        torrentBytes = initialTorrentBytes
-        if (initialTorrentBytes != null) {
-            directPlayRam = false
-            viewModel.inspectTorrentBytesResult(initialTorrentBytes)
-                .onSuccess {
-                    inspected = it
-                    priorities = List(it.files.size) { FilePriorityModel.NORMAL }
-                    errorText = null
+    val incomingSeedKey = remember(initialMagnet, initialTorrentBytes) {
+        when {
+            initialTorrentBytes != null -> "bytes:${initialTorrentBytes.contentHashCode()}:${initialTorrentBytes.size}"
+            !initialMagnet.isNullOrBlank() -> "magnet:$initialMagnet"
+            else -> null
+        }
+    }
+
+    LaunchedEffect(incomingSeedKey) {
+        val currentDraft = viewModel.addTorrentDraft.value
+        if (incomingSeedKey != null && currentDraft.seedKey != incomingSeedKey) {
+            if (initialTorrentBytes != null) {
+                viewModel.updateAddTorrentDraft {
+                    it.copy(
+                        magnetOrUrlInput = "",
+                        torrentBytes = initialTorrentBytes,
+                        directPlayRam = false,
+                        seedKey = incomingSeedKey,
+                        errorText = null
+                    )
                 }
-                .onFailure { errorText = it.message }
-        } else if (!initialMagnet.isNullOrBlank()) {
-            priorities = emptyList()
-            viewModel.parseMagnetResult(initialMagnet)
-                .onSuccess {
-                    inspected = it
-                    errorText = null
+                viewModel.inspectTorrentBytesResult(initialTorrentBytes)
+                    .onSuccess { meta ->
+                        viewModel.updateAddTorrentDraft {
+                            it.copy(
+                                inspected = meta,
+                                priorities = List(meta.files.size) { FilePriorityModel.NORMAL },
+                                errorText = null
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
+                    }
+            } else if (!initialMagnet.isNullOrBlank()) {
+                viewModel.updateAddTorrentDraft {
+                    it.copy(
+                        magnetOrUrlInput = initialMagnet,
+                        torrentBytes = null,
+                        priorities = emptyList(),
+                        seedKey = incomingSeedKey,
+                        errorText = null
+                    )
                 }
-                .onFailure { errorText = it.message }
-        } else {
-            inspected = null
-            priorities = emptyList()
-            errorText = null
+                viewModel.parseMagnetResult(initialMagnet)
+                    .onSuccess { meta ->
+                        viewModel.updateAddTorrentDraft { it.copy(inspected = meta, errorText = null) }
+                    }
+                    .onFailure { err ->
+                        viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
+                    }
+            }
         }
     }
 
@@ -132,41 +161,24 @@ fun AddTorrentSheet(
         if (torrentBytes != null) return@LaunchedEffect
         val trimmed = magnetOrUrlInput.trim()
         if (!trimmed.startsWith("magnet:", ignoreCase = true)) {
-            if (trimmed.isEmpty()) inspected = null
+            if (trimmed.isEmpty()) viewModel.updateAddTorrentDraft { it.copy(inspected = null) }
             return@LaunchedEffect
         }
         delay(250L)
         viewModel.parseMagnetResult(trimmed)
-            .onSuccess {
-                inspected = it
-                errorText = null
+            .onSuccess { meta ->
+                viewModel.updateAddTorrentDraft { it.copy(inspected = meta, errorText = null) }
             }
-            .onFailure { errorText = it.message }
+            .onFailure { err ->
+                viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
+            }
     }
 
     val openTorrentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use {
-                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                    } ?: error("Unable to read selected file")
-                }
-            }.onSuccess { bytes ->
-                torrentBytes = bytes
-                directPlayRam = false
-                viewModel.inspectTorrentBytesResult(bytes)
-                    .onSuccess {
-                        inspected = it
-                        priorities = List(it.files.size) { FilePriorityModel.NORMAL }
-                        errorText = null
-                    }
-                    .onFailure { errorText = it.message }
-            }.onFailure { errorText = it.message }
-        }
+        viewModel.openTorrentFromUri(context, uri, intoDraftOnly = true)
     }
 
     val selectedBytes = remember(inspected, priorities) {
@@ -201,9 +213,8 @@ fun AddTorrentSheet(
                 if (torrentBytes == null) {
                     OutlinedTextField(
                         value = magnetOrUrlInput,
-                        onValueChange = {
-                            magnetOrUrlInput = it
-                            errorText = null
+                        onValueChange = { v ->
+                            viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = v, errorText = null) }
                         },
                         label = { Text("Magnet link or .torrent URL") },
                         maxLines = 3,
@@ -228,15 +239,13 @@ fun AddTorrentSheet(
                                     text.startsWith("http://", ignoreCase = true) ||
                                     text.startsWith("https://", ignoreCase = true)
                                 ) {
-                                    magnetOrUrlInput = text
-                                    errorText = null
+                                    viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = text, errorText = null) }
                                 } else {
                                     val magnetMatch = Regex("""magnet:\?[^\s]+""", RegexOption.IGNORE_CASE).find(text)?.value
                                     if (magnetMatch != null) {
-                                        magnetOrUrlInput = magnetMatch
-                                        errorText = null
+                                        viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = magnetMatch, errorText = null) }
                                     } else {
-                                        errorText = "Clipboard does not contain a magnet or URL"
+                                        viewModel.updateAddTorrentDraft { it.copy(errorText = "Clipboard does not contain a magnet or URL") }
                                     }
                                 }
                             },
@@ -270,23 +279,7 @@ fun AddTorrentSheet(
                         OutlinedButton(
                             enabled = !fetchingUrl,
                             onClick = {
-                                fetchingUrl = true
-                                errorText = null
-                                scope.launch {
-                                    viewModel.fetchTorrentFromUrl(magnetOrUrlInput.trim())
-                                        .onSuccess { bytes ->
-                                            torrentBytes = bytes
-                                            directPlayRam = false
-                                            viewModel.inspectTorrentBytesResult(bytes)
-                                                .onSuccess {
-                                                    inspected = it
-                                                    priorities = List(it.files.size) { FilePriorityModel.NORMAL }
-                                                }
-                                                .onFailure { errorText = it.message }
-                                        }
-                                        .onFailure { errorText = it.message ?: "Failed to fetch .torrent URL" }
-                                    fetchingUrl = false
-                                }
+                                viewModel.fetchTorrentUrlIntoDraft(magnetOrUrlInput.trim())
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -321,10 +314,9 @@ fun AddTorrentSheet(
                             Text("Change .torrent")
                         }
                         TextButton(onClick = {
-                            torrentBytes = null
-                            inspected = null
-                            priorities = emptyList()
-                            errorText = null
+                            viewModel.updateAddTorrentDraft {
+                                it.copy(torrentBytes = null, inspected = null, priorities = emptyList(), errorText = null)
+                            }
                         }) {
                             Text("Use magnet")
                         }
@@ -358,7 +350,7 @@ fun AddTorrentSheet(
                         FolderTreeFilePicker(
                             files = meta.files,
                             priorities = priorities,
-                            onPrioritiesChanged = { priorities = it },
+                            onPrioritiesChanged = { p -> viewModel.updateAddTorrentDraft { it.copy(priorities = p) } },
                             modifier = Modifier.heightIn(max = 260.dp)
                         )
                     }
@@ -370,7 +362,9 @@ fun AddTorrentSheet(
                 if (!effectiveDirectPlay) {
                     OutlinedTextField(
                         value = saveDir,
-                        onValueChange = { if (BuildConfig.IS_FOSS) saveDir = it },
+                        onValueChange = { v ->
+                            if (BuildConfig.IS_FOSS) viewModel.updateAddTorrentDraft { it.copy(saveDir = v) }
+                        },
                         readOnly = !BuildConfig.IS_FOSS,
                         label = {
                             Text(if (BuildConfig.IS_FOSS) "Save directory" else "Save directory (App storage · use SAF export in Settings)")
@@ -394,7 +388,7 @@ fun AddTorrentSheet(
                 }
                 OutlinedTextField(
                     value = tagInput,
-                    onValueChange = { tagInput = it },
+                    onValueChange = { v -> viewModel.updateAddTorrentDraft { it.copy(tagInput = v) } },
                     label = { Text("Tag / category (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -402,7 +396,7 @@ fun AddTorrentSheet(
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Sequential download (streaming ready)", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = sequential || effectiveDirectPlay, onCheckedChange = { sequential = it }, enabled = !effectiveDirectPlay)
+                    Switch(checked = sequential || effectiveDirectPlay, onCheckedChange = { v -> viewModel.updateAddTorrentDraft { it.copy(sequential = v) } }, enabled = !effectiveDirectPlay)
                 }
                 if (isMagnetInput) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -410,12 +404,12 @@ fun AddTorrentSheet(
                             Text("Direct Play in RAM (${state.settings.directPlayRamMb} MB)", style = MaterialTheme.typography.bodyMedium)
                             Text("Stream magnet payload without writing to disk", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(checked = directPlayRam, onCheckedChange = { directPlayRam = it })
+                        Switch(checked = directPlayRam, onCheckedChange = { v -> viewModel.updateAddTorrentDraft { it.copy(directPlayRam = v) } })
                     }
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Start immediately", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = startImmediately || effectiveDirectPlay, onCheckedChange = { startImmediately = it }, enabled = !effectiveDirectPlay)
+                    Switch(checked = startImmediately || effectiveDirectPlay, onCheckedChange = { v -> viewModel.updateAddTorrentDraft { it.copy(startImmediately = v) } }, enabled = !effectiveDirectPlay)
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -455,7 +449,7 @@ fun AddTorrentSheet(
                             )
                             onDismiss()
                         } else if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-                            fetchingUrl = true
+                            viewModel.updateAddTorrentDraft { it.copy(fetchingUrl = true, errorText = null) }
                             scope.launch {
                                 viewModel.fetchTorrentFromUrl(trimmed)
                                     .onSuccess { fetched ->
@@ -467,13 +461,17 @@ fun AddTorrentSheet(
                                             startNow = startImmediately,
                                             tag = tagInput
                                         )
+                                        viewModel.updateAddTorrentDraft { it.copy(fetchingUrl = false) }
                                         onDismiss()
                                     }
-                                    .onFailure { errorText = it.message ?: "Failed to fetch .torrent URL" }
-                                fetchingUrl = false
+                                    .onFailure { err ->
+                                        viewModel.updateAddTorrentDraft {
+                                            it.copy(fetchingUrl = false, errorText = err.message ?: "Failed to fetch .torrent URL")
+                                        }
+                                    }
                             }
                         } else {
-                            errorText = "Enter a valid magnet link, .torrent URL, or pick a file"
+                            viewModel.updateAddTorrentDraft { it.copy(errorText = "Enter a valid magnet link, .torrent URL, or pick a file") }
                         }
                     }
                 ) {
