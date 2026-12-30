@@ -692,6 +692,20 @@ impl PiecePicker {
                         FilePriority::Low => 2,
                         FilePriority::Skip => 3,
                     })
+                    .or_else(|| {
+                        (0..self.piece_count)
+                            .filter(|&p| {
+                                self.can_pick(p, peer_bits)
+                                    && !self.active.contains_key(&(p as u32))
+                                    && parole_fits(self.piece_size(p) as usize, parole_count)
+                            })
+                            .min_by_key(|&p| match self.piece_priority[p] {
+                                FilePriority::High => 0u8,
+                                FilePriority::Normal => 1,
+                                FilePriority::Low => 2,
+                                FilePriority::Skip => 3,
+                            })
+                    })
             };
             // Recycle an idle normal partial piece (discarding mixed untrusted bytes) when no fresh piece exists.
             if next_pid.is_none() {

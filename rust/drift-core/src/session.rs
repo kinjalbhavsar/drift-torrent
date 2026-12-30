@@ -196,6 +196,7 @@ pub struct TorrentSummary {
     pub save_dir: String,
     pub error_message: Option<String>,
     pub added_at_epoch_secs: u64,
+    pub priorities_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -556,6 +557,8 @@ struct TorrentEntry {
     meta_assembly_bytes: Arc<AtomicUsize>,
     meta_assembly_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ram_commit_lock: Mutex<()>,
+    priority_update_lock: Arc<Mutex<()>>,
+    priorities_version: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -680,6 +683,7 @@ impl TorrentEntry {
             save_dir,
             error_message,
             added_at_epoch_secs: self.added_at_epoch_secs,
+            priorities_version: self.priorities_version.load(Ordering::Acquire),
         }
     }
 
@@ -1866,6 +1870,8 @@ impl Session {
             meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
             meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
             ram_commit_lock: Mutex::new(()),
+            priority_update_lock: Arc::new(Mutex::new(())),
+            priorities_version: Arc::new(AtomicU64::new(0)),
             stop_tx,
         });
 
@@ -1995,6 +2001,8 @@ impl Session {
             meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
             meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
             ram_commit_lock: Mutex::new(()),
+            priority_update_lock: Arc::new(Mutex::new(())),
+            priorities_version: Arc::new(AtomicU64::new(0)),
             stop_tx,
         });
 
@@ -2143,6 +2151,8 @@ impl Session {
         info_hash_hex: &str,
         new_save_dir: String,
     ) -> Result<()> {
+        let ih = parse_info_hash(info_hash_hex)?;
+        let _lifecycle = self.lock_torrent_lifecycle(ih).await;
         let entry = self.find_entry(info_hash_hex)?;
         if entry.ephemeral_ram {
             return Err(DriftError::InvalidArgument(
@@ -2240,16 +2250,22 @@ impl Session {
             )));
         }
         let storage_opt = entry.storage.read().clone();
-        if let Some(storage) = storage_opt {
-            let p_c = priorities.clone();
-            tokio::task::spawn_blocking(move || storage.update_priorities(&p_c))
-                .await
-                .map_err(|e| DriftError::Network(format!("update_priorities join error: {e}")))??;
-        }
-        *entry.priorities.write() = priorities.clone();
-        if let Some(ref mut p) = *entry.picker.lock() {
-            p.recompute_priorities(&priorities);
-        }
+        let entry_c = entry.clone();
+        let p_c = priorities.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _prio_guard = entry_c.priority_update_lock.lock();
+            if let Some(storage) = storage_opt {
+                storage.update_priorities(&p_c)?;
+            }
+            *entry_c.priorities.write() = p_c.clone();
+            if let Some(ref mut p) = *entry_c.picker.lock() {
+                p.recompute_priorities(&p_c);
+            }
+            entry_c.priorities_version.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .map_err(|e| DriftError::Network(format!("update_priorities join error: {e}")))??;
         for peer in entry.active_peers.lock().values() {
             let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
         }
@@ -2668,25 +2684,34 @@ impl Session {
                 }
             }),
             ensure_unskipped_fn: Arc::new(move |file_idx| {
-                let candidate = {
-                    let pg = e_unskip.priorities.read();
-                    if pg.get(file_idx) == Some(&FilePriority::Skip) {
-                        let mut next = pg.clone();
-                        next[file_idx] = FilePriority::Normal;
-                        Some(next)
+                let updated_opt = {
+                    let _prio_guard = e_unskip.priority_update_lock.lock();
+                    let candidate = {
+                        let pg = e_unskip.priorities.read();
+                        if pg.get(file_idx) == Some(&FilePriority::Skip) {
+                            let mut next = pg.clone();
+                            next[file_idx] = FilePriority::Normal;
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(updated) = candidate {
+                        if let Err(e) = st_unskip.update_priorities(&updated) {
+                            log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
+                            return;
+                        }
+                        *e_unskip.priorities.write() = updated.clone();
+                        if let Some(ref mut p) = *e_unskip.picker.lock() {
+                            p.recompute_priorities(&updated);
+                        }
+                        e_unskip.priorities_version.fetch_add(1, Ordering::SeqCst);
+                        Some(updated)
                     } else {
                         None
                     }
                 };
-                if let Some(updated) = candidate {
-                    if let Err(e) = st_unskip.update_priorities(&updated) {
-                        log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
-                        return;
-                    }
-                    *e_unskip.priorities.write() = updated.clone();
-                    if let Some(ref mut p) = *e_unskip.picker.lock() {
-                        p.recompute_priorities(&updated);
-                    }
+                if updated_opt.is_some() {
                     for peer in e_unskip.active_peers.lock().values() {
                         let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
                     }
@@ -3020,6 +3045,8 @@ impl Session {
                 meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
                 meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
                 ram_commit_lock: Mutex::new(()),
+                priority_update_lock: Arc::new(Mutex::new(())),
+                priorities_version: Arc::new(AtomicU64::new(0)),
                 stop_tx,
             });
             if migrated_from_inline {
@@ -3990,6 +4017,7 @@ impl Session {
         tokio::pin!(idle_deadline);
 
         // Wrap loop inside an async block so EVERY early `?` return still executes cleanup below.
+        let mut meta_known = false;
         let res: Result<()> = async { loop {
             if self.should_stop_peer(&entry, addr, via_proxy) {
                 break Ok(());
@@ -3998,9 +4026,12 @@ impl Session {
             // Pin and register piece_notify BEFORE reading entry.meta to avoid lost wakeups.
             let meta_notify = entry.piece_notify.notified();
             tokio::pin!(meta_notify);
-            meta_notify.as_mut().enable();
+            if !meta_known {
+                meta_notify.as_mut().enable();
+            }
             let meta_piece_count = entry.meta.read().as_ref().map(|m| m.piece_count());
             if meta_piece_count.is_some() {
+                meta_known = true;
                 if local_meta_assembly.is_some() {
                     local_meta_assembly = None;
                 }
@@ -5055,7 +5086,7 @@ impl Session {
                                                                 // from observing meta=Some with picker=None and dropping bitfields/haves.
                                                                 let installed = {
                                                                     let mut mw = entry.meta.write();
-                                                                    if mw.is_none() {
+                                                                    if mw.is_none() && !entry.removed.load(Ordering::Acquire) {
                                                                         *entry.display_name.write() = meta_arc.name.clone();
                                                                         *entry.priorities.write() = prios;
                                                                         *entry.storage.write() = Some(st.clone());
@@ -5736,6 +5767,64 @@ mod tests {
 
         session.remove(&ih, false).await.unwrap();
         assert!(session.torrent_lifecycle_locks.lock().is_empty());
+        session.shutdown();
+    }
+
+    #[tokio::test]
+    async fn priorities_version_increments_and_move_rejects_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let save_dir = dir.path().join("save");
+        let move_dir = dir.path().join("moved");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&move_dir).unwrap();
+        let cfg = SessionConfig {
+            default_save_dir: save_dir,
+            state_dir,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_upnp: false,
+            enable_utp: false,
+            ..Default::default()
+        };
+        let session = Session::start(cfg).await.unwrap();
+        let info_dict = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"name".to_vec(), crate::bencode::BValue::Bytes(b"ver.bin".to_vec())),
+            (b"piece length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"pieces".to_vec(), crate::bencode::BValue::Bytes(vec![0u8; 20])),
+        ]));
+        let torrent_bytes = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"info".to_vec(), info_dict),
+        ]))
+        .encode();
+        let ih = session
+            .add_torrent_bytes(&torrent_bytes, None, Some(vec![FilePriority::Skip]), false, false)
+            .await
+            .unwrap();
+        let v0 = session
+            .find_entry(&ih)
+            .unwrap()
+            .summary(false, false)
+            .priorities_version;
+        assert_eq!(v0, 0);
+        session
+            .set_file_priorities(&ih, vec![FilePriority::Normal])
+            .await
+            .unwrap();
+        let v1 = session
+            .find_entry(&ih)
+            .unwrap()
+            .summary(false, false)
+            .priorities_version;
+        assert_eq!(v1, 1);
+
+        session.remove(&ih, false).await.unwrap();
+        assert!(session
+            .move_torrent_storage(&ih, move_dir.to_string_lossy().into_owned())
+            .await
+            .is_err());
         session.shutdown();
     }
 }

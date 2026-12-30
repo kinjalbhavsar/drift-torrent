@@ -647,10 +647,16 @@ impl UtpConnection {
     fn advertised_wnd_size(&self) -> u32 {
         let queued = self
             .queued_delivery_bytes
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::SeqCst);
         let wnd = RECV_WINDOW_BYTES.saturating_sub(queued.min(RECV_WINDOW_BYTES as usize) as u32);
-        if wnd == 0 {
-            self.wnd_was_full.store(true, std::sync::atomic::Ordering::Release);
+        if wnd < MAX_PACKET_PAYLOAD as u32 {
+            self.wnd_was_full
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let requeued = self
+                .queued_delivery_bytes
+                .load(std::sync::atomic::Ordering::SeqCst);
+            return RECV_WINDOW_BYTES
+                .saturating_sub(requeued.min(RECV_WINDOW_BYTES as usize) as u32);
         }
         wnd
     }
@@ -936,32 +942,51 @@ impl UtpConnection {
                     st.last_timestamp_diff_us = now.wrapping_sub(pkt.timestamp_us);
                     let queued_now = self
                         .queued_delivery_bytes
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                        .load(std::sync::atomic::Ordering::SeqCst);
                     let hard_cap = (RECV_WINDOW_BYTES as usize).saturating_mul(4);
                     if queued_now >= hard_cap {
                         // Advertise zero window and keep ACKs/RTOs alive without unbounded buffering.
-                        self.wnd_was_full.store(true, std::sync::atomic::Ordering::Release);
+                        self.wnd_was_full.store(true, std::sync::atomic::Ordering::SeqCst);
                         need_ack = true;
                     } else {
                         let expected = st.last_ack_sent.wrapping_add(1);
                         if pkt.seq_nr == expected {
-                            st.delivered.extend_from_slice(&pkt.payload);
-                            st.last_ack_sent = pkt.seq_nr;
-                            loop {
-                                let next = st.last_ack_sent.wrapping_add(1);
-                                if let Some(chunk) = st.reorder_buf.remove(&next) {
-                                    st.delivered.extend_from_slice(&chunk);
-                                    st.last_ack_sent = next;
-                                } else {
-                                    break;
+                            if st.fin_seq == Some(pkt.seq_nr) {
+                                st.last_ack_sent = pkt.seq_nr;
+                                st.closed = true;
+                                st.reorder_buf.clear();
+                            } else {
+                                st.delivered.extend_from_slice(&pkt.payload);
+                                st.last_ack_sent = pkt.seq_nr;
+                                loop {
+                                    let next = st.last_ack_sent.wrapping_add(1);
+                                    if st.fin_seq == Some(next) {
+                                        st.last_ack_sent = next;
+                                        st.closed = true;
+                                        st.reorder_buf.clear();
+                                        break;
+                                    }
+                                    if let Some(chunk) = st.reorder_buf.remove(&next) {
+                                        st.delivered.extend_from_slice(&chunk);
+                                        st.last_ack_sent = next;
+                                    } else {
+                                        break;
+                                    }
                                 }
-                            }
-                            if let Some(fseq) = st.fin_seq {
-                                if st.last_ack_sent.wrapping_add(1) == fseq {
-                                    st.closed = true;
+                                if let Some(fseq) = st.fin_seq {
+                                    if st.last_ack_sent.wrapping_add(1) == fseq
+                                        || st.last_ack_sent == fseq
+                                    {
+                                        st.last_ack_sent = fseq;
+                                        st.closed = true;
+                                        st.reorder_buf.clear();
+                                    }
                                 }
                             }
                         } else if pkt.seq_nr.wrapping_sub(expected) < 32_768
+                            && st
+                                .fin_seq
+                                .is_none_or(|fseq| pkt.seq_nr.wrapping_sub(fseq) >= 32_768)
                             && st.reorder_buf.len() < MAX_REORDER_PACKETS
                         {
                             st.reorder_buf.entry(pkt.seq_nr).or_insert(pkt.payload);
@@ -972,10 +997,17 @@ impl UtpConnection {
                 ST_FIN => {
                     need_ack = true;
                     let expected = st.last_ack_sent.wrapping_add(1);
-                    if pkt.seq_nr == expected || (st.reorder_buf.is_empty() && pkt.seq_nr == st.last_ack_sent) {
+                    if pkt.seq_nr == expected {
+                        st.last_ack_sent = pkt.seq_nr;
+                        st.closed = true;
+                        st.reorder_buf.clear();
+                    } else if st.reorder_buf.is_empty() && pkt.seq_nr == st.last_ack_sent {
                         st.closed = true;
                     } else if pkt.seq_nr.wrapping_sub(expected) < 32_768 {
                         st.fin_seq = Some(pkt.seq_nr);
+                        let fseq = pkt.seq_nr;
+                        st.reorder_buf
+                            .retain(|&k, _| k.wrapping_sub(fseq) >= 32_768);
                     }
                 }
                 ST_RESET => {
@@ -1045,16 +1077,18 @@ impl UtpConnection {
             while let Some(data) = deliver_rx.recv().await {
                 let len = data.len();
                 let res = bridge_w.write_all(&data).await;
-                let prev = queued_w.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                let prev = queued_w.fetch_sub(len, std::sync::atomic::Ordering::SeqCst);
+                if res.is_err() {
+                    break;
+                }
                 let now_queued = prev.saturating_sub(len);
                 if now_queued <= wnd_thresh / 2
-                    && conn_notify.wnd_was_full.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    && conn_notify
+                        .wnd_was_full
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
                     && !conn_notify.state.lock().closed
                 {
                     let _ = conn_notify.send_state_keep_diff().await;
-                }
-                if res.is_err() {
-                    break;
                 }
             }
             let _ = bridge_w.shutdown().await;
@@ -1091,7 +1125,7 @@ impl UtpConnection {
                     Ok(data) if !data.is_empty() => {
                         idle_since = Instant::now();
                         let len = data.len();
-                        queued.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                        queued.fetch_add(len, std::sync::atomic::Ordering::SeqCst);
                         pending_bytes = pending_bytes.saturating_add(len);
                         pending.push_back(data);
                     }
@@ -1117,13 +1151,13 @@ impl UtpConnection {
                     let len = item.len();
                     pending_bytes = pending_bytes.saturating_sub(len);
                     if deliver_tx.send(item).await.is_err() {
-                        queued.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                        queued.fetch_sub(len, std::sync::atomic::Ordering::SeqCst);
                         break;
                     }
                 }
             }
             if pending_bytes > 0 {
-                queued.fetch_sub(pending_bytes, std::sync::atomic::Ordering::Relaxed);
+                queued.fetch_sub(pending_bytes, std::sync::atomic::Ordering::SeqCst);
             }
         });
         tokio::spawn(async move {
@@ -1371,6 +1405,21 @@ mod tests {
         assert!(!conn.state.lock().closed, "FIN ahead of missing DATA must not close early");
         assert_eq!(conn.state.lock().fin_seq, Some(13));
 
+        let pkt14 = UtpPacket {
+            packet_type: ST_DATA,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 100,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 14,
+            ack_nr: 0,
+            payload: b"extra".to_vec(),
+        };
+        conn.process_incoming(pkt14).await.unwrap();
+        assert!(!conn.state.lock().reorder_buf.contains_key(&14), "post-FIN data must be dropped");
+
         let pkt11 = UtpPacket {
             packet_type: ST_DATA,
             version: UTP_VERSION,
@@ -1385,11 +1434,15 @@ mod tests {
         };
         conn.process_incoming(pkt11).await.unwrap();
         assert!(conn.state.lock().closed, "FIN must close once contiguous seq completes");
+        assert_eq!(conn.state.lock().last_ack_sent, 13, "last_ack_sent must advance over FIN");
         assert_eq!(conn.state.lock().delivered, b"helloworld");
 
-        conn.queued_delivery_bytes.store(RECV_WINDOW_BYTES as usize, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(conn.advertised_wnd_size(), 0);
-        assert!(conn.wnd_was_full.load(std::sync::atomic::Ordering::Acquire));
+        conn.queued_delivery_bytes.store(
+            RECV_WINDOW_BYTES as usize - 100,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(conn.advertised_wnd_size() < MAX_PACKET_PAYLOAD as u32);
+        assert!(conn.wnd_was_full.load(std::sync::atomic::Ordering::SeqCst));
         conn.state.lock().last_timestamp_diff_us = 12_345;
         conn.send_state_keep_diff().await.unwrap();
         assert_eq!(conn.state.lock().last_timestamp_diff_us, 12_345);

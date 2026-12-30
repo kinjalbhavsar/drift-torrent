@@ -463,54 +463,6 @@ impl PosixStorage {
         Ok(())
     }
 
-    pub fn flush_materialized_from_parts(&self, file_index: usize) -> Result<()> {
-        let _io = self.io_lock.read();
-        let Some(entry) = self.files.get(file_index) else {
-            return Ok(());
-        };
-        if entry.is_padding {
-            return Ok(());
-        }
-        let base = self.current_base();
-        let _prios = self.priorities.lock();
-        let mut parts = self.parts_data.lock();
-        let mut moved = Vec::new();
-        let mut first_err: Option<DriftError> = None;
-        for (&(p_idx, f_idx), data) in parts.iter() {
-            if f_idx != file_index {
-                continue;
-            }
-            let p_start = p_idx as u64 * self.piece_length;
-            let ov_start = p_start.max(entry.offset);
-            let file_offset = ov_start - entry.offset;
-            match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
-                Ok(file) => match file.write_all_at(data, file_offset) {
-                    Ok(()) => moved.push((p_idx, f_idx)),
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
-                    }
-                },
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        let changed = !moved.is_empty();
-        for k in moved {
-            parts.remove(&k);
-        }
-        drop(parts);
-        drop(_prios);
-        if changed {
-            if let Err(e) = self.persist_parts() {
-                first_err.get_or_insert(e);
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
-    }
 }
 
 fn verify_no_symlinks_under(base: &Path, rel: &Path) -> Result<PathBuf> {
@@ -903,7 +855,7 @@ impl StorageBackend for PosixStorage {
             return Ok(out);
         }
         // Snapshot ONLY overlapping .parts sub-slices BEFORE reading disk so a concurrent
-        // flush_materialized_from_parts cannot remove a slice after we read zeros without
+        // update_priorities cannot remove a slice after we read zeros without
         // cloning an entire 64 MiB piece per 64 KiB stream read.
         let abs_start = entry.offset + offset;
         let abs_end = abs_start + to_read as u64;
@@ -994,6 +946,7 @@ impl StorageBackend for PosixStorage {
         }
         let mut parts = self.parts_data.lock();
         let mut moved: Vec<(usize, usize)> = Vec::new();
+        let mut touched_files: HashMap<usize, Arc<File>> = HashMap::new();
         let mut first_err: Option<DriftError> = None;
 
         for (idx, &new_p) in priorities.iter().enumerate() {
@@ -1019,7 +972,10 @@ impl StorageBackend for PosixStorage {
                         let file_offset = ov_start - entry.offset;
                         match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
                             Ok(file) => match file.write_all_at(data, file_offset) {
-                                Ok(()) => moved.push((p_idx, f_idx)),
+                                Ok(()) => {
+                                    touched_files.entry(idx).or_insert_with(|| Arc::clone(&file));
+                                    moved.push((p_idx, f_idx));
+                                }
                                 Err(e) => {
                                     first_err.get_or_insert_with(|| e.into());
                                 }
@@ -1034,6 +990,15 @@ impl StorageBackend for PosixStorage {
                     if let Err(e) = self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
                         first_err.get_or_insert(e);
                     }
+                }
+            }
+        }
+
+        if first_err.is_none() {
+            for file in touched_files.values() {
+                if let Err(e) = file.sync_data() {
+                    first_err.get_or_insert_with(|| e.into());
+                    break;
                 }
             }
         }
@@ -1059,6 +1024,9 @@ impl StorageBackend for PosixStorage {
 
     fn materialize_zero_length_files(&self) -> Result<()> {
         let _io = self.io_lock.read();
+        if self.removed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriftError::InvalidArgument("storage removed".into()));
+        }
         let base = self.current_base();
         let prios = self.priorities.lock().clone();
         for (idx, entry) in self.files.iter().enumerate() {
@@ -1146,6 +1114,9 @@ impl StorageBackend for PosixStorage {
         }
 
         let _io = self.io_lock.write();
+        if self.removed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriftError::InvalidArgument("storage removed".into()));
+        }
         fs::create_dir_all(&new_base_dir)?;
         let new_canon = new_base_dir.canonicalize().unwrap_or(new_base_dir);
         let old_base = self.current_base();
@@ -1730,8 +1701,11 @@ mod tests {
         assert!(st.write_piece(0, &full).is_err());
         assert!(st.parts_data.lock().is_empty());
 
-        // After mark_removed, write_piece must reject writes immediately.
+        // After mark_removed, write_piece, materialize_zero_length_files, and move_storage must reject immediately.
         st.mark_removed();
         assert!(st.write_piece(0, &full).is_err());
+        assert!(st.materialize_zero_length_files().is_err());
+        let moved_dst = tempfile::tempdir().unwrap();
+        assert!(st.move_storage(moved_dst.path().to_path_buf()).is_err());
     }
 }

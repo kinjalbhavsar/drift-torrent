@@ -339,6 +339,7 @@ pub struct TorrentSummaryFfi {
     pub save_dir: String,
     pub error_message: Option<String>,
     pub added_at_epoch_secs: u64,
+    pub priorities_version: u64,
 }
 
 impl From<TorrentSummary> for TorrentSummaryFfi {
@@ -366,6 +367,7 @@ impl From<TorrentSummary> for TorrentSummaryFfi {
             save_dir: t.save_dir,
             error_message: t.error_message,
             added_at_epoch_secs: t.added_at_epoch_secs,
+            priorities_version: t.priorities_version,
         }
     }
 }
