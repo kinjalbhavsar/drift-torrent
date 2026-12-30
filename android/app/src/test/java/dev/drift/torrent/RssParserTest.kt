@@ -133,4 +133,22 @@ class RssParserTest {
         assertEquals(1, items.size)
         assertEquals("A & B <1080p>", items[0].title)
     }
+
+    @Test
+    fun matchBatchAndJvmFallbackRejectBacktrackingQuantifiers() {
+        val filter = RssParser.CompiledFilter("""S\d+E\d+.*1080p""", "CAM")
+        val matches = filter.matchBatch(
+            listOf(
+                "Show.S01E02.1080p.WEB",
+                "Show.S01E02.1080p.CAM",
+                "Show.S01E02.720p.WEB"
+            )
+        )
+        assertEquals(listOf(true, false, false), matches)
+
+        // JVM fallback explicitly rejects large bounded quantifiers and >6 optional/bounded quantifiers per branch.
+        assertTrue(RssParser.validateRegexJvmFallback("a{0,500}") != null)
+        assertTrue(RssParser.validateRegexJvmFallback("a?b?c?d?e?f?g?") != null)
+        assertEquals(null, RssParser.validateRegexJvmFallback("a{1,4}b?c?"))
+    }
 }

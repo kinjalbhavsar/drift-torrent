@@ -88,4 +88,22 @@ class StorageHelperTest {
             externalTemp.deleteRecursively()
         }
     }
+
+    @Test
+    fun allowsCreateTorrentStagingOnlyWhenOptedIn() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val stagingRoot = File(context.cacheDir, "create_src")
+        val stagedFile = File(stagingRoot, "sample.iso")
+        assertTrue(StorageHelper.isCreateTorrentStagingPath(context, stagedFile.absolutePath))
+        assertFalse(StorageHelper.isCreateTorrentStagingPath(context, stagingRoot.absolutePath))
+        assertFalse(StorageHelper.isCreateTorrentStagingPath(context, File(context.cacheDir, "other/file.iso").absolutePath))
+
+        // Default check (saveDir / moveDir / outputPath / settings) must still block create_src.
+        assertTrue(StorageHelper.isInternalAppPrivatePath(context, stagedFile.absolutePath))
+        assertTrue(StorageHelper.isInternalAppPrivatePath(context, stagingRoot.absolutePath, allowCreateStaging = true))
+        // Only createTorrent sourcePath opt-in allows files strictly inside cacheDir/create_src.
+        assertFalse(StorageHelper.isInternalAppPrivatePath(context, stagedFile.absolutePath, allowCreateStaging = true))
+        assertTrue(StorageHelper.isInternalAppPrivatePath(context, File(context.cacheDir, "other/file.iso").absolutePath, allowCreateStaging = true))
+        assertTrue(StorageHelper.isInternalAppPrivatePath(context, context.cacheDir.absolutePath, allowCreateStaging = true))
+    }
 }

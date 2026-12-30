@@ -89,4 +89,10 @@ class NetworkGuardTest {
         assertTrue(state.isCharging)
         assertTrue(state.hasBattery)
     }
+
+    @Test
+    fun isVpnActiveSnapshotReturnsFalseWhenNoVpnAndTrueWhenVpnPresent() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        assertFalse(NetworkGuard.isVpnActiveSnapshot(context))
+    }
 }

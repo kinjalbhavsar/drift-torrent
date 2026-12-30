@@ -269,4 +269,46 @@ class DriftViewModelTest {
 
         job.cancel()
     }
+
+    @Test
+    fun singleRemoveInvokesCleanupAndUnskipResetsSafExportState() = runTest {
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val cleaned = mutableListOf<String>()
+        val safReset = mutableListOf<String>()
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            onRequestRefresh = { snapFlow.value = fake.snapshot() },
+            ioDispatcher = testDispatcher,
+            onCleanupTorrentFn = { cleaned.add(it) },
+            onFilePrioritiesChangedFn = { safReset.add(it) }
+        )
+
+        val job = backgroundScope.launch { vm.uiState.collect() }
+
+        vm.addMagnet("magnet:?xt=urn:btih:01")
+        advanceUntilIdle()
+        val hash = vm.uiState.value.filteredTorrents.first().infoHash
+
+        vm.setFilePriorities(hash, listOf(FilePriorityModel.SKIP))
+        advanceUntilIdle()
+        assertTrue(safReset.isEmpty())
+
+        vm.setFilePriorities(hash, listOf(FilePriorityModel.NORMAL))
+        advanceUntilIdle()
+        assertEquals(listOf(hash), safReset)
+
+        vm.remove(hash, deleteFiles = false)
+        advanceUntilIdle()
+        assertEquals(listOf(hash), fake.removedHashes)
+        assertEquals(listOf(hash), cleaned)
+
+        job.cancel()
+    }
 }
