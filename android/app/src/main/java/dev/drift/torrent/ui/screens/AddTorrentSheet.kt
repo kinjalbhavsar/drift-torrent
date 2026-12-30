@@ -123,16 +123,30 @@ fun AddTorrentSheet(
         if (torrentBytes != null) return@LaunchedEffect
         val trimmed = magnetOrUrlInput.trim()
         if (!trimmed.startsWith("magnet:", ignoreCase = true)) {
-            if (trimmed.isEmpty()) viewModel.updateAddTorrentDraft { it.copy(inspected = null) }
+            if (trimmed.isEmpty()) {
+                viewModel.updateAddTorrentDraft {
+                    if (it.torrentBytes == null && it.magnetOrUrlInput.trim().isEmpty() && !it.fetchingUrl) {
+                        it.copy(inspected = null)
+                    } else it
+                }
+            }
             return@LaunchedEffect
         }
         delay(250L)
         viewModel.parseMagnetResult(trimmed)
             .onSuccess { meta ->
-                viewModel.updateAddTorrentDraft { it.copy(inspected = meta, errorText = null) }
+                viewModel.updateAddTorrentDraft {
+                    if (it.torrentBytes == null && it.magnetOrUrlInput.trim() == trimmed && !it.fetchingUrl) {
+                        it.copy(inspected = meta, errorText = null)
+                    } else it
+                }
             }
             .onFailure { err ->
-                viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
+                viewModel.updateAddTorrentDraft {
+                    if (it.torrentBytes == null && it.magnetOrUrlInput.trim() == trimmed && !it.fetchingUrl) {
+                        it.copy(errorText = err.message)
+                    } else it
+                }
             }
     }
 
@@ -178,9 +192,7 @@ fun AddTorrentSheet(
                 if (torrentBytes == null) {
                     OutlinedTextField(
                         value = magnetOrUrlInput,
-                        onValueChange = { v ->
-                            viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = v, errorText = null) }
-                        },
+                        onValueChange = { v -> viewModel.onAddDraftManualInput(v) },
                         label = { Text("Magnet link or .torrent URL") },
                         maxLines = 3,
                         modifier = Modifier.fillMaxWidth()
@@ -204,11 +216,11 @@ fun AddTorrentSheet(
                                     text.startsWith("http://", ignoreCase = true) ||
                                     text.startsWith("https://", ignoreCase = true)
                                 ) {
-                                    viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = text, errorText = null) }
+                                    viewModel.onAddDraftManualInput(text)
                                 } else {
                                     val magnetMatch = Regex("""magnet:\?[^\s]+""", RegexOption.IGNORE_CASE).find(text)?.value
                                     if (magnetMatch != null) {
-                                        viewModel.updateAddTorrentDraft { it.copy(magnetOrUrlInput = magnetMatch, errorText = null) }
+                                        viewModel.onAddDraftManualInput(magnetMatch)
                                     } else {
                                         viewModel.updateAddTorrentDraft { it.copy(errorText = "Clipboard does not contain a magnet or URL") }
                                     }

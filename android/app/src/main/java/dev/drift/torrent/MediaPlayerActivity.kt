@@ -408,6 +408,17 @@ class MediaPlayerActivity : AppCompatActivity() {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun dismissPlayerControllerNow() {
         val pv = playerViewRef?.get() ?: return
+        pv.findViewById<androidx.media3.ui.PlayerControlView>(
+            androidx.media3.ui.R.id.exo_controller
+        )?.let { controller ->
+            runCatching {
+                val field = androidx.media3.ui.PlayerControlView::class.java
+                    .getDeclaredField("settingsWindow")
+                field.isAccessible = true
+                (field.get(controller) as? android.widget.PopupWindow)?.dismiss()
+            }
+            controller.hideImmediately()
+        }
         pv.hideController()
         pv.useController = false
         pv.clearFocus()

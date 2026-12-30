@@ -51,9 +51,9 @@ object StorageHelper {
 
     private fun encodeJournalEntry(uriStr: String, tempName: String): String = "$uriStr\n$tempName"
 
-    private fun recordSafTempUri(context: Context, uriStr: String, tempName: String) {
+    private fun recordSafTempUri(context: Context, uriStr: String, tempName: String): Boolean {
         activeSafTempUris.add(uriStr)
-        synchronized(safJournalLock) {
+        return synchronized(safJournalLock) {
             val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
             val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())
                 ?.filterNot { parseJournalEntry(it).first == uriStr }
@@ -62,8 +62,10 @@ object StorageHelper {
             next.add(encodeJournalEntry(uriStr, tempName))
             val committed = prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
             if (!committed) {
+                activeSafTempUris.remove(uriStr)
                 android.util.Log.w("StorageHelper", "Failed to commit SAF temp URI journal entry")
             }
+            committed
         }
     }
 
@@ -83,21 +85,24 @@ object StorageHelper {
 
     private fun querySafDisplayName(context: Context, uri: Uri): SafQueryResult {
         return try {
-            context.contentResolver.query(
+            val cursor = context.contentResolver.query(
                 uri,
                 arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME),
                 null,
                 null,
                 null
-            )?.use { cursor ->
-                if (!cursor.moveToFirst()) {
+            ) ?: return SafQueryResult.TransientError
+            cursor.use {
+                if (!it.moveToFirst()) {
                     SafQueryResult.Missing
                 } else {
-                    val idx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val name = if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+                    val idx = it.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val name = if (idx >= 0 && !it.isNull(idx)) it.getString(idx) else null
                     SafQueryResult.Found(name)
                 }
-            } ?: SafQueryResult.Missing
+            }
+        } catch (_: java.io.FileNotFoundException) {
+            SafQueryResult.Missing
         } catch (_: Throwable) {
             SafQueryResult.TransientError
         }
@@ -154,8 +159,11 @@ object StorageHelper {
                 }
                 is SafQueryResult.Found -> {
                     val name = q.displayName
-                    val stillTemp = (expectedTempName != null && name == expectedTempName) ||
+                    val stillTemp = if (expectedTempName != null) {
+                        name == expectedTempName
+                    } else {
                         name?.startsWith(".drift-part-") == true
+                    }
                     if (!stillTemp) {
                         // Already renamed to final name on a stable-ID provider; prune without deleting.
                         removeSafTempUri(context, uriStr)
@@ -368,7 +376,9 @@ object StorageHelper {
             val uriStr = tempDoc.uri.toString()
             val actualTempName = runCatching { tempDoc.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: tempName
             tempUriStr = uriStr
-            recordSafTempUri(context, uriStr, actualTempName)
+            if (!recordSafTempUri(context, uriStr, actualTempName)) {
+                return false
+            }
             if (!tempDoc.isFile) {
                 return false
             }

@@ -69,17 +69,26 @@ class DriftEngineRepository(
         onEnsureStarted = { ensureStarted() }
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("DriftEngineRepository", "Uncaught coroutine exception", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineExceptionHandler)
     private val startLock = Any()
     private val refreshMutex = Mutex()
     private val stateSyncMutex = Mutex()
     private val webUiMutex = Mutex()
     private val exportJobs = ConcurrentHashMap<String, Job>()
+    private val activeExportWork = ConcurrentHashMap.newKeySet<String>()
+    private val exportStateMutexes = ConcurrentHashMap<String, Mutex>()
+    private val exportedFilesInMem = ConcurrentHashMap.newKeySet<String>()
     private val exportEpochGen = java.util.concurrent.atomic.AtomicLong(1L)
     private val exportEpochs = ConcurrentHashMap<String, Long>()
     private val exportFailures = ConcurrentHashMap<String, ExportFailureState>()
     private val exportedDoneCache = ConcurrentHashMap.newKeySet<String>()
     private val startInitiated = AtomicBoolean(false)
+
+    private fun exportStateMutex(infoHash: String): Mutex =
+        exportStateMutexes.computeIfAbsent(infoHash) { Mutex() }
 
     private fun currentExportEpoch(infoHash: String): Long =
         exportEpochs.computeIfAbsent(infoHash) { exportEpochGen.incrementAndGet() }
@@ -87,7 +96,7 @@ class DriftEngineRepository(
     private fun bumpExportEpoch(infoHash: String): Long =
         exportEpochs.compute(infoHash) { _, _ -> exportEpochGen.incrementAndGet() }!!
 
-    fun hasActiveExports(): Boolean = exportJobs.isNotEmpty()
+    fun hasActiveExports(): Boolean = activeExportWork.isNotEmpty()
 
     private val _snapshot = MutableStateFlow(SessionSnapshotUi())
     val snapshot: StateFlow<SessionSnapshotUi> = _snapshot.asStateFlow()
@@ -418,47 +427,46 @@ class DriftEngineRepository(
         }
     }
 
-    fun cleanupTorrentArtifacts(infoHash: String) {
+    suspend fun cleanupTorrentArtifacts(infoHash: String) {
         bumpExportEpoch(infoHash)
         val prefix = "$infoHash|"
-        exportJobs.entries.removeAll { (key, job) ->
+        exportJobs.entries.forEach { (key, job) ->
             if (key.startsWith(prefix)) {
                 job.cancel()
-                true
-            } else {
-                false
             }
         }
-        exportFailures.keys.removeAll { it.startsWith(prefix) }
-        exportedDoneCache.removeAll { it.startsWith(prefix) }
-        previouslyCompleteHashes.remove(infoHash)
-        previouslyCompleteTotalBytes.remove(infoHash)
-        previouslyCompletePriorityVersion.remove(infoHash)
-        synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
-        synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
-        trackedDownloadingHashes.remove(infoHash)
-        _safExportFailures.update { it - infoHash }
+        activeExportWork.removeAll { it.startsWith(prefix) }
+        exportStateMutex(infoHash).withLock {
+            exportFailures.keys.removeAll { it.startsWith(prefix) }
+            exportedDoneCache.removeAll { it.startsWith(prefix) }
+            exportedFilesInMem.removeAll { it.startsWith(prefix) }
+            previouslyCompleteHashes.remove(infoHash)
+            previouslyCompleteTotalBytes.remove(infoHash)
+            previouslyCompletePriorityVersion.remove(infoHash)
+            synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
+            synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
+            trackedDownloadingHashes.remove(infoHash)
+            _safExportFailures.update { it - infoHash }
+        }
     }
 
     suspend fun clearSafExportStateForTorrent(infoHash: String) {
         bumpExportEpoch(infoHash)
         val prefix = "$infoHash|"
-        val toJoin = mutableListOf<Job>()
-        exportJobs.entries.removeAll { (key, job) ->
+        exportJobs.entries.forEach { (key, job) ->
             if (key.startsWith(prefix)) {
                 job.cancel()
-                toJoin.add(job)
-                true
-            } else {
-                false
             }
         }
-        toJoin.forEach { runCatching { it.join() } }
-        exportFailures.keys.removeAll { it.startsWith(prefix) }
-        exportedDoneCache.removeAll { it.startsWith(prefix) }
-        _safExportFailures.update { it - infoHash }
-        runCatching { database.exportedTorrentDao().deleteForHash(infoHash) }
-        runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
+        activeExportWork.removeAll { it.startsWith(prefix) }
+        exportStateMutex(infoHash).withLock {
+            exportFailures.keys.removeAll { it.startsWith(prefix) }
+            exportedDoneCache.removeAll { it.startsWith(prefix) }
+            exportedFilesInMem.removeAll { it.startsWith(prefix) }
+            _safExportFailures.update { it - infoHash }
+            runCatching { database.exportedTorrentDao().deleteForHash(infoHash) }
+            runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
+        }
     }
 
     private fun enforceConstraintsLocked(eng: EngineClient, s: AppSettings, net: NetworkState) {
@@ -553,34 +561,6 @@ class DriftEngineRepository(
             }
         }
 
-        val hasActiveExports = exportJobs.isNotEmpty()
-        val wasBackgroundNeeded = TransferCoordinator.needsBackground(snap, wStatus.running, hasActiveExports = hasActiveExports)
-        if (wasBackgroundNeeded) {
-            val remaining = activeTorrents.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
-            val started = TransferCoordinator.ensureBackgroundActive(
-                context = context,
-                estimatedRemainingBytes = remaining,
-                wifiOnly = latestSettings.wifiOnly,
-                webUiRunning = wStatus.running,
-                hasUserActiveTransfers = userWanted || hasActiveExports,
-                allowUidtStart = allowUidtStart
-            )
-            if (started) {
-                backgroundStartAlerted = false
-            } else if (!backgroundStartAlerted) {
-                backgroundStartAlerted = true
-                NotificationChannels.postAlert(
-                    context,
-                    context.getString(R.string.app_name),
-                    "Background transfer service could not start — keep Drift open to continue",
-                    publicMessage = "Background service attention needed"
-                )
-            }
-        } else {
-            backgroundStartAlerted = false
-            TransferCoordinator.stopBackgroundIfIdle(context)
-        }
-
         // Sync Rust event logs into Room transfer_logs using monotonic id (never drops same-second entries).
         runCatching {
             val rustLogs = eng.recentLogs()
@@ -615,7 +595,6 @@ class DriftEngineRepository(
         previouslyCompleteHashes.retainAll(liveHashes)
         previouslyCompleteTotalBytes.keys.retainAll(liveHashes)
         previouslyCompletePriorityVersion.keys.retainAll(liveHashes)
-        var startedNewExport = false
         snap.torrents.forEach { t ->
             if (t.state == TorrentStatus.ERROR && synchronized(notifiedErrors) { notifiedErrors.add(t.infoHash) }) {
                 val body = if (inAppLocked) "A transfer encountered an error" else "${t.name}: ${t.errorMessage ?: "Unknown error"}"
@@ -674,16 +653,6 @@ class DriftEngineRepository(
                             ) {
                                 return@launch
                             }
-                            if (exportDao.exists(t.infoHash, safUriStr)) {
-                                if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) return@launch
-                                exportedDoneCache.add(failKey)
-                                exportFailures.remove(failKey)
-                                attemptDao.deleteForHash(t.infoHash)
-                                _safExportFailures.update { it - t.infoHash }
-                                return@launch
-                            }
-                            val safUri = Uri.parse(safUriStr)
-                            val baseDir = File(t.saveDir)
                             val detail = runCatching { eng.torrentDetail(t.infoHash) }.getOrNull()
                             if (detail == null) {
                                 if (isActive && currentExportEpoch(t.infoHash) == myEpoch) {
@@ -694,9 +663,47 @@ class DriftEngineRepository(
                             val filesToExport = detail.files.filter {
                                 it.priority != FilePriorityModel.SKIP && it.length > 0L && it.completedBytes >= it.length
                             }
+                            if (exportDao.exists(t.infoHash, safUriStr)) {
+                                // Restart reconciliation: if per-file receipts exist and a wanted completed file
+                                // is missing (e.g., killed after WebUI unskip before receipt clear), re-export only it.
+                                val recordedCount = exportFileDao.countForTorrent(t.infoHash, safUriStr)
+                                val hasMissingFile = recordedCount > 0 && filesToExport.any { f ->
+                                    val fileMemKey = "${t.infoHash}|$safUriStr|${f.path}"
+                                    !exportedFilesInMem.contains(fileMemKey) &&
+                                        !exportFileDao.exists(t.infoHash, safUriStr, f.path)
+                                }
+                                if (!hasMissingFile) {
+                                    exportStateMutex(t.infoHash).withLock {
+                                        if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) return@withLock
+                                        exportedDoneCache.add(failKey)
+                                        exportFailures.remove(failKey)
+                                        attemptDao.deleteForHash(t.infoHash)
+                                        _safExportFailures.update { it - t.infoHash }
+                                    }
+                                    return@launch
+                                } else {
+                                    exportStateMutex(t.infoHash).withLock {
+                                        if (isActive && currentExportEpoch(t.infoHash) == myEpoch) {
+                                            exportDao.deleteForHash(t.infoHash)
+                                        }
+                                    }
+                                }
+                            }
                             if (filesToExport.isEmpty()) {
                                 return@launch
                             }
+                            // Only claim background service once we actually have pending SAF export I/O.
+                            activeExportWork.add(failKey)
+                            TransferCoordinator.ensureBackgroundActive(
+                                context = context,
+                                estimatedRemainingBytes = 0L,
+                                wifiOnly = latestSettings.wifiOnly,
+                                webUiRunning = _webUiStatus.value.running,
+                                hasUserActiveTransfers = true,
+                                allowUidtStart = inForeground.get()
+                            )
+                            val safUri = Uri.parse(safUriStr)
+                            val baseDir = File(t.saveDir)
                             var allOk = true
                             var exportedAny = false
                             var aborted = false
@@ -705,8 +712,34 @@ class DriftEngineRepository(
                                     aborted = true
                                     break
                                 }
+                                val fileMemKey = "${t.infoHash}|$safUriStr|${f.path}"
                                 if (exportFileDao.exists(t.infoHash, safUriStr, f.path)) {
                                     exportedAny = true
+                                    continue
+                                }
+                                if (exportedFilesInMem.contains(fileMemKey)) {
+                                    // File already copied to SAF in this process; retry only the Room receipt write.
+                                    val persistedReceipt = runCatching {
+                                        withContext(kotlinx.coroutines.NonCancellable) {
+                                            exportStateMutex(t.infoHash).withLock {
+                                                if (currentExportEpoch(t.infoHash) == myEpoch) {
+                                                    exportFileDao.insert(
+                                                        dev.drift.torrent.data.db.ExportedFileEntity(
+                                                            infoHash = t.infoHash,
+                                                            treeUri = safUriStr,
+                                                            relativePath = f.path,
+                                                            exportedAtEpochMs = System.currentTimeMillis()
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }.isSuccess
+                                    if (persistedReceipt) {
+                                        exportedAny = true
+                                    } else {
+                                        allOk = false
+                                    }
                                     continue
                                 }
                                 val local = File(baseDir, f.path)
@@ -727,17 +760,28 @@ class DriftEngineRepository(
                                         }
                                         allOk = false
                                     } else {
-                                        withContext(kotlinx.coroutines.NonCancellable) {
-                                            exportFileDao.insert(
-                                                dev.drift.torrent.data.db.ExportedFileEntity(
-                                                    infoHash = t.infoHash,
-                                                    treeUri = safUriStr,
-                                                    relativePath = f.path,
-                                                    exportedAtEpochMs = System.currentTimeMillis()
-                                                )
-                                            )
+                                        exportedFilesInMem.add(fileMemKey)
+                                        val receiptOk = runCatching {
+                                            withContext(kotlinx.coroutines.NonCancellable) {
+                                                exportStateMutex(t.infoHash).withLock {
+                                                    if (currentExportEpoch(t.infoHash) == myEpoch) {
+                                                        exportFileDao.insert(
+                                                            dev.drift.torrent.data.db.ExportedFileEntity(
+                                                                infoHash = t.infoHash,
+                                                                treeUri = safUriStr,
+                                                                relativePath = f.path,
+                                                                exportedAtEpochMs = System.currentTimeMillis()
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }.isSuccess
+                                        if (receiptOk) {
+                                            exportedAny = true
+                                        } else {
+                                            allOk = false
                                         }
-                                        exportedAny = true
                                     }
                                 }
                             }
@@ -745,26 +789,44 @@ class DriftEngineRepository(
                                 return@launch
                             }
                             if (exportedAny && allOk) {
-                                exportDao.insert(
-                                    ExportedTorrentEntity(
-                                        infoHash = t.infoHash,
-                                        exportedAtEpochMs = System.currentTimeMillis(),
-                                        treeUri = safUriStr
+                                exportStateMutex(t.infoHash).withLock {
+                                    if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) return@withLock
+                                    exportDao.insert(
+                                        ExportedTorrentEntity(
+                                            infoHash = t.infoHash,
+                                            exportedAtEpochMs = System.currentTimeMillis(),
+                                            treeUri = safUriStr
+                                        )
                                     )
-                                )
-                                exportedDoneCache.add(failKey)
-                                exportFailures.remove(failKey)
-                                attemptDao.deleteForHash(t.infoHash)
-                                _safExportFailures.update { it - t.infoHash }
+                                    exportedDoneCache.add(failKey)
+                                    exportFailures.remove(failKey)
+                                    attemptDao.deleteForHash(t.infoHash)
+                                    _safExportFailures.update { it - t.infoHash }
+                                }
                             } else {
                                 recordExportFailure(t.infoHash, safUriStr, failKey, t.name, "One or more files could not be exported")
                             }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (err: Throwable) {
+                            android.util.Log.e("DriftEngineRepository", "SAF export failed for ${t.infoHash}", err)
+                            if (isActive && currentExportEpoch(t.infoHash) == myEpoch) {
+                                runCatching {
+                                    recordExportFailure(
+                                        t.infoHash,
+                                        safUriStr,
+                                        failKey,
+                                        t.name,
+                                        err.message ?: "SAF export failed"
+                                    )
+                                }
+                            }
                         } finally {
+                            activeExportWork.remove(failKey)
                             exportJobs.remove(failKey, job)
                         }
                     }
                     if (exportJobs.putIfAbsent(failKey, job) == null) {
-                        startedNewExport = true
                         job.start()
                     } else {
                         job.cancel()
@@ -772,15 +834,33 @@ class DriftEngineRepository(
                 }
             }
         }
-        if (startedNewExport && !wasBackgroundNeeded) {
-            TransferCoordinator.ensureBackgroundActive(
+
+        val hasActiveExports = activeExportWork.isNotEmpty()
+        val backgroundNeeded = TransferCoordinator.needsBackground(snap, wStatus.running, hasActiveExports = hasActiveExports)
+        if (backgroundNeeded) {
+            val remaining = activeTorrents.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
+            val started = TransferCoordinator.ensureBackgroundActive(
                 context = context,
-                estimatedRemainingBytes = 0L,
+                estimatedRemainingBytes = remaining,
                 wifiOnly = latestSettings.wifiOnly,
                 webUiRunning = wStatus.running,
-                hasUserActiveTransfers = true,
+                hasUserActiveTransfers = userWanted || hasActiveExports,
                 allowUidtStart = allowUidtStart
             )
+            if (started) {
+                backgroundStartAlerted = false
+            } else if (!backgroundStartAlerted) {
+                backgroundStartAlerted = true
+                NotificationChannels.postAlert(
+                    context,
+                    context.getString(R.string.app_name),
+                    "Background transfer service could not start — keep Drift open to continue",
+                    publicMessage = "Background service attention needed"
+                )
+            }
+        } else {
+            backgroundStartAlerted = false
+            TransferCoordinator.stopBackgroundIfIdle(context)
         }
     }
 

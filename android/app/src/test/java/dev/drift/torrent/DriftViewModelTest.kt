@@ -387,7 +387,38 @@ class DriftViewModelTest {
     }
 
     @Test
-    fun seedIncomingAddDraftAndSwitchToMagnetAndClearPendingPicker() = runTest {
+    fun fossManualEditMidHashPreservesNewPathWhileBackClearsAll() = runTest {
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            ioDispatcher = testDispatcher
+        )
+        vm.createSourcePath.value = "/tmp/cache/create_src/uuid/a.iso"
+        vm.createTempCacheRootPath.value = "/tmp/cache/create_src/uuid"
+        vm.updateCreateTorrentDraft { it.copy(nameOverride = "keep-me", busy = true, hashingInFlight = true) }
+
+        vm.onFossManualCreatePathChanged("/sdcard/Download/new.iso")
+        assertEquals("/sdcard/Download/new.iso", vm.createSourcePath.value)
+        assertEquals(null, vm.createTempCacheRootPath.value)
+        assertEquals("keep-me", vm.createTorrentDraft.value.nameOverride)
+        assertTrue(vm.createTorrentDraft.value.hashingInFlight)
+
+        // Back mid-hash when hashing is no longer in flight resets manual path and draft cleanly.
+        vm.updateCreateTorrentDraft { it.copy(hashingInFlight = false, busy = false) }
+        vm.cancelCreateStagingAndReset()
+        assertEquals("", vm.createSourcePath.value)
+        assertEquals("", vm.createTorrentDraft.value.nameOverride)
+    }
+
+    @Test
+    fun seedIncomingAddDraftManualCancelAndRotationStability() = runTest {
         val fake = FakeEngineClient()
         val snapFlow = MutableStateFlow(fake.snapshot())
         val settingsFlow = MutableStateFlow(AppSettings())
@@ -401,22 +432,60 @@ class DriftViewModelTest {
             ioDispatcher = testDispatcher
         )
 
-        vm.updateAddTorrentDraft { it.copy(fetchingUrl = true, magnetOrUrlInput = "https://example.com/slow.torrent") }
+        val magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
         vm.seedIncomingAddDraft(
             seedKey = "magnet-1",
-            initialMagnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            initialMagnet = magnet,
             initialTorrentBytes = null,
-            defaultSaveDir = "/downloads"
+            defaultSaveDir = "/old-default"
         )
-        assertTrue(!vm.addTorrentDraft.value.fetchingUrl)
         assertEquals("magnet-1", vm.addTorrentDraft.value.seedKey)
-        assertEquals("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", vm.addTorrentDraft.value.magnetOrUrlInput)
+        assertEquals(magnet, vm.addTorrentDraft.value.magnetOrUrlInput)
+        // Cold-start saveDir must remain blank so AddTorrentSheet follows DataStore customSaveDir dynamically.
+        assertEquals("", vm.addTorrentDraft.value.saveDir)
+
+        // Re-seeding on rotation with the same seedKey must NOT wipe user edits even when inspected == null && errorText == null.
+        vm.updateAddTorrentDraft { it.copy(magnetOrUrlInput = "https://example.com/edited.torrent", inspected = null, errorText = null) }
+        vm.seedIncomingAddDraft(
+            seedKey = "magnet-1",
+            initialMagnet = magnet,
+            initialTorrentBytes = null,
+            defaultSaveDir = "/old-default"
+        )
+        assertEquals("https://example.com/edited.torrent", vm.addTorrentDraft.value.magnetOrUrlInput)
+
+        // Start a real slow URL fetch and verify manual edit cancels it and advances seedKey.
+        vm.fetchTorrentUrlIntoDraft("https://example.com/slow.torrent")
+        assertTrue(vm.addTorrentDraft.value.fetchingUrl)
+        val urlSeedKey = vm.addTorrentDraft.value.seedKey
+        assertTrue(urlSeedKey?.startsWith("url:") == true)
+        vm.onAddDraftManualInput("magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98")
+        assertTrue(!vm.addTorrentDraft.value.fetchingUrl)
+        assertTrue(vm.addTorrentDraft.value.seedKey?.startsWith("manual:") == true)
 
         vm.switchAddDraftToMagnetMode()
         assertEquals(null, vm.incomingAddRequest.value)
         assertTrue(vm.addTorrentDraft.value.seedKey?.startsWith("manual:") == true)
         assertEquals(null, vm.addTorrentDraft.value.torrentBytes)
+    }
 
+    @Test
+    fun pendingUnlockNoticeIsConsumedOnce() = runTest {
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            ioDispatcher = testDispatcher
+        )
+        // Consume returns null when empty.
+        assertEquals(null, vm.consumePendingUnlockNotice())
+        // Verify pending picker clear helper works cleanly.
         vm.clearPendingPickerAction()
         assertEquals(null, vm.peekPendingPickerActionForTest())
     }

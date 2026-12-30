@@ -115,14 +115,34 @@ class StorageHelperTest {
     fun sweepOrphanedSafTempFilesNeverDeletesUnjournaledFiles() {
         val context: Context = RuntimeEnvironment.getApplication()
         val tempDir = Files.createTempDirectory("drift-saf-journal").toFile()
+        val authority = "test.drift.missing.saf"
+        val missingUri = "content://$authority/doc/123"
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: android.net.Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): android.database.Cursor = android.database.MatrixCursor(
+                arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            )
+            override fun getType(uri: android.net.Uri): String? = null
+            override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+            override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: android.net.Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        provider.attachInfo(context, android.content.pm.ProviderInfo().apply { this.authority = authority })
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider)
         try {
             // File matching the legacy name regex must NEVER be deleted without a journal entry.
             val userLikeFile = File(tempDir, ".drift-part-deadbeef-notes.txt").apply {
                 writeText("keep me")
             }
-            // Stale bogus journal entry should be pruned safely without crashing.
+            // Stale missing journal entry returning empty cursor should be pruned safely without crashing.
             val prefs = context.getSharedPreferences("drift_saf_part_journal", Context.MODE_PRIVATE)
-            prefs.edit().putStringSet("pending_uris", setOf("content://invalid.authority/doc/123")).commit()
+            prefs.edit().putStringSet("pending_uris", setOf(missingUri)).commit()
 
             StorageHelper.sweepOrphanedSafTempFiles(context)
 
@@ -162,12 +182,16 @@ class StorageHelperTest {
     }
 
     @Test
-    fun sweepOrphanedSafTempFilesProtectsFinalizedAndTransientErrors() {
+    fun sweepOrphanedSafTempFilesProtectsFinalizedAndDeletesRealOrphans() {
         val context: Context = RuntimeEnvironment.getApplication()
         val authority = "test.drift.stable.saf"
+        val orphanUri = "content://$authority/doc/orphan-1"
         val finalizedUri = "content://$authority/doc/stable-1"
+        val finalizedDriftPrefixUri = "content://$authority/doc/stable-drift-prefix"
         val errorUri = "content://$authority/doc/error-1"
-        var deleteCalled = false
+        val nullCursorUri = "content://$authority/doc/null-1"
+        val notFoundUri = "content://$authority/doc/fnfe-1"
+        val deletedUris = mutableSetOf<String>()
 
         val provider = object : android.content.ContentProvider() {
             override fun onCreate(): Boolean = true
@@ -177,15 +201,30 @@ class StorageHelperTest {
                 selection: String?,
                 selectionArgs: Array<out String>?,
                 sortOrder: String?
-            ): android.database.Cursor {
-                if (uri.toString() == errorUri) {
-                    throw SecurityException("Simulated transient provider error")
+            ): android.database.Cursor? {
+                return when (uri.toString()) {
+                    errorUri -> throw SecurityException("Simulated transient provider error")
+                    nullCursorUri -> null
+                    notFoundUri -> throw java.io.FileNotFoundException("Gone")
+                    orphanUri -> android.database.MatrixCursor(
+                        arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    ).apply { addRow(arrayOf(".drift-part-1111aaaa-temp.mkv")) }
+                    finalizedDriftPrefixUri -> android.database.MatrixCursor(
+                        arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    ).apply { addRow(arrayOf(".drift-part-user.mkv")) }
+                    else -> android.database.MatrixCursor(
+                        arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    ).apply { addRow(arrayOf("movie.mkv")) }
                 }
-                val c = android.database.MatrixCursor(
-                    arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                )
-                c.addRow(arrayOf("movie.mkv"))
-                return c
+            }
+
+            override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
+                if (method == "android:deleteDocument" || method == "deleteDocument") {
+                    val target = extras?.getParcelable<android.net.Uri>("uri")?.toString()
+                    if (target != null) deletedUris.add(target)
+                    return android.os.Bundle()
+                }
+                return super.call(method, arg, extras)
             }
 
             override fun getType(uri: android.net.Uri): String? = null
@@ -195,7 +234,7 @@ class StorageHelperTest {
                 selection: String?,
                 selectionArgs: Array<out String>?
             ): Int {
-                deleteCalled = true
+                deletedUris.add(uri.toString())
                 return 1
             }
 
@@ -214,22 +253,67 @@ class StorageHelperTest {
         prefs.edit().putStringSet(
             "pending_uris",
             setOf(
+                "$orphanUri\n.drift-part-1111aaaa-temp.mkv",
                 "$finalizedUri\n.drift-part-deadbeef-movie.mkv",
-                "$errorUri\n.drift-part-cafebabe-other.mkv"
+                "$finalizedDriftPrefixUri\n.drift-part-deadbeef-.drift-part-user.mkv",
+                "$errorUri\n.drift-part-cafebabe-other.mkv",
+                "$nullCursorUri\n.drift-part-2222bbbb-null.mkv",
+                "$notFoundUri\n.drift-part-3333cccc-gone.mkv"
             )
         ).commit()
 
         StorageHelper.sweepOrphanedSafTempFiles(context)
 
-        assertFalse("Finalized stable-ID export must never be deleted", deleteCalled)
-        val remaining = prefs.getStringSet("pending_uris", emptySet()).orEmpty()
+        assertTrue("Real orphan matching expectedTempName must be deleted", deletedUris.contains(orphanUri))
+        assertFalse("Finalized stable-ID export must never be deleted", deletedUris.contains(finalizedUri))
         assertFalse(
-            "Finalized stable-ID entry should be pruned",
-            remaining.any { it.startsWith(finalizedUri) }
+            "Finalized user file starting with .drift-part- must never be deleted",
+            deletedUris.contains(finalizedDriftPrefixUri)
         )
-        assertTrue(
-            "Transient error entry must remain in journal",
-            remaining.any { it.startsWith(errorUri) }
+        assertFalse("Transient error URI must never be deleted", deletedUris.contains(errorUri))
+        assertFalse("Null cursor URI must never be deleted", deletedUris.contains(nullCursorUri))
+
+        val remaining = prefs.getStringSet("pending_uris", emptySet()).orEmpty()
+        assertFalse("Deleted orphan should be pruned", remaining.any { it.startsWith(orphanUri) })
+        assertFalse("Finalized entry should be pruned", remaining.any { it.startsWith(finalizedUri) })
+        assertFalse(
+            "Finalized .drift-part- entry should be pruned",
+            remaining.any { it.startsWith(finalizedDriftPrefixUri) }
         )
+        assertFalse("FileNotFoundException entry should be pruned", remaining.any { it.startsWith(notFoundUri) })
+        assertTrue("Transient error entry must remain in journal", remaining.any { it.startsWith(errorUri) })
+        assertTrue("Null cursor entry must remain in journal", remaining.any { it.startsWith(nullCursorUri) })
+    }
+
+    @Test
+    fun transferCoordinatorDefersStopUntilStartForegroundCompletes() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val shadowApp = org.robolectric.Shadows.shadowOf(ctx)
+        dev.drift.torrent.platform.TransferCoordinator.markFgsStopped()
+
+        val ok = dev.drift.torrent.platform.TransferCoordinator.ensureBackgroundActive(
+            context = ctx,
+            estimatedRemainingBytes = 0L,
+            wifiOnly = false,
+            webUiRunning = true,
+            hasUserActiveTransfers = false,
+            allowUidtStart = false
+        )
+        assertTrue(ok)
+        assertTrue(shadowApp.nextStartedService != null)
+        shadowApp.nextStoppedService
+
+        // Stop requested BEFORE markFgsForegrounded() must NOT call stopService (prevents API 31-33 crash).
+        dev.drift.torrent.platform.TransferCoordinator.stopBackgroundIfIdle(ctx)
+        assertEquals(null, shadowApp.nextStoppedService)
+
+        // When DriftForegroundService completes startForeground(), markFgsForegrounded() returns true once.
+        assertTrue(dev.drift.torrent.platform.TransferCoordinator.markFgsForegrounded())
+        assertFalse(dev.drift.torrent.platform.TransferCoordinator.markFgsForegrounded())
+
+        // Once foregrounded, stopBackgroundIfIdle() now calls stopService directly.
+        dev.drift.torrent.platform.TransferCoordinator.stopBackgroundIfIdle(ctx)
+        assertTrue(shadowApp.nextStoppedService != null)
+        dev.drift.torrent.platform.TransferCoordinator.markFgsStopped()
     }
 }

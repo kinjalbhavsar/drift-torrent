@@ -122,6 +122,17 @@ fun DriftTvApp(viewModel: DriftViewModel) {
             }
         }
 
+        val pendingUnlockNotice by viewModel.pendingUnlockNotice.collectAsStateWithLifecycle()
+        LaunchedEffect(pendingUnlockNotice) {
+            if (pendingUnlockNotice != null) {
+                viewModel.consumePendingUnlockNotice()?.let { msg ->
+                    toastText = msg
+                    delay(3_000L)
+                    if (toastText == msg) toastText = null
+                }
+            }
+        }
+
         BackHandler(enabled = selectedHash != null || section != TvSection.TRANSFERS) {
             if (selectedHash != null) {
                 setSelectedHash(null)

@@ -130,6 +130,9 @@ interface ExportedFileDao {
     @Query("SELECT EXISTS(SELECT 1 FROM exported_files WHERE infoHash = :infoHash AND treeUri = :treeUri AND relativePath = :relativePath)")
     suspend fun exists(infoHash: String, treeUri: String, relativePath: String): Boolean
 
+    @Query("SELECT COUNT(*) FROM exported_files WHERE infoHash = :infoHash AND treeUri = :treeUri")
+    suspend fun countForTorrent(infoHash: String, treeUri: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: ExportedFileEntity)
 

@@ -211,7 +211,7 @@ class DriftViewModel(
         { _, _, _, _, _, _ -> WebUiStatusUi() },
     private val onStopTvPairingPinFn: suspend () -> Unit = {},
     private val onRetrySafExportFn: (String) -> Unit = {},
-    private val onCleanupTorrentFn: (String) -> Unit = {},
+    private val onCleanupTorrentFn: suspend (String) -> Unit = {},
     private val onFilePrioritiesChangedFn: suspend (String) -> Unit = {}
 ) : ViewModel() {
 
@@ -222,6 +222,16 @@ class DriftViewModel(
     private val _selectedHash = MutableStateFlow<String?>(null)
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    private val _pendingUnlockNotice = MutableStateFlow<String?>(null)
+    val pendingUnlockNotice: StateFlow<String?> = _pendingUnlockNotice.asStateFlow()
+
+    fun consumePendingUnlockNotice(): String? {
+        while (true) {
+            val cur = _pendingUnlockNotice.value ?: return null
+            if (_pendingUnlockNotice.compareAndSet(cur, null)) return cur
+        }
+    }
 
     val engineInitError: StateFlow<String?> = engineInitErrorFlow
     val safExportFailures: StateFlow<Map<String, String>> = safExportFailuresFlow
@@ -247,7 +257,7 @@ class DriftViewModel(
                 is PendingPickerAction.SelectSafExportTree,
                 is PendingPickerAction.ImportBlocklist,
                 is PendingPickerAction.WatchFolder -> {
-                    notifyMessage("Session locked — unlock Drift and pick again")
+                    _pendingUnlockNotice.value = "Session locked — unlock Drift and pick again"
                 }
                 else -> {
                     pendingPickerActionRef.set(
@@ -265,7 +275,7 @@ class DriftViewModel(
         if (app?.isLockedNow() == true) return
         val env = pendingPickerActionRef.getAndSet(null) ?: return
         if (android.os.SystemClock.elapsedRealtime() - env.queuedAtElapsedMs > 60_000L) {
-            notifyMessage("Picker result expired — please pick again")
+            _pendingUnlockNotice.value = "Picker result expired — please pick again"
             return
         }
         executePickerAction(context, env.action)
@@ -325,6 +335,18 @@ class DriftViewModel(
         addTorrentDraft.value = transform(addTorrentDraft.value)
     }
 
+    fun onAddDraftManualInput(input: String) {
+        addDraftJob?.cancel()
+        addDraftJob = null
+        val myGen = addDraftGen.incrementAndGet()
+        addTorrentDraft.value = addTorrentDraft.value.copy(
+            magnetOrUrlInput = input,
+            fetchingUrl = false,
+            errorText = null,
+            seedKey = "manual:$myGen"
+        )
+    }
+
     fun resetAddTorrentDraft(defaultSaveDir: String = "") {
         addDraftGen.incrementAndGet()
         addDraftJob?.cancel()
@@ -336,17 +358,17 @@ class DriftViewModel(
         seedKey: String,
         initialMagnet: String?,
         initialTorrentBytes: ByteArray?,
-        defaultSaveDir: String
+        @Suppress("UNUSED_PARAMETER") defaultSaveDir: String = ""
     ) {
         val currentDraft = addTorrentDraft.value
-        val needsSeed = currentDraft.seedKey != seedKey ||
-            (currentDraft.inspected == null && currentDraft.errorText == null)
-        if (!needsSeed) return
+        if (currentDraft.seedKey == seedKey) return
         addDraftJob?.cancel()
         val myGen = addDraftGen.incrementAndGet()
+        // Leave saveDir blank when unset so AddTorrentSheet tracks DataStore customSaveDir dynamically.
+        val keepSaveDir = currentDraft.saveDir
         if (initialTorrentBytes != null) {
             addTorrentDraft.value = AddTorrentDraft(
-                saveDir = currentDraft.saveDir.ifBlank { defaultSaveDir },
+                saveDir = keepSaveDir,
                 torrentBytes = initialTorrentBytes,
                 directPlayRam = false,
                 seedKey = seedKey,
@@ -372,7 +394,7 @@ class DriftViewModel(
             }
         } else if (!initialMagnet.isNullOrBlank()) {
             addTorrentDraft.value = AddTorrentDraft(
-                saveDir = currentDraft.saveDir.ifBlank { defaultSaveDir },
+                saveDir = keepSaveDir,
                 magnetOrUrlInput = initialMagnet,
                 seedKey = seedKey,
                 errorText = null
@@ -415,7 +437,13 @@ class DriftViewModel(
         val appCtx = context.applicationContext
         val myGen = if (intoDraftOnly) {
             addDraftJob?.cancel()
-            addDraftGen.incrementAndGet()
+            val gen = addDraftGen.incrementAndGet()
+            addTorrentDraft.value = addTorrentDraft.value.copy(
+                fetchingUrl = false,
+                errorText = null,
+                seedKey = "file:$gen"
+            )
+            gen
         } else 0L
         val job = viewModelScope.launch {
             runCatching {
@@ -436,7 +464,8 @@ class DriftViewModel(
                             inspected = meta,
                             priorities = List(meta.files.size) { FilePriorityModel.NORMAL },
                             fetchingUrl = false,
-                            errorText = null
+                            errorText = null,
+                            seedKey = "file:$myGen"
                         )
                     }.onFailure { err ->
                         addTorrentDraft.value = addTorrentDraft.value.copy(
@@ -445,7 +474,8 @@ class DriftViewModel(
                             inspected = null,
                             priorities = emptyList(),
                             fetchingUrl = false,
-                            errorText = err.message ?: "Invalid .torrent file"
+                            errorText = err.message ?: "Invalid .torrent file",
+                            seedKey = "file:$myGen"
                         )
                     }
                 } else {
@@ -471,7 +501,11 @@ class DriftViewModel(
         if (trimmed.isEmpty()) return
         addDraftJob?.cancel()
         val myGen = addDraftGen.incrementAndGet()
-        addTorrentDraft.value = addTorrentDraft.value.copy(fetchingUrl = true, errorText = null)
+        addTorrentDraft.value = addTorrentDraft.value.copy(
+            fetchingUrl = true,
+            errorText = null,
+            seedKey = "url:$myGen"
+        )
         addDraftJob = viewModelScope.launch {
             try {
                 fetchTorrentFromUrl(trimmed)
@@ -525,7 +559,11 @@ class DriftViewModel(
         if (trimmed.isEmpty()) return
         addDraftJob?.cancel()
         val myGen = addDraftGen.incrementAndGet()
-        addTorrentDraft.value = addTorrentDraft.value.copy(fetchingUrl = true, errorText = null)
+        addTorrentDraft.value = addTorrentDraft.value.copy(
+            fetchingUrl = true,
+            errorText = null,
+            seedKey = "url:$myGen"
+        )
         addDraftJob = viewModelScope.launch {
             try {
                 fetchTorrentFromUrl(trimmed)
@@ -605,7 +643,8 @@ class DriftViewModel(
     val createTorrentDraft = MutableStateFlow(CreateTorrentDraft())
     private var createStagingJob: Job? = null
     private val createStagingGen = java.util.concurrent.atomic.AtomicLong(0L)
-    private var createDisposedDuringHash = false
+    private var createExitedDuringHash = false
+    private var createReplacedStagingDuringHash: String? = null
 
     fun updateCreateTorrentDraft(transform: (CreateTorrentDraft) -> CreateTorrentDraft) {
         createTorrentDraft.value = transform(createTorrentDraft.value)
@@ -632,7 +671,7 @@ class DriftViewModel(
         if (rootPath.isNullOrBlank()) return
         val draft = createTorrentDraft.value
         if (draft.hashingInFlight) {
-            createDisposedDuringHash = true
+            createReplacedStagingDuringHash = rootPath
             return
         }
         deleteStagingIfOwned(rootPath)
@@ -650,7 +689,7 @@ class DriftViewModel(
         val draft = createTorrentDraft.value
         val activeRoot = createTempCacheRootPath.value
         if (draft.hashingInFlight) {
-            createDisposedDuringHash = true
+            createExitedDuringHash = true
         } else {
             deleteStagingIfOwned(activeRoot)
             createTempCacheRootPath.value = null
@@ -671,8 +710,8 @@ class DriftViewModel(
         if (!createTorrentDraft.value.hashingInFlight) {
             createTorrentDraft.value = createTorrentDraft.value.copy(busy = false)
             deleteStagingIfOwned(prevRoot)
-        } else {
-            createDisposedDuringHash = true
+        } else if (!prevRoot.isNullOrBlank()) {
+            createReplacedStagingDuringHash = prevRoot
         }
     }
 
@@ -926,7 +965,8 @@ class DriftViewModel(
         val snapDraft = createTorrentDraft.value
         val activeRootPath = createTempCacheRootPath.value
         val activeCacheRoot = activeRootPath?.let { File(it) }
-        createDisposedDuringHash = false
+        createExitedDuringHash = false
+        createReplacedStagingDuringHash = null
         createTorrentDraft.value = snapDraft.copy(
             busy = true,
             hashingInFlight = true,
@@ -1030,27 +1070,31 @@ class DriftViewModel(
                     )
                 }
             } finally {
-                val exitedDuringHash = createDisposedDuringHash
-                createDisposedDuringHash = false
-                if (exitedDuringHash && activeRootPath != null) {
-                    if (StorageHelper.isCreateTorrentStagingPath(appCtx, activeRootPath)) {
+                val exitedDuringHash = createExitedDuringHash
+                val replacedRoot = createReplacedStagingDuringHash
+                createExitedDuringHash = false
+                createReplacedStagingDuringHash = null
+                val rootsToClean = listOfNotNull(
+                    replacedRoot,
+                    activeRootPath.takeIf { exitedDuringHash }
+                ).distinct()
+                for (root in rootsToClean) {
+                    if (StorageHelper.isCreateTorrentStagingPath(appCtx, root)) {
                         withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
                             try {
-                                runCatching { activeCacheRoot?.deleteRecursively() }
+                                runCatching { File(root).deleteRecursively() }
                             } finally {
-                                StorageHelper.unregisterCreateStagingDir(activeRootPath)
+                                StorageHelper.unregisterCreateStagingDir(root)
                             }
                         }
                     } else {
-                        StorageHelper.unregisterCreateStagingDir(activeRootPath)
-                    }
-                    if (createTempCacheRootPath.value == activeRootPath) {
-                        createTempCacheRootPath.value = null
-                        createSourcePath.value = ""
-                        createSourceLabel.value = ""
+                        StorageHelper.unregisterCreateStagingDir(root)
                     }
                 }
                 if (exitedDuringHash) {
+                    createTempCacheRootPath.value = null
+                    createSourcePath.value = ""
+                    createSourceLabel.value = ""
                     createTorrentDraft.value = CreateTorrentDraft()
                 } else {
                     createTorrentDraft.value = createTorrentDraft.value.copy(busy = false, hashingInFlight = false)

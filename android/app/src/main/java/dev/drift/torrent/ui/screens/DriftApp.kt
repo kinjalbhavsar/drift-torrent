@@ -91,6 +91,15 @@ fun DriftApp(viewModel: DriftViewModel) {
         }
     }
 
+    val pendingUnlockNotice by viewModel.pendingUnlockNotice.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingUnlockNotice) {
+        if (pendingUnlockNotice != null) {
+            viewModel.consumePendingUnlockNotice()?.let { msg ->
+                snackbarHostState.showSnackbar(msg)
+            }
+        }
+    }
+
     LaunchedEffect(incomingAdd) {
         if (incomingAdd != null) {
             viewModel.showAddSheet.value = true

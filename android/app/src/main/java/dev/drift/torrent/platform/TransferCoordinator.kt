@@ -160,8 +160,13 @@ object NotificationChannels {
  */
 object TransferCoordinator {
     const val UIDT_JOB_ID = 4201
+    private val fgsLock = Any()
     @Volatile
     private var fgsStarted = false
+    @Volatile
+    private var fgsForegrounded = false
+    @Volatile
+    private var fgsStopRequested = false
 
     fun hasUserWantedTransfers(snap: dev.drift.torrent.engine.SessionSnapshotUi): Boolean =
         snap.torrents.any {
@@ -200,9 +205,8 @@ object TransferCoordinator {
             }
             if (webUiRunning) {
                 fgsOk = startFgsIfNeeded(context)
-            } else if (fgsStarted) {
-                runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
-                fgsStarted = false
+            } else {
+                stopFgsSafely(context)
             }
         } else {
             fgsOk = startFgsIfNeeded(context)
@@ -211,16 +215,59 @@ object TransferCoordinator {
     }
 
     private fun startFgsIfNeeded(context: Context): Boolean {
-        if (fgsStarted) return true
-        return runCatching {
-            val intent = Intent(context, DriftForegroundService::class.java)
-            context.startForegroundService(intent)
-            fgsStarted = true
-        }.isSuccess
+        synchronized(fgsLock) {
+            if (fgsStarted) {
+                fgsStopRequested = false
+                return true
+            }
+            return runCatching {
+                val intent = Intent(context, DriftForegroundService::class.java)
+                context.startForegroundService(intent)
+                fgsStarted = true
+                fgsForegrounded = false
+                fgsStopRequested = false
+            }.isSuccess
+        }
+    }
+
+    /**
+     * Marks that [DriftForegroundService] has completed `ServiceCompat.startForeground()`.
+     * Returns `true` if a stop was requested while foreground startup was still pending so the
+     * service can safely stop itself now without triggering API 31–33 FGS crash.
+     */
+    fun markFgsForegrounded(): Boolean = synchronized(fgsLock) {
+        fgsStarted = true
+        fgsForegrounded = true
+        val stopPending = fgsStopRequested
+        fgsStopRequested = false
+        stopPending
+    }
+
+    private fun stopFgsSafely(context: Context) {
+        val callStopService = synchronized(fgsLock) {
+            if (!fgsStarted) return
+            if (fgsForegrounded) {
+                fgsStarted = false
+                fgsForegrounded = false
+                fgsStopRequested = false
+                true
+            } else {
+                // Defer stop until onStartCommand() calls startForeground() + markFgsForegrounded().
+                fgsStopRequested = true
+                false
+            }
+        }
+        if (callStopService) {
+            runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
+        }
     }
 
     fun markFgsStopped() {
-        fgsStarted = false
+        synchronized(fgsLock) {
+            fgsStarted = false
+            fgsForegrounded = false
+            fgsStopRequested = false
+        }
     }
 
     fun stopBackgroundIfIdle(context: Context) {
@@ -228,10 +275,7 @@ object TransferCoordinator {
             val js = context.getSystemService(JobScheduler::class.java)
             js?.cancel(UIDT_JOB_ID)
         }
-        if (fgsStarted) {
-            runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
-            fgsStarted = false
-        }
+        stopFgsSafely(context)
     }
 
     private fun hasValidPendingUidt(context: Context, wifiOnly: Boolean): Boolean {

@@ -334,6 +334,9 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private val intentLoadGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private var intentLoadJob: kotlinx.coroutines.Job? = null
+
     private fun consumePendingIntent() {
         val intent = viewModel.takePendingIntent() ?: return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
@@ -341,6 +344,8 @@ class MainActivity : AppCompatActivity() {
         when (action) {
             Intent.ACTION_VIEW -> {
                 val uri: Uri = intent.data ?: return
+                intentLoadJob?.cancel()
+                val myGen = intentLoadGen.incrementAndGet()
                 if (uri.scheme.equals("magnet", ignoreCase = true)) {
                     viewModel.inspectMagnet(uri.toString())
                 } else {
@@ -349,7 +354,7 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
                     // Read .torrent URI off main thread with strict 16 MB cap and interruptible 10s timeout.
-                    lifecycleScope.launch {
+                    intentLoadJob = lifecycleScope.launch {
                         val cancelSignal = android.os.CancellationSignal()
                         val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
                         val streamRef = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
@@ -404,6 +409,7 @@ class MainActivity : AppCompatActivity() {
                                 runCatching { streamRef.getAndSet(null)?.close() }
                             }
                         }
+                        if (intentLoadGen.get() != myGen) return@launch
                         if (bytes != null && bytes.isNotEmpty()) {
                             viewModel.inspectTorrentBytes(bytes)
                         } else {
@@ -413,6 +419,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             Intent.ACTION_SEND -> {
+                intentLoadJob?.cancel()
+                intentLoadGen.incrementAndGet()
                 val txt = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
                 val match = Regex("""magnet:\?[^\s]+""", RegexOption.IGNORE_CASE).find(txt)?.value
                 if (match != null) {
