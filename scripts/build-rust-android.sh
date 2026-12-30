@@ -49,19 +49,26 @@ elif [[ ! -f "${HOST_LIB}" ]]; then
 fi
 
 echo "Generating Kotlin bindings via uniffi-bindgen..."
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
 (
   cd "${RUST_DIR}"
   cargo run --manifest-path "${RUST_DIR}/Cargo.toml" -p drift-ffi --bin uniffi-bindgen -- \
     generate "${HOST_LIB}" \
     --language kotlin \
     --config "${RUST_DIR}/drift-ffi/uniffi.toml" \
-    --out-dir "${KOTLIN_OUT}"
+    --out-dir "${STAGE_DIR}"
 )
 
 # UniFFI 0.33 emits `val \`message\`` on Exception subclass when Rust error variant field is named `message`.
-KT_FILE="${KOTLIN_OUT}/uniffi/drift_core/drift_core.kt"
-if [[ -f "${KT_FILE}" ]]; then
-  python3 - "${KT_FILE}" <<'PY'
+STAGE_KT="${STAGE_DIR}/uniffi/drift_core/drift_core.kt"
+KT_DIR="${KOTLIN_OUT}/uniffi/drift_core"
+KT_FILE="${KT_DIR}/drift_core.kt"
+if [[ ! -s "${STAGE_KT}" ]]; then
+  echo "ERROR: Expected non-empty staged UniFFI bindings at ${STAGE_KT}"
+  exit 1
+fi
+python3 - "${STAGE_KT}" <<'PY'
 import re, sys
 p = sys.argv[1]
 s = open(p, "r").read()
@@ -77,7 +84,8 @@ s = re.sub(
 )
 open(p, "w").write(s)
 PY
-fi
+mkdir -p "${KT_DIR}"
+mv -f "${STAGE_KT}" "${KT_FILE}"
 
 echo "Verifying generated outputs:"
 if [[ "${BINDINGS_ONLY}" == "false" ]]; then
@@ -87,4 +95,4 @@ if [[ ! -s "${KT_FILE}" ]]; then
   echo "ERROR: Expected non-empty UniFFI bindings at ${KT_FILE}"
   exit 1
 fi
-find "${KOTLIN_OUT}/uniffi/drift_core" -maxdepth 2 -name "*.kt"
+find "${KT_DIR}" -maxdepth 2 -name "*.kt"
