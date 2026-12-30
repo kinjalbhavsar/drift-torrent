@@ -63,6 +63,49 @@ pub fn matches_rss_filter(title: &str, include_regex: &str, exclude_regex: &str)
     true
 }
 
+/// Evaluates include/exclude regexes against a batch of feed titles, compiling each pattern once.
+/// Fails closed (all `false`) if either non-blank pattern fails validation/compilation.
+pub fn filter_rss_titles(titles: &[String], include_regex: &str, exclude_regex: &str) -> Vec<bool> {
+    if titles.is_empty() {
+        return Vec::new();
+    }
+    let inc = include_regex.trim();
+    let inc_re = if !inc.is_empty() {
+        match compile_rss_regex(inc) {
+            Ok(r) => Some(r),
+            Err(_) => return vec![false; titles.len()],
+        }
+    } else {
+        None
+    };
+    let exc = exclude_regex.trim();
+    let exc_re = if !exc.is_empty() {
+        match compile_rss_regex(exc) {
+            Ok(r) => Some(r),
+            Err(_) => return vec![false; titles.len()],
+        }
+    } else {
+        None
+    };
+    titles
+        .iter()
+        .map(|title| {
+            let bounded = if title.len() > MAX_RSS_TITLE_LEN {
+                let mut end = MAX_RSS_TITLE_LEN;
+                while end > 0 && !title.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &title[..end]
+            } else {
+                title.as_str()
+            };
+            let inc_ok = inc_re.as_ref().map(|r| r.is_match(bounded)).unwrap_or(true);
+            let exc_hit = exc_re.as_ref().map(|r| r.is_match(bounded)).unwrap_or(false);
+            inc_ok && !exc_hit
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

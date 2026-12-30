@@ -194,6 +194,7 @@ struct HalfOpenSlot {
     our_init_seq: u16,
     send_id: u16,
     created_at: Instant,
+    bad_probes: u8,
 }
 
 /// Shared UDP µTP endpoint demultiplexing connections by `(remote_addr, recv_conn_id)`.
@@ -343,6 +344,7 @@ impl UtpEndpoint {
                                             our_init_seq,
                                             send_id,
                                             created_at: now,
+                                            bad_probes: 0,
                                         },
                                     );
                                     true
@@ -370,7 +372,7 @@ impl UtpEndpoint {
                                 let now = Instant::now();
                                 let mut ho = half_open.lock();
                                 ho.retain(|_, s| now.duration_since(s.created_at) < HALF_OPEN_TTL);
-                                if let Some(slot) = ho.get(&(src, pkt.connection_id)) {
+                                if let Some(slot) = ho.get_mut(&(src, pkt.connection_id)) {
                                     let ack_ok = pkt.ack_nr == slot.our_init_seq
                                         || pkt.ack_nr == slot.our_init_seq.wrapping_sub(1);
                                     let valid_followup = match pkt.packet_type {
@@ -383,6 +385,10 @@ impl UtpEndpoint {
                                     if valid_followup {
                                         ho.remove(&(src, pkt.connection_id))
                                     } else {
+                                        slot.bad_probes = slot.bad_probes.saturating_add(1);
+                                        if slot.bad_probes >= 2 {
+                                            ho.remove(&(src, pkt.connection_id));
+                                        }
                                         None
                                     }
                                 } else {
@@ -474,6 +480,24 @@ impl UtpEndpoint {
             );
         }
 
+        struct ConnectSlotGuard<'a> {
+            conns: &'a Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>>,
+            key: (SocketAddr, u16),
+            armed: bool,
+        }
+        impl Drop for ConnectSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.conns.lock().remove(&self.key);
+                }
+            }
+        }
+        let mut slot_guard = ConnectSlotGuard {
+            conns: &self.conns,
+            key: (addr, recv_id),
+            armed: true,
+        };
+
         let syn = UtpPacket {
             packet_type: ST_SYN,
             version: UTP_VERSION,
@@ -494,13 +518,9 @@ impl UtpEndpoint {
             if self.gate.check_ip(addr.ip()).is_err()
                 || self.gate.proxy_config().blocks_direct_peers()
             {
-                self.conns.lock().remove(&(addr, recv_id));
                 return Err(DriftError::Network("uTP connect blocked".into()));
             }
-            if let Err(e) = self.socket.send_to(&encoded, addr).await {
-                self.conns.lock().remove(&(addr, recv_id));
-                return Err(e.into());
-            }
+            self.socket.send_to(&encoded, addr).await?;
             let wait = if attempt == 2 {
                 deadline.saturating_duration_since(tokio::time::Instant::now())
             } else {
@@ -515,20 +535,18 @@ impl UtpEndpoint {
                     break;
                 }
                 Ok(Some(_)) => {
-                    self.conns.lock().remove(&(addr, recv_id));
                     return Err(DriftError::Network("uTP SYN rejected".into()));
                 }
                 Ok(None) => {
-                    self.conns.lock().remove(&(addr, recv_id));
                     return Err(DriftError::Network("uTP endpoint closed".into()));
                 }
                 Err(_) => continue,
             }
         }
         let Some(ack) = ack_opt else {
-            self.conns.lock().remove(&(addr, recv_id));
             return Err(DriftError::Network("uTP connect timed out".into()));
         };
+        slot_guard.armed = false;
         Ok(UtpConnection::new(
             self.clone(),
             addr,
@@ -553,6 +571,7 @@ pub struct UtpConnection {
     pub remote_addr: SocketAddr,
     recv_id: u16,
     send_id: u16,
+    queued_delivery_bytes: Arc<std::sync::atomic::AtomicUsize>,
     state: Mutex<ConnState>,
     rx: tokio::sync::Mutex<mpsc::Receiver<UtpPacket>>,
 }
@@ -593,6 +612,7 @@ impl UtpConnection {
             remote_addr,
             recv_id,
             send_id,
+            queued_delivery_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             state: Mutex::new(ConnState {
                 next_seq: our_next_seq,
                 last_ack_sent: peer_init_seq,
@@ -608,6 +628,13 @@ impl UtpConnection {
             }),
             rx: tokio::sync::Mutex::new(rx),
         }
+    }
+
+    fn advertised_wnd_size(&self) -> u32 {
+        let queued = self
+            .queued_delivery_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        RECV_WINDOW_BYTES.saturating_sub(queued.min(RECV_WINDOW_BYTES as usize) as u32)
     }
 
     fn check_egress_allowed(&self) -> Result<()> {
@@ -636,7 +663,7 @@ impl UtpConnection {
             connection_id: self.send_id,
             timestamp_us: now,
             timestamp_diff_us: diff,
-            wnd_size: RECV_WINDOW_BYTES,
+            wnd_size: self.advertised_wnd_size(),
             seq_nr: seq,
             ack_nr: ack,
             payload: Vec::new(),
@@ -937,16 +964,21 @@ impl UtpConnection {
     /// compatible with `PeerStream::plain_io` and MSE/PE encryption.
     pub fn into_stream(self) -> UtpStream {
         let (app_io, bridge_io) = tokio::io::duplex(64 * 1024);
+        let queued = self.queued_delivery_bytes.clone();
+        let queued_w = queued.clone();
         let conn = Arc::new(self);
         let conn_r = conn.clone();
         let conn_w = conn;
         let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
-        let (deliver_tx, mut deliver_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (deliver_tx, mut deliver_rx) = mpsc::channel::<Vec<u8>>(64);
         // Separate writer task drains into app duplex without blocking uTP ACKs/retransmits.
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             while let Some(data) = deliver_rx.recv().await {
-                if bridge_w.write_all(&data).await.is_err() {
+                let len = data.len();
+                let res = bridge_w.write_all(&data).await;
+                queued_w.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                if res.is_err() {
                     break;
                 }
             }
@@ -954,16 +986,43 @@ impl UtpConnection {
         });
         tokio::spawn(async move {
             let mut idle_since = Instant::now();
+            let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+            let mut pending_bytes = 0usize;
             loop {
                 if deliver_tx.is_closed() {
                     break;
                 }
-                match conn_r.recv_bytes(Duration::from_secs(5)).await {
+                if let Some(front) = pending.front() {
+                    match deliver_tx.try_reserve() {
+                        Ok(permit) => {
+                            let item = pending.pop_front().unwrap();
+                            pending_bytes = pending_bytes.saturating_sub(item.len());
+                            permit.send(item);
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Keep draining uTP socket for ACKs/RTOs while waiting for space.
+                            let _ = front;
+                        }
+                    }
+                }
+                let allow_recv = pending_bytes < RECV_WINDOW_BYTES as usize;
+                let recv_fut = async {
+                    if allow_recv {
+                        conn_r.recv_bytes(Duration::from_millis(50)).await
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(Vec::new())
+                    }
+                };
+                match recv_fut.await {
                     Ok(data) if !data.is_empty() => {
                         idle_since = Instant::now();
-                        if deliver_tx.send(data).await.is_err() {
-                            break;
-                        }
+                        let len = data.len();
+                        queued.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                        pending_bytes = pending_bytes.saturating_add(len);
+                        pending.push_back(data);
                     }
                     Ok(_) => continue,
                     Err(e) => {
@@ -978,6 +1037,9 @@ impl UtpConnection {
                         break;
                     }
                 }
+            }
+            if pending_bytes > 0 {
+                queued.fetch_sub(pending_bytes, std::sync::atomic::Ordering::Relaxed);
             }
         });
         tokio::spawn(async move {
@@ -1162,9 +1224,24 @@ mod tests {
             payload: b"spoofed".to_vec(),
         };
         raw.send_to(&bad_data.encode(), srv_addr).await.unwrap();
-
-        let res = tokio::time::timeout(Duration::from_millis(200), accept_rx.recv()).await;
+        let res = tokio::time::timeout(Duration::from_millis(150), accept_rx.recv()).await;
         assert!(res.is_err(), "ST_DATA with wrong ack_nr must not promote");
+        assert_eq!(server.half_open.lock().len(), 1);
+
+        // Second invalid probe must evict the HalfOpenSlot completely.
+        raw.send_to(&bad_data.encode(), srv_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(server.half_open.lock().is_empty(), "2nd bad probe must evict half-open slot");
+
+        // Cancelling connect() must immediately release its conns slot via ConnectSlotGuard.
+        let gate = NetworkGate::new();
+        let client = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate)
+            .await
+            .unwrap();
+        let drop_fut = client.connect(srv_addr, Duration::from_secs(10));
+        let _ = tokio::time::timeout(Duration::from_millis(50), drop_fut).await;
+        assert!(client.conns.lock().is_empty(), "cancelled connect() must not leak conns slot");
+        client.stop();
         server.stop();
     }
 }

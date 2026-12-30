@@ -267,6 +267,8 @@ pub struct SessionSnapshot {
     pub dht_nodes: u32,
     pub vpn_blocked: bool,
     pub ip_filter_rules: u32,
+    pub blocklist_failed: bool,
+    pub blocklist_error: Option<String>,
     pub streaming_port: u16,
     pub torrents: Vec<TorrentSummary>,
 }
@@ -350,31 +352,12 @@ struct MetadataAssembly {
     requested_pieces: HashSet<u32>,
     torrent_bytes: Arc<AtomicUsize>,
     reserved_bytes: usize,
+    last_activity: Instant,
 }
 
 impl MetadataAssembly {
     fn try_new(total_size: usize, torrent_bytes: Arc<AtomicUsize>) -> Option<Self> {
         if total_size == 0 || total_size > MAX_META_ASSEMBLY_TORRENT_BYTES {
-            return None;
-        }
-        let try_reserve = |counter: &AtomicUsize, cap: usize| -> bool {
-            let mut cur = counter.load(Ordering::Acquire);
-            loop {
-                let Some(next) = cur.checked_add(total_size).filter(|&n| n <= cap) else {
-                    return false;
-                };
-                match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
-        if !try_reserve(&torrent_bytes, MAX_META_ASSEMBLY_TORRENT_BYTES) {
-            return None;
-        }
-        if !try_reserve(&GLOBAL_META_ASSEMBLY_BYTES, MAX_META_ASSEMBLY_GLOBAL_BYTES) {
-            torrent_bytes.fetch_sub(total_size, Ordering::Release);
             return None;
         }
         let piece_count = total_size.div_ceil(METADATA_PIECE_SIZE);
@@ -384,13 +367,39 @@ impl MetadataAssembly {
             received: vec![None; piece_count],
             requested_pieces: HashSet::new(),
             torrent_bytes,
-            reserved_bytes: total_size,
+            reserved_bytes: 0,
+            last_activity: Instant::now(),
         })
+    }
+
+    fn expected_piece_len(&self, piece: usize) -> Option<usize> {
+        if piece >= self.piece_count {
+            return None;
+        }
+        if piece + 1 < self.piece_count {
+            Some(METADATA_PIECE_SIZE)
+        } else {
+            let rem = self.total_size % METADATA_PIECE_SIZE;
+            Some(if rem == 0 { METADATA_PIECE_SIZE } else { rem })
+        }
+    }
+
+    fn is_expected_piece(&self, piece: usize, total_size: usize, data_len: usize) -> bool {
+        if total_size != self.total_size || data_len > METADATA_PIECE_SIZE {
+            return false;
+        }
+        let Some(expected_len) = self.expected_piece_len(piece) else {
+            return false;
+        };
+        data_len == expected_len
+            && self.requested_pieces.contains(&(piece as u32))
+            && self.received[piece].is_none()
     }
 
     fn mark_requested(&mut self, piece: u32) {
         if (piece as usize) < self.piece_count {
             self.requested_pieces.insert(piece);
+            self.last_activity = Instant::now();
         }
     }
 
@@ -401,26 +410,41 @@ impl MetadataAssembly {
             .map(|i| i as u32)
     }
 
-    fn insert(&mut self, piece: usize, data: Vec<u8>) -> Option<Vec<u8>> {
-        if piece >= self.piece_count {
-            return None;
-        }
-        if !self.requested_pieces.remove(&(piece as u32)) {
-            return None;
-        }
-        let expected_len = if piece + 1 < self.piece_count {
-            METADATA_PIECE_SIZE
-        } else {
-            let rem = self.total_size % METADATA_PIECE_SIZE;
-            if rem == 0 {
-                METADATA_PIECE_SIZE
-            } else {
-                rem
+    fn reserve_bytes(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(add).filter(|&n| n <= cap) else {
+                return false;
+            };
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
             }
-        };
-        if data.len() != expected_len {
-            return None;
         }
+    }
+
+    /// Insert a validated piece, reserving memory incrementally against torrent and global caps.
+    /// Returns `Err(())` if either memory cap is exhausted.
+    fn insert(&mut self, piece: usize, data: Vec<u8>) -> std::result::Result<Option<Vec<u8>>, ()> {
+        let Some(expected_len) = self.expected_piece_len(piece) else {
+            return Ok(None);
+        };
+        if !self.requested_pieces.remove(&(piece as u32)) {
+            return Ok(None);
+        }
+        if data.len() != expected_len || self.received[piece].is_some() {
+            return Ok(None);
+        }
+        let add = data.len();
+        if !Self::reserve_bytes(&self.torrent_bytes, add, MAX_META_ASSEMBLY_TORRENT_BYTES) {
+            return Err(());
+        }
+        if !Self::reserve_bytes(&GLOBAL_META_ASSEMBLY_BYTES, add, MAX_META_ASSEMBLY_GLOBAL_BYTES) {
+            self.torrent_bytes.fetch_sub(add, Ordering::Release);
+            return Err(());
+        }
+        self.reserved_bytes += add;
+        self.last_activity = Instant::now();
         self.received[piece] = Some(data);
         if self.received.iter().all(|s| s.is_some()) {
             let mut full = Vec::with_capacity(self.total_size);
@@ -428,10 +452,10 @@ impl MetadataAssembly {
                 full.extend_from_slice(chunk);
             }
             if full.len() == self.total_size {
-                return Some(full);
+                return Ok(Some(full));
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -479,7 +503,8 @@ struct TorrentEntry {
     known_peers: Mutex<HashSet<SocketAddr>>,
     tracker_peers: Mutex<HashSet<SocketAddr>>,
     pex_peers: Mutex<VecDeque<SocketAddr>>,
-    dialing_peers: Mutex<HashSet<SocketAddr>>,
+    dialing_peers: Mutex<HashMap<SocketAddr, u64>>,
+    next_dial_id: AtomicU64,
     peer_backoff: Mutex<HashMap<SocketAddr, (u32, Instant)>>,
     bad_strikes: Mutex<HashMap<IpAddr, u8>>,
     banned_ips: Mutex<HashSet<IpAddr>>,
@@ -510,6 +535,10 @@ struct TorrentEntry {
 }
 
 impl TorrentEntry {
+    fn set_stopped(&self, stopped: bool) {
+        self.stop_tx.send_replace(stopped);
+    }
+
     fn is_private(&self) -> bool {
         self.meta.read().as_ref().map(|m| m.is_private).unwrap_or(false)
     }
@@ -1431,8 +1460,10 @@ impl Session {
                 s.start_lsd().await;
             });
         }
-        if !enable_upnp || lan_blocked {
+        if lan_blocked {
             self.unmap_port_before_block();
+        } else if !enable_upnp {
+            self.unmap_port_async();
         } else {
             self.try_map_port_async();
         }
@@ -1556,14 +1587,7 @@ impl Session {
             *self.port_mapping.lock() = None;
             let list: Vec<Arc<TorrentEntry>> = self.torrents.read().values().cloned().collect();
             for t in list {
-                t.stop_tx.send_if_modified(|v| {
-                    if *v {
-                        false
-                    } else {
-                        *v = true;
-                        true
-                    }
-                });
+                t.set_stopped(true);
                 disconnect_all_peers(&t);
                 t.dl_speed_bps.store(0, Ordering::Relaxed);
                 t.ul_speed_bps.store(0, Ordering::Relaxed);
@@ -1580,14 +1604,7 @@ impl Session {
                         && !t.removed.load(Ordering::Relaxed)
                         && !t.moving.load(Ordering::Acquire)
                     {
-                        t.stop_tx.send_if_modified(|v| {
-                            if *v {
-                                *v = false;
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                        t.set_stopped(false);
                     }
                 }
             }
@@ -1625,7 +1642,7 @@ impl Session {
         let list: Vec<Arc<TorrentEntry>> = self.torrents.read().values().cloned().collect();
         if paused {
             for t in list {
-                let _ = t.stop_tx.send(true);
+                t.set_stopped(true);
                 disconnect_all_peers(&t);
                 t.dl_speed_bps.store(0, Ordering::Relaxed);
                 t.ul_speed_bps.store(0, Ordering::Relaxed);
@@ -1633,8 +1650,11 @@ impl Session {
             self.log("INFO", "power", "Transfers suspended by network/battery constraint");
         } else if !self.gate.is_vpn_blocked() {
             for t in list {
-                if !t.paused.load(Ordering::Relaxed) && !t.removed.load(Ordering::Relaxed) {
-                    let _ = t.stop_tx.send(false);
+                if !t.paused.load(Ordering::Relaxed)
+                    && !t.removed.load(Ordering::Relaxed)
+                    && !t.moving.load(Ordering::Acquire)
+                {
+                    t.set_stopped(false);
                 }
             }
             self.log("INFO", "power", "Constraints cleared — transfers resumed");
@@ -1769,7 +1789,8 @@ impl Session {
             known_peers: Mutex::new(HashSet::new()),
             tracker_peers: Mutex::new(HashSet::new()),
             pex_peers: Mutex::new(VecDeque::new()),
-            dialing_peers: Mutex::new(HashSet::new()),
+            dialing_peers: Mutex::new(HashMap::new()),
+            next_dial_id: AtomicU64::new(0),
             peer_backoff: Mutex::new(HashMap::new()),
             bad_strikes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashSet::new()),
@@ -1895,7 +1916,8 @@ impl Session {
             known_peers: Mutex::new(init_peers.clone()),
             tracker_peers: Mutex::new(init_peers),
             pex_peers: Mutex::new(VecDeque::new()),
-            dialing_peers: Mutex::new(HashSet::new()),
+            dialing_peers: Mutex::new(HashMap::new()),
+            next_dial_id: AtomicU64::new(0),
             peer_backoff: Mutex::new(HashMap::new()),
             bad_strikes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashSet::new()),
@@ -1942,14 +1964,7 @@ impl Session {
     pub async fn pause(self: &Arc<Self>, info_hash_hex: &str) -> Result<()> {
         let entry = self.find_entry(info_hash_hex)?;
         entry.paused.store(true, Ordering::SeqCst);
-        entry.stop_tx.send_if_modified(|v| {
-            if *v {
-                false
-            } else {
-                *v = true;
-                true
-            }
-        });
+        entry.set_stopped(true);
         disconnect_all_peers(&entry);
         entry.dl_speed_bps.store(0, Ordering::Relaxed);
         entry.ul_speed_bps.store(0, Ordering::Relaxed);
@@ -1972,14 +1987,7 @@ impl Session {
         *entry.error_message.lock() = None;
         entry.paused.store(false, Ordering::SeqCst);
         if !self.gate.is_vpn_blocked() && !self.constraint_paused.load(Ordering::Relaxed) {
-            entry.stop_tx.send_if_modified(|v| {
-                if *v {
-                    *v = false;
-                    true
-                } else {
-                    false
-                }
-            });
+            entry.set_stopped(false);
         }
         for tr in entry.trackers.lock().iter_mut() {
             tr.next_announce = None;
@@ -1992,14 +2000,7 @@ impl Session {
         let entries: Vec<Arc<TorrentEntry>> = self.torrents.read().values().cloned().collect();
         for e in entries {
             e.paused.store(true, Ordering::SeqCst);
-            e.stop_tx.send_if_modified(|v| {
-                if *v {
-                    false
-                } else {
-                    *v = true;
-                    true
-                }
-            });
+            e.set_stopped(true);
             disconnect_all_peers(&e);
             self.save_resume(&e);
             let s = self.clone();
@@ -2020,14 +2021,7 @@ impl Session {
             *e.error_message.lock() = None;
             e.paused.store(false, Ordering::SeqCst);
             if allow {
-                e.stop_tx.send_if_modified(|v| {
-                    if *v {
-                        *v = false;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                e.set_stopped(false);
             }
             for tr in e.trackers.lock().iter_mut() {
                 tr.next_announce = None;
@@ -2044,7 +2038,7 @@ impl Session {
             .remove(&ih)
             .ok_or_else(|| DriftError::NotFound(info_hash_hex.into()))?;
         entry.removed.store(true, Ordering::SeqCst);
-        let _ = entry.stop_tx.send(true);
+        entry.set_stopped(true);
         disconnect_all_peers(&entry);
         self.streaming.unregister(&ih);
         if delete_files {
@@ -2105,7 +2099,7 @@ impl Session {
             }
         }
         let _moving_guard = MovingGuard(entry.clone());
-        let _ = entry.stop_tx.send(true);
+        entry.set_stopped(true);
         disconnect_all_peers(&entry);
 
         let target = PathBuf::from(&new_save_dir);
@@ -2125,7 +2119,7 @@ impl Session {
             && !self.constraint_paused.load(Ordering::Relaxed)
             && entry.error_message.lock().is_none()
         {
-            let _ = entry.stop_tx.send(false);
+            entry.set_stopped(false);
         }
         res
     }
@@ -2182,7 +2176,9 @@ impl Session {
         let storage_opt = entry.storage.read().clone();
         if let Some(storage) = storage_opt {
             let p_c = priorities.clone();
-            let _ = tokio::task::spawn_blocking(move || storage.update_priorities(&p_c)).await;
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || storage.update_priorities(&p_c)).await {
+                self.log("WARN", "storage", &format!("Failed to materialize unskipped files: {e}"));
+            }
         }
         if let Some(ref mut p) = *entry.picker.lock() {
             p.recompute_priorities(&priorities);
@@ -2212,6 +2208,12 @@ impl Session {
         if trimmed.is_empty() {
             return Err(DriftError::InvalidArgument("empty tracker URL".into()));
         }
+        let already_complete = entry
+            .picker
+            .lock()
+            .as_ref()
+            .map(|p| p.is_selected_complete())
+            .unwrap_or(false);
         {
             let mut trackers = entry.trackers.lock();
             if !trackers.iter().any(|t| t.info.url == trimmed) {
@@ -2228,7 +2230,7 @@ impl Session {
                     next_announce: None,
                     next_completed_attempt: None,
                     announced_started: false,
-                    announced_completed: false,
+                    announced_completed: already_complete,
                 });
             }
         }
@@ -2255,7 +2257,7 @@ impl Session {
         if entry.checking.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let _ = entry.stop_tx.send(true);
+        entry.set_stopped(true);
         disconnect_all_peers(&entry);
         let s = self.clone();
         let e = entry.clone();
@@ -2278,7 +2280,7 @@ impl Session {
                 && !s.gate.is_vpn_blocked()
                 && !s.constraint_paused.load(Ordering::Relaxed)
             {
-                let _ = e.stop_tx.send(false);
+                e.set_stopped(false);
             }
             s.save_resume(&e);
             s.log("INFO", "recheck", &format!("Finished hash check for '{}'", e.display_name.read()));
@@ -2368,6 +2370,8 @@ impl Session {
                 .unwrap_or(0),
             vpn_blocked,
             ip_filter_rules: self.gate.ip_filter_rule_count() as u32,
+            blocklist_failed: self.blocklist_failed.load(Ordering::Acquire),
+            blocklist_error: self.blocklist_error.lock().clone(),
             streaming_port: self.streaming.port,
             torrents,
         }
@@ -2526,7 +2530,7 @@ impl Session {
         }
         let entries: Vec<Arc<TorrentEntry>> = self.torrents.read().values().cloned().collect();
         for e in entries {
-            let _ = e.stop_tx.send(true);
+            e.set_stopped(true);
             disconnect_all_peers(&e);
             self.save_resume_sync(&e);
         }
@@ -2557,7 +2561,7 @@ impl Session {
         let st_unskip = storage.clone();
         let state_dir = self.config.read().state_dir.clone();
         self.streaming.register(Arc::new(StreamTarget {
-            meta: meta.clone(),
+            meta: Arc::new(meta.clone()),
             storage,
             has_piece_fn: Arc::new(move |idx| {
                 st_have.has_piece_present(idx)
@@ -2601,7 +2605,9 @@ impl Session {
                     let e_bg = e_unskip.clone();
                     let dir_bg = state_dir.join("resume");
                     let work = move || {
-                        st_bg.update_priorities(&upd_bg);
+                        if let Err(e) = st_bg.update_priorities(&upd_bg) {
+                            log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
+                        }
                         if !e_bg.ephemeral_ram {
                             let seq = e_bg.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             if let Ok(json) = serde_json::to_vec(&e_bg.to_resume_record()) {
@@ -2668,6 +2674,7 @@ impl Session {
                 f.write_all(&bytes)?;
                 f.sync_all()?;
                 drop(f);
+                let _rw = e.resume_write_lock.lock();
                 if e.removed.load(Ordering::SeqCst) {
                     let _ = fs::remove_file(&tmp);
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "removed"));
@@ -2903,7 +2910,8 @@ impl Session {
                 known_peers: Mutex::new(HashSet::new()),
                 tracker_peers: Mutex::new(HashSet::new()),
                 pex_peers: Mutex::new(VecDeque::new()),
-                dialing_peers: Mutex::new(HashSet::new()),
+                dialing_peers: Mutex::new(HashMap::new()),
+            next_dial_id: AtomicU64::new(0),
                 peer_backoff: Mutex::new(HashMap::new()),
                 bad_strikes: Mutex::new(HashMap::new()),
                 banned_ips: Mutex::new(HashSet::new()),
@@ -2959,6 +2967,9 @@ impl Session {
         for entry in &entries {
             let dl_tick = entry.dl_bytes_tick.swap(0, Ordering::Relaxed);
             let ul_tick = entry.ul_bytes_tick.swap(0, Ordering::Relaxed);
+            if ul_tick > 0 {
+                entry.mark_resume_dirty();
+            }
             entry.dl_speed_bps.store(dl_tick, Ordering::Relaxed);
             entry.ul_speed_bps.store(ul_tick, Ordering::Relaxed);
             push_history(&mut entry.dl_history.lock(), dl_tick);
@@ -3014,7 +3025,7 @@ impl Session {
             let was_queued = entry.queued.swap(now_queued, Ordering::Relaxed);
             if now_queued {
                 if !was_queued {
-                    let _ = entry.stop_tx.send(true);
+                    entry.set_stopped(true);
                     disconnect_all_peers(entry);
                     entry.dl_speed_bps.store(0, Ordering::Relaxed);
                     entry.ul_speed_bps.store(0, Ordering::Relaxed);
@@ -3026,11 +3037,14 @@ impl Session {
                 && !vpn_blocked
                 && !cp
             {
-                let _ = entry.stop_tx.send(false);
+                entry.set_stopped(false);
             }
 
             if seed_active {
                 let seed_secs = entry.seed_time_secs.fetch_add(1, Ordering::Relaxed) + 1;
+                if seed_secs == 1 || seed_secs.is_multiple_of(30) {
+                    entry.mark_resume_dirty();
+                }
                 let limits = entry.share_limits.lock().clone();
                 let dl_total = entry.dl_bytes_total.load(Ordering::Relaxed);
                 let completed_bytes = entry
@@ -3052,7 +3066,7 @@ impl Session {
                 if ratio_hit || time_hit {
                     entry.paused.store(true, Ordering::SeqCst);
                     entry.queued.store(false, Ordering::Relaxed);
-                    let _ = entry.stop_tx.send(true);
+                    entry.set_stopped(true);
                     disconnect_all_peers(entry);
                     self.save_resume(entry);
                     self.log(
@@ -3282,9 +3296,9 @@ impl Session {
                     }
                     (guard.keys().copied().collect(), counts)
                 };
-                let candidates: Vec<SocketAddr> = {
+                let candidates: Vec<(SocketAddr, u64)> = {
                     let mut dialing = entry.dialing_peers.lock();
-                    for a in dialing.iter() {
+                    for a in dialing.keys() {
                         *ip_counts.entry(a.ip()).or_insert(0) += 1;
                     }
                     let mut list = Vec::new();
@@ -3298,34 +3312,35 @@ impl Session {
                             continue;
                         }
                         if !active_addrs.contains(&addr)
-                            && !dialing.contains(&addr)
+                            && !dialing.contains_key(&addr)
                             && !self.gate.is_ip_blocked(ip)
                             && !entry.is_banned(ip)
                             && !entry.is_backed_off(&addr)
                         {
-                            dialing.insert(addr);
+                            let dial_id = entry.next_dial_id.fetch_add(1, Ordering::Relaxed) + 1;
+                            dialing.insert(addr, dial_id);
                             *ip_counts.entry(ip).or_insert(0) += 1;
-                            list.push(addr);
+                            list.push((addr, dial_id));
                         }
                     }
                     list
                 };
-                for addr in candidates {
+                for (addr, dial_id) in candidates {
                     let s = self.clone();
                     let e = entry.clone();
                     tokio::spawn(async move {
                         if s.dial_peer(e.clone(), addr).await.is_err() {
                             e.record_dial_failure(addr);
                         }
-                        e.dialing_peers.lock().remove(&addr);
+                        let mut d = e.dialing_peers.lock();
+                        if d.get(&addr).copied() == Some(dial_id) {
+                            d.remove(&addr);
+                        }
                     });
                 }
             }
 
-            if ticks.is_multiple_of(30)
-                && (entry.resume_dirty.swap(false, Ordering::AcqRel)
-                    || entry.ul_bytes_tick.load(Ordering::Relaxed) > 0)
-            {
+            if ticks.is_multiple_of(30) && entry.resume_dirty.swap(false, Ordering::AcqRel) {
                 self.save_resume(entry);
             }
         }
@@ -3781,6 +3796,20 @@ impl Session {
             return Ok(());
         }
 
+        if entry.is_private() {
+            let allowed = {
+                let tr = entry.tracker_peers.lock();
+                if incoming {
+                    tr.iter().any(|a| a.ip() == addr.ip())
+                } else {
+                    tr.contains(&addr)
+                }
+            };
+            if !allowed {
+                return Ok(());
+            }
+        }
+
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCmd>();
         let initial_client = parse_client_name(&remote_hs.peer_id, None);
         let encrypted = stream.encrypted;
@@ -3824,7 +3853,9 @@ impl Session {
             );
         }
         // Active outbound peer no longer consumes a dialing slot (avoids double-counting cap).
-        entry.dialing_peers.lock().remove(&addr);
+        if !incoming {
+            entry.dialing_peers.lock().remove(&addr);
+        }
 
         let mut reader = FramedPeerReader::new();
         let mut peer_bits: Vec<bool> = Vec::new();
@@ -3835,6 +3866,8 @@ impl Session {
         let mut am_choking = true;
         let mut am_interested = false;
         let mut peer_ext_meta: Option<u8> = None;
+        let mut peer_meta_size: Option<usize> = None;
+        let mut meta_stalled = false;
         let mut peer_ext_pex: Option<u8> = None;
         let mut saw_ext_handshake = false;
         let mut local_meta_assembly: Option<MetadataAssembly> = None;
@@ -3858,6 +3891,42 @@ impl Session {
             }
 
             let meta_piece_count = entry.meta.read().as_ref().map(|m| m.piece_count());
+            if meta_piece_count.is_some() {
+                if local_meta_assembly.is_some() {
+                    local_meta_assembly = None;
+                }
+            } else {
+                if local_meta_assembly
+                    .as_ref()
+                    .is_some_and(|a| a.last_activity.elapsed() >= Duration::from_secs(15))
+                {
+                    local_meta_assembly = None;
+                    meta_stalled = true;
+                }
+                if local_meta_assembly.is_none() && !meta_stalled {
+                    if let (Some(mid), Some(sz)) = (peer_ext_meta, peer_meta_size) {
+                        local_meta_assembly =
+                            MetadataAssembly::try_new(sz, entry.meta_assembly_bytes.clone());
+                        let req_piece = local_meta_assembly.as_mut().and_then(|a| {
+                            let p = a.next_missing()?;
+                            a.mark_requested(p);
+                            Some(p)
+                        });
+                        if let Some(p) = req_piece {
+                            if !write_msg_cancellable(
+                                &mut stream,
+                                &encode_metadata_msg(mid, MetadataMessage::Request(p)),
+                                true,
+                                &mut stop_rx,
+                            )
+                            .await?
+                            {
+                                break Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(count) = meta_piece_count {
                 if (peer_bits.len() != count && (peer_had_all || pending_bitfield.is_some()))
                     || !pending_haves.is_empty()
@@ -3896,8 +3965,9 @@ impl Session {
                     }
                     if need && !am_interested {
                         am_interested = true;
-                        write_message(&mut stream, &PeerMessage::Interested).await?;
-                        stream.flush().await?;
+                        if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, true, &mut stop_rx).await? {
+                            break Ok(());
+                        }
                         if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                             p.am_interested = true;
                         }
@@ -3926,9 +3996,11 @@ impl Session {
                         begin: r.begin,
                         length: r.length,
                     };
-                    let wres = tokio::select! {
-                        biased;
-                        _ = stop_rx.wait_for(|v| *v) => {
+                    match write_msg_cancellable(&mut stream, &req_msg, false, &mut stop_rx).await {
+                        Ok(true) => {
+                            inflight.insert(r);
+                        }
+                        Ok(false) => {
                             if let Some(ref mut p) = *entry.picker.lock() {
                                 p.release_request(&r);
                                 for rem in req_iter {
@@ -3937,16 +4009,7 @@ impl Session {
                             }
                             return Ok(());
                         }
-                        w = tokio::time::timeout(
-                            Duration::from_secs(20),
-                            write_message(&mut stream, &req_msg),
-                        ) => w,
-                    };
-                    match wres {
-                        Ok(Ok(())) => {
-                            inflight.insert(r);
-                        }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             if let Some(ref mut p) = *entry.picker.lock() {
                                 p.release_request(&r);
                                 for rem in req_iter {
@@ -3954,15 +4017,6 @@ impl Session {
                                 }
                             }
                             return Err(e);
-                        }
-                        Err(_) => {
-                            if let Some(ref mut p) = *entry.picker.lock() {
-                                p.release_request(&r);
-                                for rem in req_iter {
-                                    p.release_request(&rem);
-                                }
-                            }
-                            return Err(DriftError::Network("peer request write timed out".into()));
                         }
                     }
                 }
@@ -3977,28 +4031,35 @@ impl Session {
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
                         PeerCmd::Have(piece_idx) => {
-                            if !entry.super_seed.load(Ordering::Relaxed) && !entry.ephemeral_ram {
-                                let _ = write_message(&mut stream, &PeerMessage::Have(piece_idx)).await;
-                                let _ = stream.flush().await;
+                            if !entry.super_seed.load(Ordering::Relaxed)
+                                && !entry.ephemeral_ram
+                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), true, &mut stop_rx).await?
+                            {
+                                break Ok(());
                             }
                         }
                         PeerCmd::SuperSeedHave(piece_idx) => {
-                            if entry.super_seed.load(Ordering::Relaxed) && !entry.ephemeral_ram {
-                                let _ = write_message(&mut stream, &PeerMessage::Have(piece_idx)).await;
-                                let _ = stream.flush().await;
+                            if entry.super_seed.load(Ordering::Relaxed)
+                                && !entry.ephemeral_ram
+                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), true, &mut stop_rx).await?
+                            {
+                                break Ok(());
                             }
                         }
                         PeerCmd::Cancel(req) => {
                             inflight.remove(&req);
-                            let _ = write_message(
+                            if !write_msg_cancellable(
                                 &mut stream,
                                 &PeerMessage::Cancel {
                                     index: req.piece,
                                     begin: req.begin,
                                     length: req.length,
                                 },
-                            ).await;
-                            let _ = stream.flush().await;
+                                true,
+                                &mut stop_rx,
+                            ).await? {
+                                break Ok(());
+                            }
                         }
                         PeerCmd::Choke => {
                             if !am_choking {
@@ -4006,8 +4067,9 @@ impl Session {
                                 if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                     p.am_choking = true;
                                 }
-                                let _ = write_message(&mut stream, &PeerMessage::Choke).await;
-                                let _ = stream.flush().await;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Choke, true, &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         PeerCmd::Unchoke => {
@@ -4016,8 +4078,9 @@ impl Session {
                                 if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                     p.am_choking = false;
                                 }
-                                let _ = write_message(&mut stream, &PeerMessage::Unchoke).await;
-                                let _ = stream.flush().await;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Unchoke, true, &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         PeerCmd::Disconnect => {
@@ -4038,13 +4101,17 @@ impl Session {
                                 .collect();
                             if !sample.is_empty() {
                                 let msg = encode_pex(pex_id, &sample, &[]);
-                                let _ = write_message(&mut stream, &msg).await;
+                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                     }
                 }
                 _ = ka_interval.tick() => {
-                    let _ = write_message(&mut stream, &PeerMessage::KeepAlive).await;
+                    if !write_msg_cancellable(&mut stream, &PeerMessage::KeepAlive, false, &mut stop_rx).await? {
+                        break Ok(());
+                    }
                 }
                 _ = &mut super_seed_timer, if !super_seed_fallback_done => {
                     super_seed_fallback_done = true;
@@ -4055,8 +4122,9 @@ impl Session {
                                 peer_bits = vec![false; count];
                             }
                             if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                let _ = write_message(&mut stream, &PeerMessage::Have(pid)).await;
-                                let _ = stream.flush().await;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), true, &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                     }
@@ -4083,6 +4151,7 @@ impl Session {
                                 for r in inflight.drain() {
                                     picker.release_request(&r);
                                 }
+                                picker.release_parole_owner(addr.ip());
                             } else {
                                 inflight.clear();
                             }
@@ -4294,22 +4363,29 @@ impl Session {
                                     .await;
                                     if let Ok(Ok(block)) = read_res {
                                         let len = block.len() as u64;
-                                        let wait = self
-                                            .global_ul_limiter
-                                            .lock()
-                                            .consume(len)
-                                            .max(entry.ul_limiter.lock().consume(len));
-                                        if !wait.is_zero() {
-                                            tokio::time::sleep(wait).await;
+                                        if !throttle_cancellable(
+                                            &self.global_ul_limiter,
+                                            &entry.ul_limiter,
+                                            len,
+                                            &mut stop_rx,
+                                        )
+                                        .await
+                                        {
+                                            break Ok(());
                                         }
                                         if self.should_stop_peer(&entry, addr, via_proxy) {
                                             break Ok(());
                                         }
-                                        write_message(
+                                        if !write_msg_cancellable(
                                             &mut stream,
                                             &PeerMessage::Piece { index, begin, block },
+                                            false,
+                                            &mut stop_rx,
                                         )
-                                        .await?;
+                                        .await?
+                                        {
+                                            break Ok(());
+                                        }
                                         entry.ul_bytes_total.fetch_add(len, Ordering::Relaxed);
                                         entry.ul_bytes_tick.fetch_add(len, Ordering::Relaxed);
                                         self.global_ul_total.fetch_add(len, Ordering::Relaxed);
@@ -4320,12 +4396,17 @@ impl Session {
                                     }
                                 }
                             }
-                            if !served && remote_hs.supports_fast() {
-                                let _ = write_message(
+                            if !served
+                                && remote_hs.supports_fast()
+                                && !write_msg_cancellable(
                                     &mut stream,
                                     &PeerMessage::RejectRequest { index, begin, length },
+                                    false,
+                                    &mut stop_rx,
                                 )
-                                .await;
+                                .await?
+                            {
+                                break Ok(());
                             }
                         }
                         PeerMessage::Piece { index, begin, block } => {
@@ -4350,13 +4431,20 @@ impl Session {
                                 continue;
                             }
 
-                            let wait = self
-                                .global_dl_limiter
-                                .lock()
-                                .consume(len)
-                                .max(entry.dl_limiter.lock().consume(len));
-                            if !wait.is_zero() {
-                                tokio::time::sleep(wait).await;
+                            if !throttle_cancellable(
+                                &self.global_dl_limiter,
+                                &entry.dl_limiter,
+                                len,
+                                &mut stop_rx,
+                            )
+                            .await
+                            {
+                                if piece_done.is_some() {
+                                    if let Some(ref mut p) = *entry.picker.lock() {
+                                        p.mark_corrupt(index as usize);
+                                    }
+                                }
+                                break Ok(());
                             }
                             if self.should_stop_peer(&entry, addr, via_proxy) {
                                 if piece_done.is_some() {
@@ -4538,6 +4626,7 @@ impl Session {
                             if inflight.remove(&req) {
                                 if let Some(ref mut p) = *entry.picker.lock() {
                                     p.release_request(&req);
+                                    p.release_parole_piece_if_idle(index, addr.ip());
                                 }
                             }
                         }
@@ -4559,6 +4648,8 @@ impl Session {
                                         if sz == 0 || sz > crate::wire::MAX_METADATA_SIZE {
                                             continue;
                                         }
+                                        peer_meta_size = Some(sz);
+                                        meta_stalled = false;
                                         if local_meta_assembly.is_none() {
                                             local_meta_assembly = MetadataAssembly::try_new(
                                                 sz,
@@ -4571,12 +4662,16 @@ impl Session {
                                             Some(p)
                                         });
                                         if let Some(p) = req_piece {
-                                            write_message(
+                                            if !write_msg_cancellable(
                                                 &mut stream,
                                                 &encode_metadata_msg(mid, MetadataMessage::Request(p)),
+                                                true,
+                                                &mut stop_rx,
                                             )
-                                            .await?;
-                                            stream.flush().await?;
+                                            .await?
+                                            {
+                                                break Ok(());
+                                            }
                                         }
                                     }
                                 } else {
@@ -4603,13 +4698,15 @@ impl Session {
                                             };
                                             if let Some((data, total_size)) = slice_opt {
                                                 let len = data.len() as u64;
-                                                let wait = self
-                                                    .global_ul_limiter
-                                                    .lock()
-                                                    .consume(len)
-                                                    .max(entry.ul_limiter.lock().consume(len));
-                                                if !wait.is_zero() {
-                                                    tokio::time::sleep(wait).await;
+                                                if !throttle_cancellable(
+                                                    &self.global_ul_limiter,
+                                                    &entry.ul_limiter,
+                                                    len,
+                                                    &mut stop_rx,
+                                                )
+                                                .await
+                                                {
+                                                    break Ok(());
                                                 }
                                                 if self.should_stop_peer(&entry, addr, via_proxy) {
                                                     break Ok(());
@@ -4622,53 +4719,74 @@ impl Session {
                                                         data,
                                                     },
                                                 );
-                                                write_message(&mut stream, &msg).await?;
+                                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                                    break Ok(());
+                                                }
                                             } else if entry.meta.read().is_some() {
                                                 let msg = encode_metadata_msg(mid, MetadataMessage::Reject(piece));
-                                                write_message(&mut stream, &msg).await?;
+                                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                                    break Ok(());
+                                                }
                                             }
                                         }
                                     }
                                     MetadataMessage::Data { piece, total_size, data } => {
                                         if entry.meta.read().is_none() {
+                                            // Validate assembly state, requested piece, and chunk size BEFORE charging global_dl_limiter.
+                                            let (valid_chunk, size_mismatch) = match local_meta_assembly.as_ref() {
+                                                Some(asm) => {
+                                                    if total_size != asm.total_size {
+                                                        (false, true)
+                                                    } else {
+                                                        (asm.is_expected_piece(piece as usize, total_size, data.len()), false)
+                                                    }
+                                                }
+                                                None => (false, false),
+                                            };
+                                            if size_mismatch {
+                                                local_meta_assembly = None;
+                                                meta_stalled = true;
+                                                entry.record_bad_strike(addr.ip());
+                                                continue;
+                                            }
+                                            if !valid_chunk {
+                                                continue;
+                                            }
                                             let data_len = data.len() as u64;
                                             if data_len > 0 {
-                                                let wait = self
-                                                    .global_dl_limiter
-                                                    .lock()
-                                                    .consume(data_len)
-                                                    .max(entry.dl_limiter.lock().consume(data_len));
-                                                if !wait.is_zero() {
-                                                    tokio::select! {
-                                                        biased;
-                                                        _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => break Ok(()),
-                                                        _ = tokio::time::sleep(wait) => {}
-                                                    }
+                                                if !throttle_cancellable(
+                                                    &self.global_dl_limiter,
+                                                    &entry.dl_limiter,
+                                                    data_len,
+                                                    &mut stop_rx,
+                                                )
+                                                .await
+                                                {
+                                                    break Ok(());
                                                 }
                                                 if self.should_stop_peer(&entry, addr, via_proxy) {
                                                     break Ok(());
                                                 }
                                             }
-                                            let (assembled, next_req, size_mismatch) = {
+                                            let (assembled, next_req, budget_exceeded) = {
                                                 if let Some(ref mut asm) = local_meta_assembly {
-                                                    if total_size != asm.total_size {
-                                                        (None, None, true)
-                                                    } else {
-                                                        let full = asm.insert(piece as usize, data);
-                                                        let nxt = if full.is_none() {
-                                                            asm.next_missing().inspect(|&p| asm.mark_requested(p))
-                                                        } else {
-                                                            None
-                                                        };
-                                                        (full, nxt, false)
+                                                    match asm.insert(piece as usize, data) {
+                                                        Ok(full) => {
+                                                            let nxt = if full.is_none() {
+                                                                asm.next_missing().inspect(|&p| asm.mark_requested(p))
+                                                            } else {
+                                                                None
+                                                            };
+                                                            (full, nxt, false)
+                                                        }
+                                                        Err(()) => (None, None, true),
                                                     }
                                                 } else {
                                                     (None, None, false)
                                                 }
                                             };
-                                            if size_mismatch {
+                                            if budget_exceeded {
                                                 local_meta_assembly = None;
-                                                entry.record_bad_strike(addr.ip());
                                                 continue;
                                             }
                                             if let Some(raw_info) = assembled {
@@ -4756,7 +4874,12 @@ impl Session {
                                                                         entry.pex_peers.lock().clear();
                                                                         entry.known_peers.lock().retain(|a| tr_set.contains(a));
                                                                         for p in entry.active_peers.lock().values() {
-                                                                            if !tr_set.contains(&p.addr) {
+                                                                            let allowed = if p.incoming {
+                                                                                tr_set.iter().any(|a| a.ip() == p.addr.ip())
+                                                                            } else {
+                                                                                tr_set.contains(&p.addr)
+                                                                            };
+                                                                            if !allowed {
                                                                                 let _ = p.cmd_tx.send(PeerCmd::Disconnect);
                                                                             }
                                                                         }
@@ -4779,7 +4902,7 @@ impl Session {
                                                                 "Pure BitTorrent v2 magnets require piece layers; add via .torrent file or hybrid magnet".into(),
                                                             );
                                                             entry.paused.store(true, Ordering::SeqCst);
-                                                            let _ = entry.stop_tx.send(true);
+                                                            entry.set_stopped(true);
                                                             self.save_resume(&entry);
                                                             break Ok(());
                                                         }
@@ -4844,10 +4967,77 @@ impl Session {
             }
             if !ip_still_active {
                 picker.release_parole_owner(addr.ip());
+            } else {
+                picker.release_idle_parole_pieces_for_ip(addr.ip());
             }
         }
         res
     }
+}
+
+async fn write_msg_cancellable<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    msg: &PeerMessage,
+    flush: bool,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let wres = tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|v| *v) => return Ok(false),
+        r = tokio::time::timeout(Duration::from_secs(20), async {
+            write_message(stream, msg).await?;
+            if flush {
+                stream.flush().await?;
+            }
+            Ok::<(), DriftError>(())
+        }) => r,
+    };
+    match wres {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(DriftError::Network("peer write timed out".into())),
+    }
+}
+
+async fn sleep_cancellable(dur: Duration, stop_rx: &mut watch::Receiver<bool>) -> bool {
+    if dur.is_zero() {
+        return !*stop_rx.borrow();
+    }
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|v| *v) => false,
+        _ = tokio::time::sleep(dur) => true,
+    }
+}
+
+async fn throttle_cancellable(
+    global: &Mutex<RateLimiter>,
+    local: &Mutex<RateLimiter>,
+    bytes: u64,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if bytes == 0 {
+        return !*stop_rx.borrow();
+    }
+    let mut global_ok = false;
+    let mut local_ok = false;
+    while !global_ok || !local_ok {
+        let mut wait = Duration::ZERO;
+        if !global_ok {
+            let (w, ok) = global.lock().reserve_step(bytes);
+            wait = wait.max(w);
+            global_ok = ok;
+        }
+        if !local_ok {
+            let (w, ok) = local.lock().reserve_step(bytes);
+            wait = wait.max(w);
+            local_ok = ok;
+        }
+        if !wait.is_zero() && !sleep_cancellable(wait, stop_rx).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// Deadlock-free BEP 16 super-seed piece selection (acquires `picker` and `active_peers` sequentially).
@@ -4984,7 +5174,7 @@ fn pause_on_disk_error(entry: &TorrentEntry, err: impl std::fmt::Display) {
     entry.paused.store(true, Ordering::SeqCst);
     entry.queued.store(false, Ordering::Relaxed);
     entry.mark_resume_dirty();
-    let _ = entry.stop_tx.send(true);
+    entry.set_stopped(true);
     disconnect_all_peers(entry);
 }
 
@@ -5104,5 +5294,36 @@ mod tests {
         assert!(t_p.user_paused);
 
         session.shutdown();
+    }
+
+    #[test]
+    fn stop_tx_send_replace_persists_with_zero_receivers_and_meta_reserves_incrementally() {
+        let (tx, rx) = watch::channel(false);
+        drop(rx);
+        tx.send_replace(true);
+        tx.send_replace(false);
+        let sub = tx.subscribe();
+        assert!(!*sub.borrow(), "send_replace(false) must persist with zero live receivers");
+
+        // Two 16 MiB MetadataAssembly instances with zero chunks reserve 0 global bytes.
+        let base_global = GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire);
+        let t1 = Arc::new(AtomicUsize::new(0));
+        let t2 = Arc::new(AtomicUsize::new(0));
+        let a1 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t1.clone()).unwrap();
+        let a2 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t2.clone()).unwrap();
+        assert_eq!(GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire), base_global);
+
+        let t3 = Arc::new(AtomicUsize::new(0));
+        let mut a3 = MetadataAssembly::try_new(100, t3.clone()).unwrap();
+        a3.mark_requested(0);
+        assert!(a3.is_expected_piece(0, 100, 100));
+        assert!(!a3.is_expected_piece(1, 100, 100));
+        let res = a3.insert(0, vec![7u8; 100]).unwrap();
+        assert_eq!(res.unwrap().len(), 100);
+        assert_eq!(GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire), base_global + 100);
+        drop(a3);
+        drop(a2);
+        drop(a1);
+        assert_eq!(GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire), base_global);
     }
 }

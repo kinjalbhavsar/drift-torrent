@@ -19,7 +19,7 @@ const MAX_LOCAL_STREAM_CONNS: usize = 32;
 const MAX_CAST_STREAM_CONNS: usize = 16;
 
 pub struct StreamTarget {
-    pub meta: TorrentMeta,
+    pub meta: Arc<TorrentMeta>,
     pub storage: Arc<dyn StorageBackend>,
     pub has_piece_fn: Arc<dyn Fn(usize) -> bool + Send + Sync>,
     pub set_cursor_fn: Arc<dyn Fn(usize, usize) + Send + Sync>,
@@ -325,6 +325,8 @@ async fn handle_client(
             return Ok(());
         }
         tokio::select! {
+            biased;
+            _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
             _ = &mut deadline => return Ok(()),
             r = stream.read(&mut b) => {
                 let n = r?;
@@ -402,7 +404,11 @@ async fn handle_client(
     let total = file.length;
     if total == 0 {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        write_with_timeout(&mut stream, hdr.as_bytes()).await?;
+        tokio::select! {
+            biased;
+            _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
+            r = write_with_timeout(&mut stream, hdr.as_bytes()) => r?,
+        }
         return Ok(());
     }
 
@@ -412,7 +418,11 @@ async fn handle_client(
             let hdr = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
             );
-            write_with_timeout(&mut stream, hdr.as_bytes()).await?;
+            tokio::select! {
+                biased;
+                _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
+                r = write_with_timeout(&mut stream, hdr.as_bytes()) => r?,
+            }
             return Ok(());
         }
         None => (0, total - 1, false),
@@ -444,7 +454,7 @@ async fn handle_client(
     hdr.push_str("\r\n");
     tokio::select! {
         biased;
-        _ = stop_rx.wait_for(|v| *v) => return Ok(()),
+        _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
         r = write_with_timeout(&mut stream, hdr.as_bytes()) => r?,
     }
 
@@ -524,7 +534,12 @@ async fn handle_client(
             if read_res.is_empty() {
                 return Ok(());
             }
-            if write_with_timeout(&mut stream, &read_res).await.is_err() {
+            let wr = tokio::select! {
+                biased;
+                _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
+                r = write_with_timeout(&mut stream, &read_res) => r,
+            };
+            if wr.is_err() {
                 return Ok(());
             }
             cur += read_res.len() as u64;
@@ -648,7 +663,7 @@ mod tests {
 
         let server = StreamingServer::start().await.unwrap();
         server.register(Arc::new(StreamTarget {
-            meta: meta.clone(),
+            meta: Arc::new(meta.clone()),
             storage,
             has_piece_fn: Arc::new(|idx| idx < 3),
             set_cursor_fn: Arc::new(move |start, _| {

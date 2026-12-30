@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Kinjal Bhavsar
 
 use drift_core::{
-    create_torrent, hash_password, matches_rss_filter as matches_rss_filter_core,
+    create_torrent, filter_rss_titles as filter_rss_titles_core, hash_password,
+    matches_rss_filter as matches_rss_filter_core,
     validate_rss_regex as validate_rss_regex_core, CreateTorrentOptions, DriftError,
     EncryptionMode, EventLogEntry, FilePriority, MagnetLink, PeerInfo, ProxyConfig, ProxyKind,
     Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail, TorrentFileInfo,
@@ -503,6 +504,8 @@ pub struct SessionSnapshotFfi {
     pub dht_nodes: u32,
     pub vpn_blocked: bool,
     pub ip_filter_rules: u32,
+    pub blocklist_failed: bool,
+    pub blocklist_error: Option<String>,
     pub streaming_port: u16,
     pub torrents: Vec<TorrentSummaryFfi>,
 }
@@ -520,6 +523,8 @@ impl From<SessionSnapshot> for SessionSnapshotFfi {
             dht_nodes: s.dht_nodes,
             vpn_blocked: s.vpn_blocked,
             ip_filter_rules: s.ip_filter_rules,
+            blocklist_failed: s.blocklist_failed,
+            blocklist_error: s.blocklist_error,
             streaming_port: s.streaming_port,
             torrents: s.torrents.into_iter().map(Into::into).collect(),
         }
@@ -896,7 +901,18 @@ impl DriftEngine {
 
     pub fn configure_webui(&self, cfg: WebUiConfigFfi) -> Result<WebUiStatusFfi, DriftFfiError> {
         let generation = self.webui_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let existing = {
+            let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
+            if self.webui_gen.load(Ordering::Acquire) != generation {
+                return Ok(WebUiStatusFfi {
+                    running: false,
+                    port: 0,
+                    use_tls: false,
+                    cert_fingerprint: None,
+                });
+            }
+            guard.take()
+        };
         if let Some(mut existing) = existing {
             self.runtime.block_on(existing.stop_and_wait());
         }
@@ -1109,4 +1125,15 @@ pub fn validate_rss_regex(pattern: String) -> Option<String> {
 #[uniffi::export]
 pub fn matches_rss_filter(title: String, include_regex: String, exclude_regex: String) -> bool {
     matches_rss_filter_core(&title, &include_regex, &exclude_regex)
+}
+
+/// Match a batch of RSS item titles against include/exclude regexes, compiling each regex once.
+/// Fails closed (all `false`) on invalid or overly complex regex patterns.
+#[uniffi::export]
+pub fn filter_rss_titles(
+    titles: Vec<String>,
+    include_regex: String,
+    exclude_regex: String,
+) -> Vec<bool> {
+    filter_rss_titles_core(&titles, &include_regex, &exclude_regex)
 }

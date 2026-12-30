@@ -167,14 +167,22 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
     let leechers = u32::try_from(val.dict_get_int(b"incomplete").unwrap_or(0).max(0)).unwrap_or(u32::MAX);
 
     const MAX_TRACKER_PEERS_PER_RESPONSE: usize = 200;
+    const IPV6_RESERVE_SLOTS: usize = 50;
+    let has_v6 = matches!(val.dict_get(b"peers6"), Some(BValue::Bytes(b)) if b.len() >= 18);
+    let v4_cap = if has_v6 {
+        MAX_TRACKER_PEERS_PER_RESPONSE - IPV6_RESERVE_SLOTS
+    } else {
+        MAX_TRACKER_PEERS_PER_RESPONSE
+    };
     let mut peers = Vec::new();
     match val.dict_get(b"peers") {
         Some(BValue::Bytes(compact)) => {
-            peers.extend(decode_compact_v4(compact).into_iter().take(MAX_TRACKER_PEERS_PER_RESPONSE));
+            let max_bytes = (compact.len() / 6).min(v4_cap) * 6;
+            peers.extend(decode_compact_v4(&compact[..max_bytes]));
         }
         Some(BValue::List(list)) => {
             for item in list {
-                if peers.len() >= MAX_TRACKER_PEERS_PER_RESPONSE {
+                if peers.len() >= v4_cap {
                     break;
                 }
                 if let (Some(ip_s), Some(port)) = (item.dict_get_str(b"ip"), item.dict_get_int(b"port")) {
@@ -191,7 +199,8 @@ pub fn parse_bencode_tracker_body(body: &[u8]) -> Result<AnnounceResponse> {
     if let Some(BValue::Bytes(compact6)) = val.dict_get(b"peers6") {
         let rem = MAX_TRACKER_PEERS_PER_RESPONSE.saturating_sub(peers.len());
         if rem > 0 {
-            peers.extend(decode_compact_v6(compact6).into_iter().take(rem));
+            let max_bytes6 = (compact6.len() / 18).min(rem) * 18;
+            peers.extend(decode_compact_v6(&compact6[..max_bytes6]));
         }
     }
 
@@ -367,5 +376,27 @@ mod tests {
         assert_eq!(resp.leechers, 2);
         assert_eq!(resp.peers, vec![expected_peer]);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn compact_tracker_reserves_ipv6_slots() {
+        let mut v4 = Vec::with_capacity(200 * 6);
+        for i in 0..200u16 {
+            v4.extend_from_slice(&[198, 51, 100, (i & 0xff) as u8]);
+            v4.extend_from_slice(&(5000 + i).to_be_bytes());
+        }
+        let mut v6 = Vec::with_capacity(50 * 18);
+        for i in 0..50u16 {
+            v6.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (i + 1) as u8]);
+            v6.extend_from_slice(&(6000 + i).to_be_bytes());
+        }
+        let mut dict = std::collections::BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BValue::Int(600));
+        dict.insert(b"peers".to_vec(), BValue::Bytes(v4));
+        dict.insert(b"peers6".to_vec(), BValue::Bytes(v6));
+        let raw = BValue::Dict(dict).encode();
+        let parsed = parse_bencode_tracker_body(&raw).unwrap();
+        assert_eq!(parsed.peers.len(), 200);
+        assert_eq!(parsed.peers.iter().filter(|a| a.is_ipv6()).count(), 50);
     }
 }

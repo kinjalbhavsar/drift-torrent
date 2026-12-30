@@ -28,7 +28,7 @@ pub use metainfo::{
     create_torrent, CreateTorrentOptions, FilePriority, MagnetLink, TorrentMeta, TorrentVersion,
 };
 pub use proxy::{ProxyConfig, ProxyKind};
-pub use rss_regex::{matches_rss_filter, validate_rss_regex};
+pub use rss_regex::{filter_rss_titles, matches_rss_filter, validate_rss_regex};
 pub use session::{
     EventLogEntry, PeerInfo, Session, SessionConfig, SessionSnapshot, ShareLimits, TorrentDetail,
     TorrentFileInfo, TorrentState, TorrentSummary, TrackerInfo,

@@ -474,11 +474,12 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
                 break;
             }
         }
-        if headers_parsed && is_chunked_resp && buf.len() >= body_start_idx {
-            let body_slice = &buf[body_start_idx..];
-            if body_slice == b"0\r\n\r\n" || body_slice.ends_with(b"\r\n0\r\n\r\n") {
-                break;
-            }
+        if headers_parsed
+            && is_chunked_resp
+            && buf.len() >= body_start_idx
+            && is_chunked_body_complete(&buf[body_start_idx..])?
+        {
+            break;
         }
         let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
@@ -556,6 +557,47 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Ok(buf)
+}
+
+fn is_chunked_body_complete(body: &[u8]) -> Result<bool> {
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(false);
+        };
+        let line_end = pos + rel_crlf;
+        let line = std::str::from_utf8(&body[pos..line_end])
+            .map_err(|_| DriftError::Network("invalid UTF-8 in chunk size line".into()))?;
+        let hex_part = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| DriftError::Network("invalid HTTP chunk size".into()))?;
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            // Consume optional trailer header lines until the terminating empty CRLF line.
+            loop {
+                if body.len().saturating_sub(pos) < 2 {
+                    return Ok(false);
+                }
+                if &body[pos..pos + 2] == b"\r\n" {
+                    return Ok(true);
+                }
+                let Some(tr_rel) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return Ok(false);
+                };
+                pos += tr_rel + 2;
+            }
+        }
+        let Some(after_data) = pos.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
+            return Err(DriftError::Network("HTTP chunk size overflow".into()));
+        };
+        if body.len() < after_data {
+            return Ok(false);
+        }
+        if &body[pos + chunk_len..after_data] != b"\r\n" {
+            return Err(DriftError::Network("missing CRLF after HTTP chunk".into()));
+        }
+        pos = after_data;
+    }
 }
 
 type ParsedHttpResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
@@ -812,5 +854,15 @@ mod tests {
             .unwrap();
         assert_eq!(cont_resp.status, 200);
         assert_eq!(cont_resp.body, b"ok");
+    }
+
+    #[test]
+    fn chunked_body_completeness_handles_embedded_terminator_and_trailers() {
+        let embedded = b"a\r\nxx\r\n0\r\n\r\ny\r\n";
+        assert!(!is_chunked_body_complete(embedded).unwrap());
+        let with_ext_and_trailer = b"5;ext=1\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n";
+        assert!(is_chunked_body_complete(with_ext_and_trailer).unwrap());
+        let incomplete_trailer = b"5\r\nhello\r\n0\r\nX-Check: 1\r\n";
+        assert!(!is_chunked_body_complete(incomplete_trailer).unwrap());
     }
 }
