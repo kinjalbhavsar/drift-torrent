@@ -134,7 +134,9 @@ class DriftViewModel(
     private val onStartTvPairingPinFn: suspend (String, Int, String, Boolean, Boolean, Long) -> WebUiStatusUi =
         { _, _, _, _, _, _ -> WebUiStatusUi() },
     private val onStopTvPairingPinFn: suspend () -> Unit = {},
-    private val onRetrySafExportFn: (String) -> Unit = {}
+    private val onRetrySafExportFn: (String) -> Unit = {},
+    private val onCleanupTorrentFn: (String) -> Unit = {},
+    private val onFilePrioritiesChangedFn: suspend (String) -> Unit = {}
 ) : ViewModel() {
 
     private val _filter = MutableStateFlow(TransferFilter.ALL)
@@ -151,6 +153,35 @@ class DriftViewModel(
     private val pendingIntentRef = java.util.concurrent.atomic.AtomicReference<Intent?>(null)
     fun setPendingIntent(intent: Intent) { pendingIntentRef.set(intent) }
     fun takePendingIntent(): Intent? = pendingIntentRef.getAndSet(null)
+
+    // Hoisted transient picker/draft/nav state so unmounting DriftApp on biometric relock preserves work in progress.
+    val currentTabOrdinal = MutableStateFlow(0)
+    val showCreateScreen = MutableStateFlow(false)
+    val showEventLogScreen = MutableStateFlow(false)
+    val showAddSheet = MutableStateFlow(false)
+    val detailFullScreen = MutableStateFlow(false)
+    val pendingBackupUri = MutableStateFlow<String?>(null)
+    val pendingRestoreBytes = MutableStateFlow<ByteArray?>(null)
+    val createSourcePath = MutableStateFlow("")
+    val createSourceLabel = MutableStateFlow("")
+    val createTempCacheRootPath = MutableStateFlow<String?>(null)
+
+    fun loadRestoreBackupFromUri(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    appCtx.contentResolver.openInputStream(uri)?.use {
+                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                    } ?: error("Cannot read backup file")
+                }
+            }.onSuccess { bytes ->
+                pendingRestoreBytes.value = bytes
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "Backup read failed")
+            }
+        }
+    }
 
     val incomingAddRequest = MutableStateFlow<IncomingAddRequest?>(null)
     val selectedDetail: MutableStateFlow<TorrentDetailUi?> = MutableStateFlow(null)
@@ -412,31 +443,37 @@ class DriftViewModel(
         hashes.forEach { engine.resume(it) }
     }
 
+    private suspend fun cleanupRemovedTorrents(hashes: Collection<String>) {
+        if (hashes.isEmpty()) return
+        withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+            hashes.forEach { h -> runCatching { onCleanupTorrentFn(h) } }
+            runCatching {
+                database?.withTransaction {
+                    hashes.forEach { h ->
+                        database.torrentTagDao().deleteForHash(h)
+                        database.exportedTorrentDao().deleteForHash(h)
+                        database.exportedFileDao().deleteForHash(h)
+                        database.safExportAttemptDao().deleteForHash(h)
+                    }
+                }
+            }
+        }
+    }
+
     fun batchRemove(hashes: Set<String>, deleteFiles: Boolean) {
         viewModelScope.launch {
             val removed = mutableListOf<String>()
             var firstError: Throwable? = null
-            withContext(ioDispatcher) {
-                try {
+            try {
+                withContext(ioDispatcher) {
                     for (h in hashes) {
                         runCatching { engine.remove(h, deleteFiles) }
                             .onSuccess { removed.add(h) }
                             .onFailure { if (firstError == null) firstError = it }
                     }
-                } finally {
-                    if (removed.isNotEmpty()) {
-                        runCatching {
-                            database?.withTransaction {
-                                removed.forEach { h ->
-                                    database.torrentTagDao().deleteForHash(h)
-                                    database.exportedTorrentDao().deleteForHash(h)
-                                    database.exportedFileDao().deleteForHash(h)
-                                    database.safExportAttemptDao().deleteForHash(h)
-                                }
-                            }
-                        }
-                    }
                 }
+            } finally {
+                cleanupRemovedTorrents(removed)
             }
             if (_selectedHash.value in removed) {
                 _selectedHash.value = null
@@ -479,11 +516,8 @@ class DriftViewModel(
             runCatching {
                 withContext(ioDispatcher) {
                     engine.remove(hash, deleteFiles)
-                    database?.withTransaction {
-                        database.torrentTagDao().deleteForHash(hash)
-                        database.exportedTorrentDao().deleteForHash(hash)
-                    }
                 }
+                cleanupRemovedTorrents(listOf(hash))
             }
                 .onSuccess {
                     if (_selectedHash.value == hash) {
@@ -514,8 +548,24 @@ class DriftViewModel(
             engine.setSuperSeeding(hash, enabled)
         }
 
-    fun setFilePriorities(hash: String, priorities: List<FilePriorityModel>) =
-        engineAction("File priorities updated") { engine.setFilePriorities(hash, priorities) }
+    fun setFilePriorities(hash: String, priorities: List<FilePriorityModel>) {
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    engine.setFilePriorities(hash, priorities)
+                    if (priorities.any { it != FilePriorityModel.SKIP }) {
+                        onFilePrioritiesChangedFn(hash)
+                    }
+                }
+            }
+                .onSuccess {
+                    onRequestRefresh()
+                    refreshSelectedDetail()
+                    _messages.tryEmit("File priorities updated")
+                }
+                .onFailure { _messages.tryEmit(it.message ?: "Action failed") }
+        }
+    }
 
     fun setTorrentLimits(hash: String, dlBps: Long, ulBps: Long) =
         engineAction("Speed limits updated") { engine.setTorrentLimits(hash, dlBps, ulBps) }
@@ -561,7 +611,7 @@ class DriftViewModel(
         version: TorrentVersionModel = TorrentVersionModel.V1
     ): Result<CreateTorrentResultUi> = withContext(ioDispatcher) {
         runCatching {
-            if (appContext != null && StorageHelper.isInternalAppPrivatePath(appContext, sourcePath)) {
+            if (appContext != null && StorageHelper.isInternalAppPrivatePath(appContext, sourcePath, allowCreateStaging = true)) {
                 error("Cannot create a torrent from Drift's private app storage")
             }
             if (appContext != null && StorageHelper.isInternalAppPrivatePath(appContext, outputPath)) {
@@ -732,7 +782,13 @@ class DriftViewModel(
                     val all = mutableListOf<SearchResultItem>()
                     val errs = mutableListOf<String>()
                     for (idx in indexers) {
-                        runCatching { TorznabClient.search(engine, idx, query) }
+                        runCatching {
+                            TorznabClient.search(engine, idx, query) { oldEnc, newEnc ->
+                                viewModelScope.launch(ioDispatcher) {
+                                    runCatching { database?.searchIndexerDao()?.updateApiKeyEncIfMatches(idx.id, oldEnc, newEnc) }
+                                }
+                            }
+                        }
                             .onSuccess { all.addAll(it) }
                             .onFailure { errs.add("${idx.name}: ${it.message ?: "failed"}") }
                     }
@@ -844,7 +900,13 @@ class DriftViewModel(
         _remoteUiState.value = RemoteUiState(profileId = profile.id, rows = prevRows, loading = true, error = null)
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val res = withContext(ioDispatcher) { RemoteClient.listTorrents(engine, profile) }
+                val res = withContext(ioDispatcher) {
+                    RemoteClient.listTorrents(engine, profile) { oldEnc, newEnc ->
+                        viewModelScope.launch(ioDispatcher) {
+                            runCatching { database?.remoteProfileDao()?.updatePasswordEncIfMatches(profile.id, oldEnc, newEnc) }
+                        }
+                    }
+                }
                 if (kotlin.coroutines.coroutineContext[Job] === remoteRefreshJob &&
                     _activeRemoteProfileId.value == profile.id
                 ) {
@@ -876,7 +938,11 @@ class DriftViewModel(
     fun performRemoteAction(profile: RemoteProfileEntity, hash: String, action: String) {
         viewModelScope.launch {
             val res = withContext(ioDispatcher) {
-                RemoteClient.remoteAction(engine, profile, hash, action)
+                RemoteClient.remoteAction(engine, profile, hash, action) { oldEnc, newEnc ->
+                    viewModelScope.launch(ioDispatcher) {
+                        runCatching { database?.remoteProfileDao()?.updatePasswordEncIfMatches(profile.id, oldEnc, newEnc) }
+                    }
+                }
             }
             res.onSuccess {
                 _messages.tryEmit("Remote $action sent")
@@ -1259,6 +1325,7 @@ class DriftViewModel(
                         folders.forEach { wf ->
                             val existing = folderDao.findByUri(wf.uriOrPath)
                             val preserveEnabled = existing?.enabled ?: false
+                            val preserveDeleteSource = existing?.deleteSourceAfterAdd ?: wf.deleteSourceAfterAdd
                             if (!preserveEnabled) newDisabledFolderCount++
                             folderDao.upsertPreservingId(
                                 WatchedFolderEntity(
@@ -1266,7 +1333,7 @@ class DriftViewModel(
                                     uriOrPath = wf.uriOrPath,
                                     isSafUri = wf.isSafUri,
                                     autoStart = wf.autoStart,
-                                    deleteSourceAfterAdd = wf.deleteSourceAfterAdd,
+                                    deleteSourceAfterAdd = preserveDeleteSource,
                                     enabled = preserveEnabled
                                 )
                             )

@@ -61,10 +61,23 @@ object StorageHelper {
         c.startsWith(b)
     }.getOrDefault(false)
 
-    fun isInternalAppPrivatePath(context: Context, path: String): Boolean = runCatching {
+    fun isCreateTorrentStagingPath(context: Context, path: String): Boolean = runCatching {
+        val target = File(path).canonicalFile.toPath()
+        val stagingRoot = File(context.cacheDir, "create_src").canonicalFile.toPath()
+        target.startsWith(stagingRoot) && target != stagingRoot
+    }.getOrDefault(false)
+
+    fun isInternalAppPrivatePath(
+        context: Context,
+        path: String,
+        allowCreateStaging: Boolean = false
+    ): Boolean = runCatching {
         val target = File(path).canonicalFile.toPath()
         val allowedDownloads = File(context.filesDir, "downloads").canonicalFile.toPath()
         if (target.startsWith(allowedDownloads)) {
+            return@runCatching false
+        }
+        if (allowCreateStaging && isCreateTorrentStagingPath(context, path)) {
             return@runCatching false
         }
         val forbidden = buildList {
@@ -188,8 +201,7 @@ object StorageHelper {
             finalName = "$stem ($suffix)$ext"
             suffix++
         }
-        val tempName = ".$finalName.drift-part"
-        runCatching { dir.findFile(tempName)?.takeIf { it.isFile }?.delete() }
+        val tempName = ".drift-part-${java.util.UUID.randomUUID().toString().take(8)}-$finalName"
         val tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
         if (!tempDoc.isFile) {
             runCatching { tempDoc.delete() }
@@ -202,12 +214,13 @@ object StorageHelper {
                 ?: error("Output descriptor unavailable")
             pfd.use { fd ->
                 val st = runCatching { android.system.Os.fstatvfs(fd.fileDescriptor) }.getOrNull()
-                if (st != null && expectedLen > 0L && st.f_bavail > 0L && st.f_bsize > 0L &&
-                    st.f_bavail <= Long.MAX_VALUE / st.f_bsize
-                ) {
-                    val availBytes = st.f_bavail * st.f_bsize
-                    if (availBytes < expectedLen) {
-                        error("Insufficient space on SAF destination")
+                if (st != null && expectedLen > 0L && st.f_blocks > 0L) {
+                    val blockSize = if (st.f_frsize > 0L) st.f_frsize else st.f_bsize
+                    if (blockSize > 0L && st.f_bavail >= 0L && st.f_bavail <= Long.MAX_VALUE / blockSize) {
+                        val availBytes = st.f_bavail * blockSize
+                        if (availBytes < expectedLen) {
+                            error("Insufficient space on SAF destination")
+                        }
                     }
                 }
                 java.io.FileOutputStream(fd.fileDescriptor).use { out ->

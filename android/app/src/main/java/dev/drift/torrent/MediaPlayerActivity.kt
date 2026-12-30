@@ -151,9 +151,11 @@ class MediaPlayerActivity : AppCompatActivity() {
             }
         }
         lifecycleScope.launch {
-            app.isUnlocked.collect { isOpen ->
-                if (!isOpen && app.settingsRepo.current().biometricLock) {
-                    lockedState = true
+            kotlinx.coroutines.flow.combine(app.isUnlocked, app.biometricLockEnabled) { isOpen, lockEnabled ->
+                lockEnabled && !isOpen
+            }.collect { shouldLock ->
+                lockedState = shouldLock
+                if (shouldLock) {
                     exo.playWhenReady = false
                 }
             }
@@ -178,8 +180,9 @@ class MediaPlayerActivity : AppCompatActivity() {
                 val sub = subtitleUriState
                 if (lockStateLoaded && !lockedState && sub != null && sub != appliedSubtitleUri && currentStreamUrl.isNotBlank()) {
                     val pos = exo.currentPosition
-                    loadMedia(exo, currentStreamUrl, currentTarget(), sub, pos)
-                    appliedSubtitleUri = sub
+                    if (loadMedia(exo, currentStreamUrl, currentTarget(), sub, pos)) {
+                        appliedSubtitleUri = sub
+                    }
                 }
             }
 
@@ -388,9 +391,10 @@ class MediaPlayerActivity : AppCompatActivity() {
             return
         }
         currentStreamUrl = url
-        loadedStreamKey = target.key
-        loadMedia(exo, url, target, subtitleUri, 0L)
-        appliedSubtitleUri = subtitleUri
+        if (loadMedia(exo, url, target, subtitleUri, 0L)) {
+            loadedStreamKey = target.key
+            appliedSubtitleUri = subtitleUri
+        }
     }
 
     override fun onStart() {
@@ -403,6 +407,12 @@ class MediaPlayerActivity : AppCompatActivity() {
         }
         if (lockStateLoaded && lockedState) {
             promptUnlock(app)
+        } else if (lockStateLoaded && !lockedState) {
+            player?.let { exo ->
+                lifecycleScope.launch {
+                    ensureCurrentMediaLoaded(app, exo, subtitleUriState)
+                }
+            }
         }
     }
 
@@ -483,7 +493,7 @@ class MediaPlayerActivity : AppCompatActivity() {
         target: StreamTarget,
         subtitleUri: Uri?,
         seekMs: Long = 0L
-    ) {
+    ): Boolean {
         val builder = MediaItem.Builder().setUri(url)
         if (subtitleUri != null) {
             val (displayName, contentMime) = withContext(Dispatchers.IO) {
@@ -505,11 +515,12 @@ class MediaPlayerActivity : AppCompatActivity() {
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) ||
             lockedState || app.isLockedNow() || currentTarget() != target || player !== exo
         ) {
-            return
+            return false
         }
         exo.setMediaItem(builder.build(), seekMs)
         exo.prepare()
         exo.playWhenReady = true
+        return true
     }
 
     private fun enterPip() {
@@ -529,14 +540,12 @@ class MediaPlayerActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (!inPipMode) {
-            player?.playWhenReady = false
-            val app = application as DriftApplication
-            if (isChangingConfigurations) {
-                app.onActivityStoppedConfigChange()
-            } else {
-                app.onActivityStoppedNonConfig()
-            }
+        player?.playWhenReady = false
+        val app = application as DriftApplication
+        if (isChangingConfigurations) {
+            app.onActivityStoppedConfigChange()
+        } else {
+            app.onActivityStoppedNonConfig()
         }
         super.onStop()
     }

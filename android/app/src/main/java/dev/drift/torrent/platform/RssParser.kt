@@ -30,8 +30,6 @@ object RssParser {
             Result.success(uniffi.drift_core.validateRssRegex(trimmed))
         } catch (_: LinkageError) {
             null
-        } catch (_: Exception) {
-            null
         }
         if (ffiRes != null) {
             return ffiRes.getOrNull()
@@ -56,6 +54,7 @@ object RssParser {
         var currentAtomToken = ""
         var currentAtomCanQuantify = false
         var branchUnboundedCount = 0
+        var branchBoundedQuantCount = 0
         var i = 0
         while (i < trimmed.length) {
             val c = trimmed[i]
@@ -108,8 +107,6 @@ object RssParser {
                             parent.hasQuantifier = parent.hasQuantifier || group.hasQuantifier || groupQuantified
                             parent.hasAlternation = parent.hasAlternation || group.hasAlternation
                         }
-                        // Do NOT mark prevUnboundedToken before visiting the group's quantifier token itself,
-                        // otherwise valid expressions like `(ab)+` or `(ep)+` falsely fail as adjacent quantifiers.
                         prevUnboundedToken = null
                         currentAtomToken = "group"
                         currentAtomCanQuantify = true
@@ -120,7 +117,10 @@ object RssParser {
                     prevUnboundedToken = null
                     currentAtomToken = ""
                     currentAtomCanQuantify = false
-                    if (stack.isEmpty()) branchUnboundedCount = 0
+                    if (stack.isEmpty()) {
+                        branchUnboundedCount = 0
+                        branchBoundedQuantCount = 0
+                    }
                 }
                 '*', '+' -> {
                     if (prevUnboundedToken != null && prevUnboundedToken == currentAtomToken) {
@@ -135,6 +135,10 @@ object RssParser {
                     stack.lastOrNull()?.hasQuantifier = true
                 }
                 '?' -> {
+                    branchBoundedQuantCount++
+                    if (branchBoundedQuantCount > 6) {
+                        return "Too many optional/bounded quantifiers in one branch (max 6)"
+                    }
                     currentAtomCanQuantify = false
                     stack.lastOrNull()?.hasQuantifier = true
                 }
@@ -153,6 +157,18 @@ object RssParser {
                             }
                             prevUnboundedToken = currentAtomToken.ifEmpty { null }
                         } else {
+                            val maxRep = if (body.contains(',')) {
+                                body.substringAfter(',').trim().toIntOrNull()
+                            } else {
+                                body.trim().toIntOrNull()
+                            }
+                            if (maxRep != null && maxRep > 20) {
+                                return "Quantifier upper bound exceeds 20"
+                            }
+                            branchBoundedQuantCount++
+                            if (branchBoundedQuantCount > 6) {
+                                return "Too many optional/bounded quantifiers in one branch (max 6)"
+                            }
                             prevUnboundedToken = null
                         }
                         currentAtomCanQuantify = false
@@ -205,8 +221,6 @@ object RssParser {
                 true
             } catch (_: LinkageError) {
                 false
-            } catch (_: Exception) {
-                false
             }
         }
 
@@ -226,6 +240,26 @@ object RssParser {
             val incOk = inc?.containsMatchIn(bounded) ?: true
             val excBlocked = exc?.containsMatchIn(bounded) ?: false
             return incOk && !excBlocked
+        }
+
+        fun matchBatch(titles: List<String>): List<Boolean> {
+            if (titles.isEmpty()) return emptyList()
+            if (validationError != null) return List(titles.size) { false }
+            val bounded = titles.map {
+                if (it.length > MAX_MATCH_TITLE_LEN) it.substring(0, MAX_MATCH_TITLE_LEN) else it
+            }
+            if (useRustFfi) {
+                return try {
+                    uniffi.drift_core.filterRssTitles(bounded, includeRegex.trim(), excludeRegex.trim())
+                } catch (_: Throwable) {
+                    List(titles.size) { false }
+                }
+            }
+            return bounded.map { t ->
+                val incOk = inc?.containsMatchIn(t) ?: true
+                val excBlocked = exc?.containsMatchIn(t) ?: false
+                incOk && !excBlocked
+            }
         }
 
         private fun compileSafeJvm(pattern: String): Regex? {

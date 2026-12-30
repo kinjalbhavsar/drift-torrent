@@ -234,6 +234,13 @@ fun FeedsScreen(viewModel: DriftViewModel) {
             }
         } else {
             items(folders, key = { "folder:${it.id}" }) { folder ->
+                val hasPersistedRead = remember(folder.uriOrPath, folder.isSafUri, folders) {
+                    !folder.isSafUri || runCatching {
+                        context.contentResolver.persistedUriPermissions.any { perm ->
+                            perm.uri.toString() == folder.uriOrPath && perm.isReadPermission
+                        }
+                    }.getOrDefault(false)
+                }
                 Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -246,6 +253,13 @@ fun FeedsScreen(viewModel: DriftViewModel) {
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (folder.enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                             )
+                            if (folder.isSafUri && !hasPersistedRead) {
+                                Text(
+                                    "Permission needed — re-pick folder",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
                         }
                         Switch(
                             checked = folder.enabled,

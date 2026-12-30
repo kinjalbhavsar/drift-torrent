@@ -91,6 +91,9 @@ class DriftApplication : Application(), Configuration.Provider {
             networkGuard = networkGuard,
             database = database,
             initialEngineDeferred = engineDeferred,
+            onSyncSecureScreenCache = { secureScreen, biometricLock ->
+                updateSecureScreenCache(secureScreen, biometricLock)
+            },
             engineFactory = { initialSettings, initialVpnBlocked, initialLanDiscoveryBlocked, saveDir, stateDir ->
                 NativeEngineClient(
                     initialSettings = initialSettings,
@@ -228,7 +231,9 @@ class DriftApplication : Application(), Configuration.Provider {
                     engineRepo.startTvPairingPin(pin, port, user, useTls, bindLanOnly, ttlMs)
                 },
                 onStopTvPairingPinFn = { engineRepo.stopTvPairingPin() },
-                onRetrySafExportFn = { ih -> engineRepo.retrySafExport(ih) }
+                onRetrySafExportFn = { ih -> engineRepo.retrySafExport(ih) },
+                onCleanupTorrentFn = { ih -> engineRepo.cleanupTorrentArtifacts(ih) },
+                onFilePrioritiesChangedFn = { ih -> engineRepo.clearSafExportStateForTorrent(ih) }
             ) as T
         }
     }

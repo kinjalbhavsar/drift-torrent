@@ -10,9 +10,14 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "drift_settings")
 
@@ -105,6 +110,8 @@ class SettingsRepository(private val context: Context) {
 
     @Volatile
     private var proxyCache: ProxyPasswordCache? = null
+    private val migrationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val reencryptAttempted = ConcurrentHashMap.newKeySet<String>()
 
     private object Keys {
         val themeMode = stringPreferencesKey("theme_mode")
@@ -163,10 +170,33 @@ class SettingsRepository(private val context: Context) {
         val webUiBindLanOnly = booleanPreferencesKey("webui_bind_lan_only")
     }
 
+    private fun scheduleProxyPasswordReencrypt(legacyEnc: String, plaintext: String) {
+        if (plaintext.isEmpty() || !reencryptAttempted.add(legacyEnc)) return
+        migrationScope.launch {
+            runCatching {
+                val upgradedEnc = KeystoreCrypto.encryptResult(plaintext, aad = PROXY_PASSWORD_AAD).getOrThrow()
+                context.dataStore.edit { p ->
+                    if (p[Keys.proxyPasswordEnc] == legacyEnc) {
+                        p[Keys.proxyPasswordEnc] = upgradedEnc
+                        proxyCache = ProxyPasswordCache(
+                            enc = upgradedEnc,
+                            plain = plaintext,
+                            decryptFailed = false,
+                            usedLegacyFallback = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun readProxyPasswordCached(enc: String?): Pair<String, Boolean> {
         if (enc.isNullOrEmpty()) return "" to false
         val cached = proxyCache
         if (cached != null && cached.enc == enc && !cached.decryptFailed) {
+            if (cached.usedLegacyFallback) {
+                scheduleProxyPasswordReencrypt(enc, cached.plain)
+            }
             return cached.plain to false
         }
         val res = KeystoreCrypto.decryptWithLegacyFlag(enc, aad = PROXY_PASSWORD_AAD)
@@ -178,6 +208,9 @@ class SettingsRepository(private val context: Context) {
                 decryptFailed = false,
                 usedLegacyFallback = outcome.usedLegacyFallback
             )
+            if (outcome.usedLegacyFallback) {
+                scheduleProxyPasswordReencrypt(enc, outcome.plaintext)
+            }
             outcome.plaintext to false
         } else {
             proxyCache = ProxyPasswordCache(

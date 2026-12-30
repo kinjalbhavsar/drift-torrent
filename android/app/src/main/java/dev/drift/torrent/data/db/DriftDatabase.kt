@@ -202,6 +202,9 @@ interface SearchIndexerDao {
     @Update
     suspend fun update(indexer: SearchIndexerEntity)
 
+    @Query("UPDATE search_indexers SET apiKeyEnc = :newEnc WHERE id = :id AND apiKeyEnc = :oldEnc")
+    suspend fun updateApiKeyEncIfMatches(id: Long, oldEnc: String, newEnc: String): Int
+
     @Delete
     suspend fun delete(indexer: SearchIndexerEntity)
 }
@@ -216,6 +219,9 @@ interface RemoteProfileDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(profile: RemoteProfileEntity): Long
+
+    @Query("UPDATE remote_profiles SET passwordEnc = :newEnc WHERE id = :id AND passwordEnc = :oldEnc")
+    suspend fun updatePasswordEncIfMatches(id: Long, oldEnc: String, newEnc: String): Int
 
     @Delete
     suspend fun delete(profile: RemoteProfileEntity)

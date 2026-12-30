@@ -16,7 +16,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -177,17 +176,14 @@ class MainActivity : AppCompatActivity() {
                 dynamicColor = settings.dynamicColor,
                 amoledBlack = settings.amoledBlack
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    // Keep DriftApp composed once lockStateLoaded so transient 15s picker relock never loses form state.
-                    if (lockStateLoaded) {
-                        DriftApp(viewModel = viewModel)
-                    }
-                    if (!lockStateLoaded) {
+                when {
+                    !lockStateLoaded -> {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background
                         ) { }
-                    } else if (lockedState) {
+                    }
+                    lockedState -> {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background
@@ -219,6 +215,9 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         }
+                    }
+                    else -> {
+                        DriftApp(viewModel = viewModel)
                     }
                 }
             }
@@ -347,14 +346,26 @@ class MainActivity : AppCompatActivity() {
                         val streamRef = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
                         val bytes = try {
                             kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val s = contentResolver.openInputStream(uri) ?: return@runCatching null
-                                        streamRef.set(s)
-                                        s.use {
-                                            StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                                        }
-                                    }.getOrNull()
+                                val job = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+                                val closeHandle = job?.invokeOnCompletion {
+                                    runCatching { streamRef.getAndSet(null)?.close() }
+                                }
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val s = contentResolver.openInputStream(uri) ?: return@runCatching null
+                                            streamRef.set(s)
+                                            if (job?.isActive == false) {
+                                                runCatching { streamRef.getAndSet(null)?.close() }
+                                                return@runCatching null
+                                            }
+                                            s.use {
+                                                StorageHelper.readBounded(it, 16L * 1024L * 1024L)
+                                            }
+                                        }.getOrNull()
+                                    }
+                                } finally {
+                                    closeHandle?.dispose()
                                 }
                             }
                         } finally {

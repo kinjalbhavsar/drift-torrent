@@ -58,6 +58,7 @@ class DriftEngineRepository(
     private val networkGuard: NetworkGuard,
     private val database: DriftDatabase,
     initialEngineDeferred: CompletableDeferred<EngineClient>,
+    private val onSyncSecureScreenCache: (Boolean, Boolean) -> Unit = { _, _ -> },
     private val engineFactory: (AppSettings, Boolean, Boolean, String, String) -> EngineClient
 ) {
     private val engineDeferredRef = AtomicReference(initialEngineDeferred)
@@ -73,6 +74,7 @@ class DriftEngineRepository(
     private val webUiMutex = Mutex()
     private val exportJobs = ConcurrentHashMap<String, Job>()
     private val exportFailures = ConcurrentHashMap<String, ExportFailureState>()
+    private val exportedDoneCache = ConcurrentHashMap.newKeySet<String>()
     private val startInitiated = AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow(SessionSnapshotUi())
@@ -118,6 +120,7 @@ class DriftEngineRepository(
 
     // Owned strictly under webUiMutex.
     private var tvPinExpiryJob: Job? = null
+    private var tvPinGeneration: Long = 0L
     private var activeTvPinHash: String? = null
     private var activeTvPinPort: Int = 0
     private var activeTvPinUser: String = ""
@@ -195,6 +198,7 @@ class DriftEngineRepository(
                 return@launch
             }
             latestSettings = initialSettings
+            onSyncSecureScreenCache(initialSettings.secureScreen, initialSettings.biometricLock)
             syncBootReceiver(initialSettings.startOnBoot)
 
             // Register NetworkGuard BEFORE engineFactory so transitions during native init are captured.
@@ -376,6 +380,7 @@ class DriftEngineRepository(
     fun retrySafExport(infoHash: String) {
         val prefix = "$infoHash|"
         exportFailures.keys.removeAll { it.startsWith(prefix) }
+        exportedDoneCache.removeAll { it.startsWith(prefix) }
         _safExportFailures.value = _safExportFailures.value - infoHash
         scope.launch {
             runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
@@ -383,9 +388,43 @@ class DriftEngineRepository(
         }
     }
 
+    fun cleanupTorrentArtifacts(infoHash: String) {
+        val prefix = "$infoHash|"
+        exportJobs.entries.removeAll { (key, job) ->
+            if (key.startsWith(prefix)) {
+                job.cancel()
+                true
+            } else {
+                false
+            }
+        }
+        exportFailures.keys.removeAll { it.startsWith(prefix) }
+        exportedDoneCache.removeAll { it.startsWith(prefix) }
+        synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
+        synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
+        trackedDownloadingHashes.remove(infoHash)
+        _safExportFailures.value = _safExportFailures.value - infoHash
+    }
+
+    suspend fun clearSafExportStateForTorrent(infoHash: String) {
+        val prefix = "$infoHash|"
+        exportFailures.keys.removeAll { it.startsWith(prefix) }
+        exportedDoneCache.removeAll { it.startsWith(prefix) }
+        _safExportFailures.value = _safExportFailures.value - infoHash
+        runCatching { database.exportedTorrentDao().deleteForHash(infoHash) }
+        runCatching { database.safExportAttemptDao().deleteForHash(infoHash) }
+    }
+
     private fun enforceConstraintsLocked(eng: EngineClient, s: AppSettings, net: NetworkState) {
         applyLanDiscoveryGateLocked(eng, s, net)
-        val shouldVpnBlock = NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, net)
+        var effectiveNet = net
+        var shouldVpnBlock = NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, effectiveNet)
+        if (!shouldVpnBlock) {
+            // Re-read live network state right before unblocking VPN to avoid racing a drop during FFI calls.
+            effectiveNet = networkGuard.state.value
+            _networkState.value = effectiveNet
+            shouldVpnBlock = NetworkGuard.evaluateVpnBlocked(s.vpnOnlyMode, effectiveNet)
+        }
         runCatching { eng.setVpnBlocked(shouldVpnBlock) }
         if (shouldVpnBlock && !lastVpnBlocked) {
             NotificationChannels.postAlert(
@@ -401,7 +440,7 @@ class DriftEngineRepository(
             wifiOnly = s.wifiOnly,
             chargingOnly = s.chargingOnly,
             pauseOnLowBattery = s.pauseOnLowBattery,
-            net = net
+            net = effectiveNet
         )
         runCatching { eng.setConstraintPaused(powerBlocked) }
     }
@@ -420,8 +459,17 @@ class DriftEngineRepository(
         }
         val snap = runCatching { eng.snapshot() }.getOrNull() ?: return@withLock
         _snapshot.value = snap
-        val wStatus = runCatching { eng.webUiStatus() }.getOrDefault(WebUiStatusUi())
-        _webUiStatus.value = wStatus
+        val wStatus = if (webUiMutex.tryLock()) {
+            try {
+                runCatching { eng.webUiStatus() }.getOrDefault(WebUiStatusUi()).also {
+                    _webUiStatus.value = it
+                }
+            } finally {
+                webUiMutex.unlock()
+            }
+        } else {
+            _webUiStatus.value
+        }
 
         val activeTorrents = snap.torrents.filter { it.state.isActive }
         val userWanted = TransferCoordinator.hasUserWantedTransfers(snap)
@@ -437,12 +485,13 @@ class DriftEngineRepository(
                     it.state != TorrentStatus.ERROR &&
                     (it.totalBytes == 0L || it.completedBytes < it.totalBytes)
             }.map { it.infoHash }.toSet()
-            val completedFromTracked = trackedDownloadingHashes.any { ih ->
+            val newlyCompleted = trackedDownloadingHashes.filter { ih ->
                 snap.torrents.any { it.infoHash == ih && it.totalBytes > 0L && it.completedBytes >= it.totalBytes }
-            }
+            }.toSet()
+            trackedDownloadingHashes.removeAll(newlyCompleted)
             trackedDownloadingHashes.addAll(currentIncompleteActive)
             trackedDownloadingHashes.retainAll { ih -> snap.torrents.any { it.infoHash == ih } }
-            if (completedFromTracked && currentIncompleteActive.isEmpty() && !vpnBlocked) {
+            if (newlyCompleted.isNotEmpty() && currentIncompleteActive.isEmpty() && !vpnBlocked) {
                 trackedDownloadingHashes.clear()
                 runCatching { eng.pauseAll() }
             }
@@ -505,8 +554,7 @@ class DriftEngineRepository(
         val nowEpoch = System.currentTimeMillis()
         val inAppLocked = isInAppLocked()
         snap.torrents.forEach { t ->
-            if (t.state == TorrentStatus.ERROR && t.infoHash !in notifiedErrors) {
-                notifiedErrors.add(t.infoHash)
+            if (t.state == TorrentStatus.ERROR && synchronized(notifiedErrors) { notifiedErrors.add(t.infoHash) }) {
                 val body = if (inAppLocked) "A transfer encountered an error" else "${t.name}: ${t.errorMessage ?: "Unknown error"}"
                 NotificationChannels.postAlert(
                     context,
@@ -516,8 +564,7 @@ class DriftEngineRepository(
                 )
             }
             if (t.totalBytes > 0L && t.completedBytes >= t.totalBytes) {
-                if (t.infoHash !in notifiedCompleted) {
-                    notifiedCompleted.add(t.infoHash)
+                if (synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }) {
                     val body = if (inAppLocked) "A download has completed" else t.name
                     NotificationChannels.postAlert(
                         context,
@@ -531,6 +578,7 @@ class DriftEngineRepository(
                 val retryAllowed = failState == null ||
                     (failState.attempts < MAX_EXPORT_RETRIES && nowElapsed >= failState.nextRetryElapsedMs)
                 if (safUriStr.isNotBlank() && !BuildConfig.IS_FOSS && retryAllowed &&
+                    !exportedDoneCache.contains(failKey) &&
                     !exportJobs.containsKey(failKey)
                 ) {
                     lateinit var job: Job
@@ -543,6 +591,7 @@ class DriftEngineRepository(
                                 return@launch
                             }
                             if (exportDao.exists(t.infoHash, safUriStr)) {
+                                exportedDoneCache.add(failKey)
                                 exportFailures.remove(failKey)
                                 attemptDao.deleteForHash(t.infoHash)
                                 _safExportFailures.value = _safExportFailures.value - t.infoHash
@@ -593,6 +642,7 @@ class DriftEngineRepository(
                                         treeUri = safUriStr
                                     )
                                 )
+                                exportedDoneCache.add(failKey)
                                 exportFailures.remove(failKey)
                                 attemptDao.deleteForHash(t.infoHash)
                                 _safExportFailures.value = _safExportFailures.value - t.infoHash
@@ -708,6 +758,7 @@ class DriftEngineRepository(
             val bindAddr = resolveBindAddr(bindLanOnly)
             val status = eng.configureWebUi(true, bindAddr, port, username, tempHash, useTls)
             if (!status.running) error("WebUI failed to start")
+            val pinGen = ++tvPinGeneration
             activeTvPinHash = tempHash
             activeTvPinPort = port
             activeTvPinUser = username
@@ -719,15 +770,21 @@ class DriftEngineRepository(
             tvPinExpiryJob?.cancel()
             tvPinExpiryJob = scope.launch {
                 delay(ttlMs)
-                stopTvPairingPin()
+                stopTvPairingPin(expectedGen = pinGen)
             }
             status
         }
     }
 
-    suspend fun stopTvPairingPin() = withContext(Dispatchers.IO) {
+    suspend fun stopTvPairingPin(expectedGen: Long? = null) = withContext(Dispatchers.IO) {
         webUiMutex.withLock {
-            tvPinExpiryJob?.cancel()
+            if (expectedGen != null && expectedGen != tvPinGeneration) {
+                return@withLock
+            }
+            tvPinGeneration++
+            if (expectedGen == null) {
+                tvPinExpiryJob?.cancel()
+            }
             tvPinExpiryJob = null
             activeTvPinHash = null
             _activeTvPairingPin.value = null
@@ -762,6 +819,7 @@ class DriftEngineRepository(
     ): WebUiStatusUi = withContext(Dispatchers.IO) {
         webUiMutex.withLock {
             // Explicit WebUI configure cancels any active TV pairing PIN session.
+            tvPinGeneration++
             tvPinExpiryJob?.cancel()
             tvPinExpiryJob = null
             activeTvPinHash = null
@@ -779,6 +837,7 @@ class DriftEngineRepository(
 
     suspend fun stopWebUiIfRunning() = withContext(Dispatchers.IO) {
         webUiMutex.withLock {
+            tvPinGeneration++
             tvPinExpiryJob?.cancel()
             tvPinExpiryJob = null
             activeTvPinHash = null

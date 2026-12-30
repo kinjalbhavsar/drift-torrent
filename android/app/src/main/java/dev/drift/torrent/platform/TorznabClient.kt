@@ -85,7 +85,11 @@ object TorznabClient {
         return pa == pb
     }
 
-    fun buildQueryUrl(indexer: SearchIndexerEntity, query: String): String {
+    fun buildQueryUrl(
+        indexer: SearchIndexerEntity,
+        query: String,
+        onReencrypted: ((oldEnc: String, newEnc: String) -> Unit)? = null
+    ): String {
         val base = indexer.baseUrl.trimEnd('/')
         val encodedQ = URLEncoder.encode(query.trim(), "UTF-8")
         return if (indexer.kind.equals("OPENSEARCH", ignoreCase = true)) {
@@ -97,7 +101,14 @@ object TorznabClient {
             }
         } else {
             val key = if (indexer.apiKeyEnc.isNotBlank()) {
-                KeystoreCrypto.decryptResult(indexer.apiKeyEnc, aad = "indexer_api_key").getOrThrow()
+                val outcome = KeystoreCrypto.decryptWithLegacyFlag(indexer.apiKeyEnc, aad = "indexer_api_key").getOrThrow()
+                if (outcome.usedLegacyFallback && outcome.plaintext.isNotEmpty() && onReencrypted != null) {
+                    runCatching {
+                        val upgraded = KeystoreCrypto.encryptResult(outcome.plaintext, aad = "indexer_api_key").getOrThrow()
+                        onReencrypted(indexer.apiKeyEnc, upgraded)
+                    }
+                }
+                outcome.plaintext
             } else {
                 ""
             }
@@ -110,10 +121,11 @@ object TorznabClient {
     fun search(
         engine: EngineClient,
         indexer: SearchIndexerEntity,
-        query: String
+        query: String,
+        onReencrypted: ((oldEnc: String, newEnc: String) -> Unit)? = null
     ): List<SearchResultItem> {
         if (query.isBlank()) return emptyList()
-        val url = buildQueryUrl(indexer, query)
+        val url = buildQueryUrl(indexer, query, onReencrypted = onReencrypted)
         val allowPrivate = isPrivateHostUrl(indexer.baseUrl)
         val raw = engine.fetchUrlGated(
             url = url,

@@ -45,10 +45,21 @@ object RemoteClient {
         return base to pin
     }
 
-    private fun loginCookie(engine: EngineClient, profile: RemoteProfileEntity): String {
+    private fun loginCookie(
+        engine: EngineClient,
+        profile: RemoteProfileEntity,
+        onReencrypted: ((oldEnc: String, newEnc: String) -> Unit)? = null
+    ): String {
         val (base, pin) = requireValidEndpoint(profile)
         val password = if (profile.passwordEnc.isNotBlank()) {
-            KeystoreCrypto.decryptResult(profile.passwordEnc, aad = "remote_profile_password").getOrThrow()
+            val outcome = KeystoreCrypto.decryptWithLegacyFlag(profile.passwordEnc, aad = "remote_profile_password").getOrThrow()
+            if (outcome.usedLegacyFallback && outcome.plaintext.isNotEmpty() && onReencrypted != null) {
+                runCatching {
+                    val upgraded = KeystoreCrypto.encryptResult(outcome.plaintext, aad = "remote_profile_password").getOrThrow()
+                    onReencrypted(profile.passwordEnc, upgraded)
+                }
+            }
+            outcome.plaintext
         } else {
             ""
         }
@@ -82,10 +93,14 @@ object RemoteClient {
             .joinToString("; ")
     }
 
-    fun listTorrents(engine: EngineClient, profile: RemoteProfileEntity): Result<List<RemoteTorrentItem>> = runCatching {
+    fun listTorrents(
+        engine: EngineClient,
+        profile: RemoteProfileEntity,
+        onReencrypted: ((oldEnc: String, newEnc: String) -> Unit)? = null
+    ): Result<List<RemoteTorrentItem>> = runCatching {
         val (base, pin) = requireValidEndpoint(profile)
         val isQbt = profile.apiFlavor.equals("QBT_V2", ignoreCase = true)
-        val cookie = loginCookie(engine, profile)
+        val cookie = loginCookie(engine, profile, onReencrypted = onReencrypted)
 
         val listUrl = if (isQbt) "$base/api/v2/torrents/info" else "$base/api/status"
         val headers = if (cookie.isNotBlank()) listOf("Cookie" to cookie) else emptyList()
@@ -142,7 +157,8 @@ object RemoteClient {
         engine: EngineClient,
         profile: RemoteProfileEntity,
         hash: String,
-        action: String
+        action: String,
+        onReencrypted: ((oldEnc: String, newEnc: String) -> Unit)? = null
     ): Result<Unit> = runCatching {
         val cleanHash = hash.trim()
         if (!HEX_HASH_REGEX.matches(cleanHash)) {
@@ -150,7 +166,7 @@ object RemoteClient {
         }
         val (base, pin) = requireValidEndpoint(profile)
         val isQbt = profile.apiFlavor.equals("QBT_V2", ignoreCase = true)
-        val cookie = loginCookie(engine, profile)
+        val cookie = loginCookie(engine, profile, onReencrypted = onReencrypted)
         val baseHeaders = if (cookie.isNotBlank()) listOf("Cookie" to cookie) else emptyList()
 
         val resp = if (isQbt) {

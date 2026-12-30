@@ -508,6 +508,8 @@ private fun SessionSnapshotFfi.toUi() = SessionSnapshotUi(
     dhtNodes = dhtNodes.toInt(),
     vpnBlocked = vpnBlocked,
     ipFilterRules = ipFilterRules.toInt(),
+    blocklistFailed = blocklistFailed,
+    blocklistError = blocklistError,
     streamingPort = streamingPort.toInt(),
     torrents = torrents.map { it.toUi() }
 )

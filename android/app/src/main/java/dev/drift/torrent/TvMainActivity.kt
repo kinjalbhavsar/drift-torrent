@@ -86,13 +86,11 @@ class TvMainActivity : AppCompatActivity() {
 
         setContent {
             DriftTheme(themeMode = dev.drift.torrent.data.prefs.ThemeMode.DARK, dynamicColor = false, amoledBlack = true) {
-                androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
-                    if (lockStateLoaded) {
-                        DriftTvApp(viewModel = viewModel)
-                    }
-                    if (!lockStateLoaded) {
+                when {
+                    !lockStateLoaded -> {
                         Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) { }
-                    } else if (lockedState) {
+                    }
+                    lockedState -> {
                         TvTheme(colorScheme = DriftTvColors) {
                             Surface(Modifier.fillMaxSize(), color = Color(0xFF0A0D12)) {
                                 val unlockFocus = remember { FocusRequester() }
@@ -119,6 +117,9 @@ class TvMainActivity : AppCompatActivity() {
                                 }
                             }
                         }
+                    }
+                    else -> {
+                        DriftTvApp(viewModel = viewModel)
                     }
                 }
             }

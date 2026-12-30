@@ -84,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.drift.torrent.MediaPlayerActivity
 import dev.drift.torrent.R
+import dev.drift.torrent.engine.FilePriorityModel
 import dev.drift.torrent.engine.ShareLimitsUi
 import dev.drift.torrent.engine.TorrentFileUi
 import dev.drift.torrent.engine.TorrentStatus
@@ -408,7 +409,9 @@ fun TorrentDetailScreen(
                                                 val exported = withContext(Dispatchers.IO) {
                                                     var count = 0
                                                     val baseDir = File(d.summary.saveDir)
-                                                    d.files.filter { it.progress >= 0.9999f }.forEach { f ->
+                                                    d.files.filter {
+                                                        it.priority != FilePriorityModel.SKIP && it.length > 0L && it.completedBytes >= it.length
+                                                    }.forEach { f ->
                                                         val local = File(baseDir, f.path)
                                                         if (StorageHelper.isWithinDir(baseDir, local) &&
                                                             StorageHelper.exportToPublicDownloads(context, local) != null

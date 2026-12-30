@@ -127,10 +127,8 @@ fun SettingsScreen(
         ThemeMode.LIGHT -> false
     }
 
-    var pendingBackupUri by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingRestoreBytes by remember { mutableStateOf<ByteArray?>(null) }
-    var showBackupPassDialog by rememberSaveable { mutableStateOf(false) }
-    var showRestorePassDialog by remember { mutableStateOf(false) }
+    val pendingBackupUri by viewModel.pendingBackupUri.collectAsStateWithLifecycle()
+    val pendingRestoreBytes by viewModel.pendingRestoreBytes.collectAsStateWithLifecycle()
 
     // Tap-to-edit dialogs replace 5 manual inline Save buttons.
     var showProxyDialog by remember { mutableStateOf(false) }
@@ -175,26 +173,14 @@ fun SettingsScreen(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        pendingBackupUri = uri.toString()
-        showBackupPassDialog = true
+        viewModel.pendingBackupUri.value = uri.toString()
     }
 
     val openBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use {
-                        StorageHelper.readBounded(it, 16L * 1024L * 1024L)
-                    } ?: error("Cannot read backup file")
-                }
-            }.onSuccess { bytes ->
-                pendingRestoreBytes = bytes
-                showRestorePassDialog = true
-            }.onFailure { viewModel.notifyMessage(it.message ?: "Backup read failed") }
-        }
+        viewModel.loadRestoreBackupFromUri(context, uri)
     }
 
     val storageSummary by produceState(initialValue = Pair("", -1L), key1 = s.customSaveDir) {
@@ -312,6 +298,20 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.Block, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
                 Text(if (s.ipBlocklistName.isBlank()) "Import IP Blocklist (.p2p / .dat / .gz)" else "Blocklist: ${s.ipBlocklistName}")
+            }
+            if (state.snapshot.blocklistFailed) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Blocklist failed to load (fail-closed active): ${state.snapshot.blocklistError ?: "unknown error"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
             }
             OutlinedButton(onClick = onOpenEventLog, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.History, contentDescription = null)
@@ -668,9 +668,15 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    viewModel.updateSettings { it.copy(customSaveDir = dir.trim()) }
-                    viewModel.notifyMessage("Default save location updated")
-                    showSaveDirDialog = false
+                    val trimmed = dir.trim()
+                    if (trimmed.isNotEmpty() && StorageHelper.isInternalAppPrivatePath(context, trimmed)) {
+                        viewModel.notifyMessage("Cannot use Drift's internal app-private storage")
+                    } else {
+                        viewModel.updateSettingsWithMessage("Default save location updated") {
+                            it.copy(customSaveDir = trimmed)
+                        }
+                        showSaveDirDialog = false
+                    }
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showSaveDirDialog = false }) { Text("Cancel") } }
@@ -789,15 +795,14 @@ fun SettingsScreen(
         )
     }
 
-    if (showBackupPassDialog && pendingBackupUri != null) {
+    if (pendingBackupUri != null) {
         var pass by remember { mutableStateOf("") }
         var confirmPass by remember { mutableStateOf("") }
         var showPass by remember { mutableStateOf(false) }
         val mismatch = confirmPass.isNotEmpty() && pass != confirmPass
         AlertDialog(
             onDismissRequest = {
-                showBackupPassDialog = false
-                pendingBackupUri = null
+                viewModel.pendingBackupUri.value = null
             },
             title = { Text("Encrypt Backup") },
             text = {
@@ -830,8 +835,7 @@ fun SettingsScreen(
                     enabled = pass.length >= 8 && pass == confirmPass,
                     onClick = {
                         val uriStr = pendingBackupUri
-                        pendingBackupUri = null
-                        showBackupPassDialog = false
+                        viewModel.pendingBackupUri.value = null
                         if (!uriStr.isNullOrBlank()) {
                             viewModel.exportBackupToUri(context, Uri.parse(uriStr), pass)
                         }
@@ -840,18 +844,17 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = {
-                    showBackupPassDialog = false
-                    pendingBackupUri = null
+                    viewModel.pendingBackupUri.value = null
                 }) { Text("Cancel") }
             }
         )
     }
 
-    if (showRestorePassDialog && pendingRestoreBytes != null) {
+    if (pendingRestoreBytes != null) {
         var pass by remember { mutableStateOf("") }
         var showPass by remember { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { showRestorePassDialog = false; pendingRestoreBytes = null },
+            onDismissRequest = { viewModel.pendingRestoreBytes.value = null },
             title = { Text("Decrypt & Restore Backup") },
             text = {
                 OutlinedTextField(
@@ -872,14 +875,13 @@ fun SettingsScreen(
                     enabled = pass.isNotBlank(),
                     onClick = {
                         val bytes = pendingRestoreBytes
-                        pendingRestoreBytes = null
-                        showRestorePassDialog = false
+                        viewModel.pendingRestoreBytes.value = null
                         if (bytes != null) viewModel.restoreEncryptedBackup(bytes, pass)
                     }
                 ) { Text("Restore") }
             },
             dismissButton = {
-                TextButton(onClick = { showRestorePassDialog = false; pendingRestoreBytes = null }) { Text("Cancel") }
+                TextButton(onClick = { viewModel.pendingRestoreBytes.value = null }) { Text("Cancel") }
             }
         )
     }

@@ -56,12 +56,13 @@ private enum class DriftRootRoute {
 
 @Composable
 fun DriftApp(viewModel: DriftViewModel) {
-    var currentTab by rememberSaveable { mutableStateOf(DriftTab.TRANSFERS) }
+    val currentTabOrdinal by viewModel.currentTabOrdinal.collectAsStateWithLifecycle()
+    val currentTab = DriftTab.entries.getOrElse(currentTabOrdinal) { DriftTab.TRANSFERS }
     var savedDetailHash by rememberSaveable { mutableStateOf<String?>(null) }
-    var detailFullScreen by rememberSaveable { mutableStateOf(false) }
-    var showCreateScreen by rememberSaveable { mutableStateOf(false) }
-    var showEventLogScreen by rememberSaveable { mutableStateOf(false) }
-    var showAddSheet by rememberSaveable { mutableStateOf(false) }
+    val detailFullScreen by viewModel.detailFullScreen.collectAsStateWithLifecycle()
+    val showCreateScreen by viewModel.showCreateScreen.collectAsStateWithLifecycle()
+    val showEventLogScreen by viewModel.showEventLogScreen.collectAsStateWithLifecycle()
+    val showAddSheet by viewModel.showAddSheet.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val incomingAdd by viewModel.incomingAddRequest.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -79,7 +80,7 @@ fun DriftApp(viewModel: DriftViewModel) {
         if (restored) {
             savedDetailHash = uiState.selectedHash
             if (uiState.selectedHash == null) {
-                detailFullScreen = false
+                viewModel.detailFullScreen.value = false
             }
         }
     }
@@ -92,7 +93,7 @@ fun DriftApp(viewModel: DriftViewModel) {
 
     LaunchedEffect(incomingAdd) {
         if (incomingAdd != null) {
-            showAddSheet = true
+            viewModel.showAddSheet.value = true
         }
     }
 
@@ -123,17 +124,17 @@ fun DriftApp(viewModel: DriftViewModel) {
             ) { targetRoute ->
                 when (targetRoute) {
                     DriftRootRoute.CREATE -> {
-                        BackHandler { showCreateScreen = false }
-                        CreateTorrentScreen(viewModel = viewModel, onBack = { showCreateScreen = false })
+                        BackHandler { viewModel.showCreateScreen.value = false }
+                        CreateTorrentScreen(viewModel = viewModel, onBack = { viewModel.showCreateScreen.value = false })
                     }
                     DriftRootRoute.EVENT_LOG -> {
-                        BackHandler { showEventLogScreen = false }
-                        EventLogScreen(viewModel = viewModel, onBack = { showEventLogScreen = false })
+                        BackHandler { viewModel.showEventLogScreen.value = false }
+                        EventLogScreen(viewModel = viewModel, onBack = { viewModel.showEventLogScreen.value = false })
                     }
                     DriftRootRoute.DETAIL -> {
                         val hash = activeDetailHash.orEmpty()
                         BackHandler {
-                            detailFullScreen = false
+                            viewModel.detailFullScreen.value = false
                             savedDetailHash = null
                             viewModel.selectTorrent(null)
                         }
@@ -141,7 +142,7 @@ fun DriftApp(viewModel: DriftViewModel) {
                             infoHash = hash,
                             viewModel = viewModel,
                             onBack = {
-                                detailFullScreen = false
+                                viewModel.detailFullScreen.value = false
                                 savedDetailHash = null
                                 viewModel.selectTorrent(null)
                             }
@@ -155,7 +156,7 @@ fun DriftApp(viewModel: DriftViewModel) {
                                     val label = tabLabels.getValue(tab)
                                     item(
                                         selected = currentTab == tab,
-                                        onClick = { currentTab = tab },
+                                        onClick = { viewModel.currentTabOrdinal.value = tab.ordinal },
                                         icon = { Icon(tab.icon, contentDescription = label) },
                                         label = { Text(label) }
                                     )
@@ -174,18 +175,18 @@ fun DriftApp(viewModel: DriftViewModel) {
                                         onOpenDetail = { hash ->
                                             savedDetailHash = hash
                                             viewModel.selectTorrent(hash)
-                                            detailFullScreen = !isWide
+                                            viewModel.detailFullScreen.value = !isWide
                                         },
-                                        onOpenAddSheet = { showAddSheet = true },
-                                        onOpenCreateScreen = { showCreateScreen = true },
-                                        onJumpToSecurity = { currentTab = DriftTab.SETTINGS }
+                                        onOpenAddSheet = { viewModel.showAddSheet.value = true },
+                                        onOpenCreateScreen = { viewModel.showCreateScreen.value = true },
+                                        onJumpToSecurity = { viewModel.currentTabOrdinal.value = DriftTab.SETTINGS.ordinal }
                                     )
                                     DriftTab.SEARCH -> SearchScreen(viewModel)
                                     DriftTab.FEEDS -> FeedsScreen(viewModel)
                                     DriftTab.REMOTE -> WebUiScreen(viewModel)
                                     DriftTab.SETTINGS -> SettingsScreen(
                                         viewModel = viewModel,
-                                        onOpenEventLog = { showEventLogScreen = true }
+                                        onOpenEventLog = { viewModel.showEventLogScreen.value = true }
                                     )
                                 }
                             }
@@ -204,7 +205,7 @@ fun DriftApp(viewModel: DriftViewModel) {
             initialMagnet = magnet,
             initialTorrentBytes = bytes,
             onDismiss = {
-                showAddSheet = false
+                viewModel.showAddSheet.value = false
                 viewModel.consumeIncomingAdd()
             }
         )

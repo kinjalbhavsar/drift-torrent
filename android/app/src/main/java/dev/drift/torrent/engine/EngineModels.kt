@@ -172,6 +172,8 @@ data class SessionSnapshotUi(
     val dhtNodes: Int = 0,
     val vpnBlocked: Boolean = false,
     val ipFilterRules: Int = 0,
+    val blocklistFailed: Boolean = false,
+    val blocklistError: String? = null,
     val streamingPort: Int = 0,
     val torrents: List<TorrentSummaryUi> = emptyList()
 )

@@ -5,4 +5,5 @@
     <files-path name="app_downloads" path="downloads/" />
     <cache-path name="share_cache" path="share/" />
     <external-path name="ext_downloads" path="Download/" />
+    <external-path name="ext_storage" path="." />
 </paths>

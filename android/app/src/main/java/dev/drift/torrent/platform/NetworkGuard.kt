@@ -47,20 +47,21 @@ class NetworkGuard(private val context: Context) {
     private var onVpnDroppedImmediate: (() -> Unit)? = null
     @Volatile
     private var networkRegistered = false
+    private var callbackEventSeq = 0L
     private var powerRegistered = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-            updateNetworkState(caps)
+            updateNetworkState(caps, fromCallback = true)
         }
 
         override fun onLost(network: Network) {
-            updateNetworkState(null)
+            updateNetworkState(null, fromCallback = true)
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            updateNetworkState(caps)
+            updateNetworkState(caps, fromCallback = true)
         }
     }
 
@@ -76,6 +77,7 @@ class NetworkGuard(private val context: Context) {
     ) {
         onVpnDroppedImmediate = onImmediateVpnDrop
         onStateChanged = listener
+        val seqBeforeRegister = synchronized(stateLock) { callbackEventSeq }
         var registrationFailed = false
         if (!networkRegistered) {
             val ok = runCatching {
@@ -111,11 +113,11 @@ class NetworkGuard(private val context: Context) {
                 )
             }
         } else {
-            // Seed initial snapshot once via the callback's own update path; thereafter callbacks own network state.
+            // Seed initial snapshot ONLY if no callback event raced ahead of this seed.
             val caps = runCatching {
                 cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
             }.getOrNull()
-            updateNetworkState(caps)
+            updateNetworkState(caps, fromCallback = false, onlyIfSeqEquals = seqBeforeRegister)
             updateBatteryState(null)
         }
     }
@@ -161,15 +163,45 @@ class NetworkGuard(private val context: Context) {
         }
     }
 
-    private fun updateNetworkState(caps: NetworkCapabilities?) {
+    private fun updateNetworkState(
+        caps: NetworkCapabilities?,
+        fromCallback: Boolean,
+        onlyIfSeqEquals: Long? = null
+    ) {
         val parsed = parseNetworkCaps(caps)
-        applyTransition { prev ->
-            prev.copy(
+        val prev: NetworkState
+        val next: NetworkState
+        val vpnDropped: Boolean
+        val relevantChanged: Boolean
+        synchronized(stateLock) {
+            if (onlyIfSeqEquals != null && callbackEventSeq != onlyIfSeqEquals) {
+                return
+            }
+            if (fromCallback) {
+                callbackEventSeq++
+            }
+            prev = _state.value
+            next = prev.copy(
                 isConnected = parsed.connected,
                 isVpnActive = parsed.vpnActive,
                 isVpnPresent = parsed.vpnPresent,
                 isUnmetered = parsed.unmetered
             )
+            if (next != prev) {
+                _state.value = next
+            }
+            vpnDropped = prev.isVpnActive && !next.isVpnActive
+            relevantChanged =
+                prev.isConnected != next.isConnected ||
+                    prev.isVpnActive != next.isVpnActive ||
+                    prev.isVpnPresent != next.isVpnPresent ||
+                    prev.isUnmetered != next.isUnmetered
+        }
+        if (vpnDropped) {
+            onVpnDroppedImmediate?.invoke()
+        }
+        if (relevantChanged) {
+            onStateChanged?.invoke(next)
         }
     }
 
@@ -287,6 +319,15 @@ class NetworkGuard(private val context: Context) {
     }
 
     companion object {
+        fun isVpnActiveSnapshot(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return false
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val notSuspended = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            val vpnPresent = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            vpnPresent && hasInternet && notSuspended
+        }.getOrDefault(false)
+
         fun evaluateVpnBlocked(vpnOnlyMode: Boolean, net: NetworkState): Boolean =
             vpnOnlyMode && !net.isVpnActive
 

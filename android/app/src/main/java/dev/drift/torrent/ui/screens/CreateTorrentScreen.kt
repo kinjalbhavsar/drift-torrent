@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.drift.torrent.R
 import dev.drift.torrent.engine.CreateTorrentResultUi
 import dev.drift.torrent.engine.TorrentVersionModel
@@ -87,9 +88,10 @@ fun CreateTorrentScreen(
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
-    var sourcePath by remember { mutableStateOf("") }
-    var sourceLabel by remember { mutableStateOf("") }
-    var tempCacheRoot by remember { mutableStateOf<File?>(null) }
+    val sourcePath by viewModel.createSourcePath.collectAsStateWithLifecycle()
+    val sourceLabel by viewModel.createSourceLabel.collectAsStateWithLifecycle()
+    val tempCacheRootPath by viewModel.createTempCacheRootPath.collectAsStateWithLifecycle()
+    val tempCacheRoot = tempCacheRootPath?.let { File(it) }
     var nameOverride by remember { mutableStateOf("") }
     var trackersText by remember { mutableStateOf("udp://tracker.opentrackr.org:1337/announce") }
     var comment by remember { mutableStateOf("") }
@@ -100,6 +102,7 @@ fun CreateTorrentScreen(
     var pieceSize by remember { mutableLongStateOf(0L) }
     var busy by remember { mutableStateOf(false) }
     var hashingInFlight by remember { mutableStateOf(false) }
+    var disposedDuringHash by remember { mutableStateOf(false) }
     var busyStatus by remember { mutableStateOf("Hashing pieces…") }
     var errorText by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<CreateTorrentResultUi?>(null) }
@@ -131,6 +134,22 @@ fun CreateTorrentScreen(
         }
     }
 
+    fun allocateUniqueDir(parent: File, requestedName: String, cacheRoot: File): File {
+        var candidate = File(parent, requestedName)
+        var suffix = 1
+        while (true) {
+            if (!StorageHelper.isWithinDir(cacheRoot, candidate)) {
+                error("Unsafe destination directory outside staging directory")
+            }
+            if (!candidate.exists() && candidate.mkdirs()) {
+                return candidate
+            }
+            if (suffix > 999) error("Too many folder collisions for '$requestedName'")
+            candidate = File(parent, "$requestedName ($suffix)")
+            suffix++
+        }
+    }
+
     fun copyStreamCheckingSpace(input: java.io.InputStream, dst: File, cacheRoot: File) {
         if (!StorageHelper.isWithinDir(cacheRoot, dst)) {
             error("Unsafe destination path outside staging directory")
@@ -158,11 +177,15 @@ fun CreateTorrentScreen(
         val cacheTarget = File(context.cacheDir, "create_src")
         onDispose {
             val changingConfig = (context as? android.app.Activity)?.isChangingConfigurations == true
-            // Do not delete staged source files while Rust piece hashing is actively reading them.
-            if (!changingConfig && !hashingInFlight) {
+            val isLocked = (context.applicationContext as? dev.drift.torrent.DriftApplication)?.isLockedNow() == true
+            // Preserve staged source while rotating, temporarily locked, or actively hashing.
+            if (!changingConfig && !isLocked && !hashingInFlight) {
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     runCatching { cacheTarget.deleteRecursively() }
                 }
+                viewModel.createTempCacheRootPath.value = null
+            } else if (hashingInFlight && !changingConfig && !isLocked) {
+                disposedDuringHash = true
             }
         }
     }
@@ -201,9 +224,9 @@ fun CreateTorrentScreen(
                     } ?: error("Cannot read selected file")
                     Triple(cacheDir, dst.absolutePath, rawName)
                 }
-                tempCacheRoot = res.first
-                sourcePath = res.second
-                sourceLabel = res.third
+                viewModel.createTempCacheRootPath.value = res.first.absolutePath
+                viewModel.createSourcePath.value = res.second
+                viewModel.createSourceLabel.value = res.third
                 errorText = null
                 succeeded = true
             } catch (t: Throwable) {
@@ -237,21 +260,13 @@ fun CreateTorrentScreen(
                     cacheRoot.mkdirs()
                     val rawFolder = rootDoc.name ?: "folder"
                     val folderName = sanitizeSafSegment(rawFolder, "folder")
-                    val targetDir = File(cacheRoot, folderName)
-                    if (!StorageHelper.isWithinDir(cacheRoot, targetDir)) {
-                        error("Unsafe source folder name")
-                    }
-                    targetDir.mkdirs()
+                    val targetDir = allocateUniqueDir(cacheRoot, folderName, cacheRoot)
                     fun copyDoc(doc: DocumentFile, dstDir: File) {
                         doc.listFiles().forEach { child ->
                             val rawChild = child.name ?: error("Folder contains an unnamed unreadable entry")
                             val nm = sanitizeSafSegment(rawChild, "item")
-                            val childDst = File(dstDir, nm)
-                            if (!StorageHelper.isWithinDir(cacheRoot, childDst)) {
-                                error("Unsafe entry path in selected folder")
-                            }
                             if (child.isDirectory) {
-                                childDst.mkdirs()
+                                val childDst = allocateUniqueDir(dstDir, nm, cacheRoot)
                                 copyDoc(child, childDst)
                             } else if (child.isFile) {
                                 val uniqueDst = allocateUniqueFile(dstDir, nm, cacheRoot)
@@ -264,9 +279,9 @@ fun CreateTorrentScreen(
                     copyDoc(rootDoc, targetDir)
                     Triple(cacheRoot, targetDir.absolutePath, rawFolder)
                 }
-                tempCacheRoot = res.first
-                sourcePath = res.second
-                sourceLabel = "Folder: ${res.third}"
+                viewModel.createTempCacheRootPath.value = res.first.absolutePath
+                viewModel.createSourcePath.value = res.second
+                viewModel.createSourceLabel.value = "Folder: ${res.third}"
                 errorText = null
                 succeeded = true
             } catch (t: Throwable) {
@@ -321,9 +336,9 @@ fun CreateTorrentScreen(
                 value = sourcePath,
                 onValueChange = {
                     if (dev.drift.torrent.BuildConfig.IS_FOSS) {
-                        sourcePath = it
-                        sourceLabel = ""
-                        tempCacheRoot = null
+                        viewModel.createSourcePath.value = it
+                        viewModel.createSourceLabel.value = ""
+                        viewModel.createTempCacheRootPath.value = null
                     }
                 },
                 readOnly = !dev.drift.torrent.BuildConfig.IS_FOSS,
@@ -447,12 +462,13 @@ fun CreateTorrentScreen(
                 enabled = !busy && sourcePath.isNotBlank(),
                 onClick = {
                     val srcTrimmed = sourcePath.trim()
-                    if (StorageHelper.isInternalAppPrivatePath(context, srcTrimmed)) {
+                    if (StorageHelper.isInternalAppPrivatePath(context, srcTrimmed, allowCreateStaging = true)) {
                         errorText = "Cannot create a torrent from internal app-private files"
                         return@Button
                     }
                     busy = true
                     hashingInFlight = true
+                    disposedDuringHash = false
                     busyStatus = "Hashing pieces…"
                     errorText = null
                     val selectedVersion = version
@@ -462,11 +478,7 @@ fun CreateTorrentScreen(
                             val outDir = StorageHelper.defaultDownloadDir(context)
                             val srcFile = File(srcTrimmed)
                             val rawBase = nameOverride.ifBlank { srcFile.name.ifBlank { "torrent" } }
-                            val baseName = rawBase
-                                .replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                                .replace("..", "_")
-                                .trim { it == '.' || it.isWhitespace() }
-                                .ifBlank { "torrent" }
+                            val baseName = sanitizeSafSegment(rawBase, "torrent")
                             val effectiveNameOverride = if (nameOverride.isNotBlank()) baseName else null
                             var outFile = File(outDir, "$baseName.torrent")
                             var suffix = 1
@@ -533,7 +545,7 @@ fun CreateTorrentScreen(
                                     }
                                 }
                                 if (postResult.isSuccess) {
-                                    tempCacheRoot = null
+                                    viewModel.createTempCacheRootPath.value = null
                                     viewModel.notifyMessage("Created ${outFile.name}")
                                 } else {
                                     errorText = "Created .torrent, but post-processing failed: ${postResult.exceptionOrNull()?.message}"
@@ -543,6 +555,12 @@ fun CreateTorrentScreen(
                             }
                         } finally {
                             hashingInFlight = false
+                            if (disposedDuringHash && activeCacheRoot != null) {
+                                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                                    runCatching { activeCacheRoot.deleteRecursively() }
+                                }
+                                viewModel.createTempCacheRootPath.value = null
+                            }
                             busy = false
                         }
                     }

@@ -48,11 +48,6 @@ class RssSyncWorker(
             if (feeds.isEmpty()) {
                 return@withLock Result.success()
             }
-            val settings = app.settingsRepo.current()
-            val net = app.networkGuard.refreshAndGet()
-            if (NetworkGuard.evaluateVpnBlocked(settings.vpnOnlyMode, net)) {
-                return@withLock Result.retry()
-            }
             val force = inputData.getBoolean(KEY_FORCE, false)
             val now = System.currentTimeMillis()
             val dueFeeds = feeds.filter { feed ->
@@ -62,8 +57,17 @@ class RssSyncWorker(
             if (dueFeeds.isEmpty()) {
                 return@withLock Result.success()
             }
+            val settings = app.settingsRepo.current()
+            if (settings.vpnOnlyMode && !app.engineRepo.isStarted() &&
+                !NetworkGuard.isVpnActiveSnapshot(applicationContext)
+            ) {
+                return@withLock Result.retry()
+            }
             app.engineRepo.ensureStarted()
             val engine = app.engineRepo.awaitReady() ?: return@withLock Result.retry()
+            if (NetworkGuard.evaluateVpnBlocked(settings.vpnOnlyMode, app.networkGuard.state.value)) {
+                return@withLock Result.retry()
+            }
 
             for (feed in dueFeeds) {
                 var filterErr: String? = null
@@ -77,9 +81,10 @@ class RssSyncWorker(
                     val items = RssParser.parse(xml)
                     val filter = RssParser.CompiledFilter(feed.includeRegex, feed.excludeRegex)
                     filterErr = filter.validationError
-                    for (entry in items) {
+                    val matchFlags = filter.matchBatch(items.map { it.title })
+                    items.forEachIndexed { idx, entry ->
                         val existing = itemDao.findByFeedAndGuid(feed.id, entry.guid)
-                        val matched = filter.matches(entry.title)
+                        val matched = matchFlags.getOrElse(idx) { false }
                         val rowId = if (existing != null) {
                             if (existing.matched != matched || existing.title != entry.title || existing.link != entry.link) {
                                 itemDao.updateItemMatch(existing.id, entry.title, entry.link, matched)
