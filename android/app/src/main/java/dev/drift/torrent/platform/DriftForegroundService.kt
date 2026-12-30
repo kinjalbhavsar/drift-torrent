@@ -102,8 +102,9 @@ class DriftForegroundService : Service() {
                 val webUi = app.engineRepo.webUiStatus.value
                 val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
                 val active = snap.torrents.filter { it.state.isActive }
+                val hasActiveExports = app.engineRepo.hasActiveExports()
                 val webUiOnlyMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                if (active.isNotEmpty()) {
+                if (active.isNotEmpty() || hasActiveExports) {
                     val nowMs = android.os.SystemClock.elapsedRealtime()
                     if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                         acquireLocks()
@@ -116,7 +117,7 @@ class DriftForegroundService : Service() {
                 val shouldStayAlive = if (webUiOnlyMode) {
                     webUi.running
                 } else {
-                    TransferCoordinator.needsBackground(snap, webUi.running)
+                    TransferCoordinator.needsBackground(snap, webUi.running, hasActiveExports)
                 }
                 if (!shouldStayAlive) {
                     mainHandler.post { stopSelfSafely(gen, startId) }
@@ -127,6 +128,13 @@ class DriftForegroundService : Service() {
                         this@DriftForegroundService,
                         getString(R.string.alert_vpn_disconnected),
                         "Kill switch active — waiting for VPN",
+                        null,
+                        pauseAction = false
+                    )
+                    active.isEmpty() && hasActiveExports && !webUiOnlyMode -> NotificationChannels.buildTransferNotification(
+                        this@DriftForegroundService,
+                        "Exporting completed files…",
+                        "Finishing SAF export",
                         null,
                         pauseAction = false
                     )

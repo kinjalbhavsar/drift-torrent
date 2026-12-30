@@ -82,7 +82,10 @@ fun FeedsScreen(viewModel: DriftViewModel) {
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.handleWatchedFolderPick(context, uri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.WatchFolder(uri)
+        )
     }
 
     LazyColumn(

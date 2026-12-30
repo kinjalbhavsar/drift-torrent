@@ -173,7 +173,7 @@ object TransferCoordinator {
     fun needsBackground(
         snap: dev.drift.torrent.engine.SessionSnapshotUi,
         webUiRunning: Boolean,
-        hasActiveExports: Boolean = false
+        hasActiveExports: Boolean
     ): Boolean = hasUserWantedTransfers(snap) || webUiRunning || hasActiveExports
 
     fun ensureBackgroundActive(

@@ -28,9 +28,58 @@ import java.util.concurrent.ConcurrentHashMap
  * DISPLAY_NAME resolution, sensitive clipboard flags, recursive SAF export, and risky-file checks.
  */
 object StorageHelper {
-    private val activeSafTempNames = ConcurrentHashMap.newKeySet<String>()
-    private val sweptSafTrees = ConcurrentHashMap.newKeySet<String>()
-    private val orphanedDriftPartRegex = Regex("^\\.drift-part-[0-9a-f]{8}-.+$")
+    private const val SAF_JOURNAL_PREFS = "drift_saf_part_journal"
+    private const val KEY_PENDING_URIS = "pending_uris"
+    private val safJournalLock = Any()
+    private val activeSafTempUris = ConcurrentHashMap.newKeySet<String>()
+
+    private fun recordSafTempUri(context: Context, uriStr: String) {
+        activeSafTempUris.add(uriStr)
+        synchronized(safJournalLock) {
+            val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
+            val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toMutableSet() ?: mutableSetOf()
+            next.add(uriStr)
+            prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+        }
+    }
+
+    private fun removeSafTempUri(context: Context, uriStr: String) {
+        synchronized(safJournalLock) {
+            val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
+            val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toMutableSet() ?: return
+            if (next.remove(uriStr)) {
+                prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+            }
+        }
+    }
+
+    /**
+     * Deletes only Drift-created incomplete SAF temp documents recorded in our durable URI journal
+     * that are not currently active in-memory. Never deletes user files by filename pattern.
+     */
+    fun sweepOrphanedSafTempFiles(context: Context) {
+        val snapshot = synchronized(safJournalLock) {
+            val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
+            prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toSet().orEmpty()
+        }
+        for (uriStr in snapshot) {
+            if (activeSafTempUris.contains(uriStr)) continue
+            val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+            if (uri == null) {
+                removeSafTempUri(context, uriStr)
+                continue
+            }
+            val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
+            if (doc == null || !doc.exists()) {
+                removeSafTempUri(context, uriStr)
+                continue
+            }
+            val deleted = runCatching { doc.delete() }.getOrDefault(false)
+            if (deleted || !doc.exists()) {
+                removeSafTempUri(context, uriStr)
+            }
+        }
+    }
 
     private val HIGH_RISK_EXTENSIONS = setOf(
         "apk", "apks", "apkm", "xapk", "aab", "apex",
@@ -179,14 +228,17 @@ object StorageHelper {
         context: Context,
         treeUri: Uri,
         sourceFile: File,
-        relativePath: String = sourceFile.name
+        relativePath: String = sourceFile.name,
+        shouldContinue: () -> Boolean = { true }
     ): Boolean {
+        if (!shouldContinue()) return false
         if (!sourceFile.exists() || !sourceFile.isFile) return false
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return false
         val segments = relativePath.split('/').filter { it.isNotBlank() && it != "." && it != ".." }
         if (segments.isEmpty()) return false
         var dir = root
         for (i in 0 until segments.lastIndex) {
+            if (!shouldContinue()) return false
             val seg = segments[i]
             val existingDir = dir.findFile(seg)
             dir = when {
@@ -202,29 +254,21 @@ object StorageHelper {
         var finalName = requestedName
         var suffix = 1
         while (dir.findFile(finalName) != null) {
-            if (suffix > 999) return false
+            if (!shouldContinue() || suffix > 999) return false
             finalName = "$stem ($suffix)$ext"
             suffix++
         }
-        val dirKey = dir.uri.toString()
-        if (sweptSafTrees.add(dirKey)) {
-            runCatching {
-                dir.listFiles().forEach { child ->
-                    val name = child.name ?: return@forEach
-                    if (child.isFile && orphanedDriftPartRegex.matches(name) && !activeSafTempNames.contains(name)) {
-                        runCatching { child.delete() }
-                    }
-                }
-            }
-        }
         val tempName = ".drift-part-${java.util.UUID.randomUUID().toString().take(8)}-$finalName"
-        activeSafTempNames.add(tempName)
         var tempDoc: DocumentFile? = null
+        var tempUriStr: String? = null
         var finalized = false
         try {
+            if (!shouldContinue()) return false
             tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
+            val uriStr = tempDoc.uri.toString()
+            tempUriStr = uriStr
+            recordSafTempUri(context, uriStr)
             if (!tempDoc.isFile) {
-                runCatching { tempDoc.delete() }
                 return false
             }
             val expectedLen = sourceFile.length()
@@ -244,11 +288,21 @@ object StorageHelper {
                         }
                     }
                     java.io.FileOutputStream(fd.fileDescriptor).use { out ->
-                        sourceFile.inputStream().use { input -> input.copyTo(out) }
+                        sourceFile.inputStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                if (!shouldContinue()) error("Export cancelled")
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        if (!shouldContinue()) error("Export cancelled")
                         out.flush()
                         runCatching { fd.fileDescriptor.sync() }
                     }
                 }
+                if (!shouldContinue()) return@runCatching false
                 val renamed = runCatching {
                     android.provider.DocumentsContract.renameDocument(
                         context.contentResolver,
@@ -266,10 +320,16 @@ object StorageHelper {
                 false
             }
         } finally {
+            var deleted = false
             if (!finalized && tempDoc != null) {
-                runCatching { tempDoc.delete() }
+                deleted = runCatching { tempDoc.delete() }.getOrDefault(false)
             }
-            activeSafTempNames.remove(tempName)
+            if (tempUriStr != null) {
+                if (finalized || deleted || tempDoc?.exists() != true) {
+                    removeSafTempUri(context, tempUriStr)
+                }
+                activeSafTempUris.remove(tempUriStr)
+            }
         }
     }
 

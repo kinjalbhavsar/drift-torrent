@@ -157,6 +157,7 @@ class MediaPlayerActivity : AppCompatActivity() {
                 lockedState = shouldLock
                 if (shouldLock) {
                     exo.playWhenReady = false
+                    dismissPlayerControllerNow()
                 }
             }
         }
@@ -178,7 +179,7 @@ class MediaPlayerActivity : AppCompatActivity() {
 
             LaunchedEffect(lockedState) {
                 if (lockedState) {
-                    playerViewRef?.get()?.hideController()
+                    dismissPlayerControllerNow()
                 }
             }
 
@@ -404,6 +405,15 @@ class MediaPlayerActivity : AppCompatActivity() {
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun dismissPlayerControllerNow() {
+        val pv = playerViewRef?.get() ?: return
+        pv.hideController()
+        // Cycling useController tears down Media3's internal settingsWindow PopupWindow synchronously.
+        pv.useController = false
+        pv.useController = true
+    }
+
     override fun onStart() {
         super.onStart()
         val app = application as DriftApplication
@@ -411,6 +421,7 @@ class MediaPlayerActivity : AppCompatActivity() {
         if (app.isLockedNow()) {
             lockedState = true
             player?.playWhenReady = false
+            dismissPlayerControllerNow()
         }
         if (lockStateLoaded && lockedState) {
             promptUnlock(app)

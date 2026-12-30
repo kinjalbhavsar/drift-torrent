@@ -311,4 +311,78 @@ class DriftViewModelTest {
 
         job.cancel()
     }
+
+    @Test
+    fun addTorrentDraftEqualityAndResetClearsInFlightState() = runTest {
+        val d1 = dev.drift.torrent.ui.viewmodel.AddTorrentDraft(
+            magnetOrUrlInput = "https://example.com/a.torrent",
+            torrentBytes = byteArrayOf(1, 2, 3),
+            fetchingUrl = true
+        )
+        val d2 = dev.drift.torrent.ui.viewmodel.AddTorrentDraft(
+            magnetOrUrlInput = "https://example.com/a.torrent",
+            torrentBytes = byteArrayOf(1, 2, 3),
+            fetchingUrl = true
+        )
+        assertEquals(d1, d2)
+        assertEquals(d1.hashCode(), d2.hashCode())
+
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            ioDispatcher = testDispatcher
+        )
+        vm.updateAddTorrentDraft { d1 }
+        vm.resetAddTorrentDraft(defaultSaveDir = "/downloads")
+        assertEquals("/downloads", vm.addTorrentDraft.value.saveDir)
+        assertEquals("", vm.addTorrentDraft.value.magnetOrUrlInput)
+        assertTrue(!vm.addTorrentDraft.value.fetchingUrl)
+        assertEquals(null, vm.addTorrentDraft.value.torrentBytes)
+    }
+
+    @Test
+    fun createTorrentDraftCancelResetAndFossManualPath() = runTest {
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            ioDispatcher = testDispatcher
+        )
+        vm.createSourcePath.value = "/tmp/cache/create_src/uuid/a.iso"
+        vm.createSourceLabel.value = "a.iso"
+        vm.createTempCacheRootPath.value = "/tmp/cache/create_src/uuid"
+        vm.updateCreateTorrentDraft { it.copy(nameOverride = "custom", comment = "hi", busy = true) }
+
+        vm.onFossManualCreatePathChanged("/sdcard/Download/manual.iso")
+        assertEquals("/sdcard/Download/manual.iso", vm.createSourcePath.value)
+        assertEquals("", vm.createSourceLabel.value)
+        assertEquals(null, vm.createTempCacheRootPath.value)
+        assertTrue(!vm.createTorrentDraft.value.busy)
+
+        vm.cancelCreateStagingAndReset()
+        assertEquals("", vm.createSourcePath.value)
+        assertEquals("", vm.createTorrentDraft.value.nameOverride)
+        assertEquals("", vm.createTorrentDraft.value.comment)
+    }
+
+    @Test
+    fun transferCoordinatorNeedsBackgroundForActiveExports() {
+        val emptySnap = SessionSnapshotUi()
+        assertTrue(!dev.drift.torrent.platform.TransferCoordinator.needsBackground(emptySnap, webUiRunning = false, hasActiveExports = false))
+        assertTrue(dev.drift.torrent.platform.TransferCoordinator.needsBackground(emptySnap, webUiRunning = false, hasActiveExports = true))
+        assertTrue(dev.drift.torrent.platform.TransferCoordinator.needsBackground(emptySnap, webUiRunning = true, hasActiveExports = false))
+    }
 }

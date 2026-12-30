@@ -156,7 +156,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             LaunchedEffect(unlocked, lockedState, lockStateLoaded) {
-                if (unlocked && !lockedState && lockStateLoaded) consumePendingIntent()
+                if (unlocked && !lockedState && lockStateLoaded) {
+                    consumePendingIntent()
+                    viewModel.consumePendingPickerAction(this@MainActivity)
+                }
             }
 
             LaunchedEffect(hasTorrents, unlocked, lockedState, lockStateLoaded) {
@@ -345,23 +348,41 @@ class MainActivity : AppCompatActivity() {
                     // Read .torrent URI off main thread with strict 16 MB cap and interruptible 10s timeout.
                     lifecycleScope.launch {
                         val cancelSignal = android.os.CancellationSignal()
+                        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
                         val streamRef = java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null)
                         val readJob = lifecycleScope.async(Dispatchers.IO) {
                             runCatching {
-                                val afd = runCatching {
+                                val afd = try {
                                     contentResolver.openAssetFileDescriptor(uri, "r", cancelSignal)
-                                }.getOrNull()
+                                } catch (_: android.os.OperationCanceledException) {
+                                    return@runCatching null
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (timedOut.get()) {
+                                    runCatching { afd?.close() }
+                                    return@runCatching null
+                                }
                                 if (afd != null) {
                                     afd.use { descriptor ->
                                         val input = descriptor.createInputStream()
                                         streamRef.set(input)
+                                        if (timedOut.get()) {
+                                            runCatching { streamRef.getAndSet(null)?.close() }
+                                            return@runCatching null
+                                        }
                                         input.use {
                                             StorageHelper.readBounded(it, 16L * 1024L * 1024L)
                                         }
                                     }
                                 } else {
+                                    if (timedOut.get()) return@runCatching null
                                     val input = contentResolver.openInputStream(uri) ?: return@runCatching null
                                     streamRef.set(input)
+                                    if (timedOut.get()) {
+                                        runCatching { streamRef.getAndSet(null)?.close() }
+                                        return@runCatching null
+                                    }
                                     input.use {
                                         StorageHelper.readBounded(it, 16L * 1024L * 1024L)
                                     }
@@ -373,9 +394,12 @@ class MainActivity : AppCompatActivity() {
                                 readJob.await()
                             }
                         } finally {
-                            runCatching { cancelSignal.cancel() }
-                            runCatching { streamRef.getAndSet(null)?.close() }
+                            timedOut.set(true)
                             readJob.cancel()
+                            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                                runCatching { cancelSignal.cancel() }
+                                runCatching { streamRef.getAndSet(null)?.close() }
+                            }
                         }
                         if (bytes != null && bytes.isNotEmpty()) {
                             viewModel.inspectTorrentBytes(bytes)

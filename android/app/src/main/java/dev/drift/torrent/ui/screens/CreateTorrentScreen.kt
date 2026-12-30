@@ -126,14 +126,25 @@ fun CreateTorrentScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.stageCreateTorrentFile(context, uri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.CreateSourceFile(uri)
+        )
     }
 
     val pickSourceFolder = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri == null) return@rememberLauncherForActivityResult
-        viewModel.stageCreateTorrentFolder(context, treeUri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.CreateSourceFolder(treeUri)
+        )
+    }
+
+    androidx.activity.compose.BackHandler {
+        viewModel.cancelCreateStagingAndReset()
+        onBack()
     }
 
     Scaffold(
@@ -141,7 +152,10 @@ fun CreateTorrentScreen(
             TopAppBar(
                 title = { Text("Create .torrent") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        viewModel.cancelCreateStagingAndReset()
+                        onBack()
+                    }) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
                     }
                 }
@@ -174,9 +188,7 @@ fun CreateTorrentScreen(
                 value = sourcePath,
                 onValueChange = {
                     if (dev.drift.torrent.BuildConfig.IS_FOSS) {
-                        viewModel.createSourcePath.value = it
-                        viewModel.createSourceLabel.value = ""
-                        viewModel.createTempCacheRootPath.value = null
+                        viewModel.onFossManualCreatePathChanged(it)
                     }
                 },
                 readOnly = !dev.drift.torrent.BuildConfig.IS_FOSS,

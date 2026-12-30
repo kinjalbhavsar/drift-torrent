@@ -110,4 +110,27 @@ class StorageHelperTest {
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, File(context.cacheDir, "other/file.iso").absolutePath, allowCreateStaging = true))
         assertTrue(StorageHelper.isInternalAppPrivatePath(context, context.cacheDir.absolutePath, allowCreateStaging = true))
     }
+
+    @Test
+    fun sweepOrphanedSafTempFilesNeverDeletesUnjournaledFiles() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val tempDir = Files.createTempDirectory("drift-saf-journal").toFile()
+        try {
+            // File matching the legacy name regex must NEVER be deleted without a journal entry.
+            val userLikeFile = File(tempDir, ".drift-part-deadbeef-notes.txt").apply {
+                writeText("keep me")
+            }
+            // Stale bogus journal entry should be pruned safely without crashing.
+            val prefs = context.getSharedPreferences("drift_saf_part_journal", Context.MODE_PRIVATE)
+            prefs.edit().putStringSet("pending_uris", setOf("content://invalid.authority/doc/123")).commit()
+
+            StorageHelper.sweepOrphanedSafTempFiles(context)
+
+            assertTrue("Unjournaled user file must not be deleted", userLikeFile.exists())
+            val remaining = prefs.getStringSet("pending_uris", emptySet()).orEmpty()
+            assertTrue("Non-existent journal URI should be pruned", remaining.isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

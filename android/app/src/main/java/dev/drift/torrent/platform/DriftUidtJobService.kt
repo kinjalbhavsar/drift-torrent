@@ -58,7 +58,8 @@ class DriftUidtJobService : JobService() {
                     val vpnBlocked = snap.torrents.any { it.state == TorrentStatus.BLOCKED_BY_VPN }
                     val active = snap.torrents.filter { it.state.isActive }
                     val webUiRunning = app.engineRepo.webUiStatus.value.running
-                    if (active.isNotEmpty()) {
+                    val hasActiveExports = app.engineRepo.hasActiveExports()
+                    if (active.isNotEmpty() || hasActiveExports) {
                         val nowMs = android.os.SystemClock.elapsedRealtime()
                         if (!locksHeld() || nowMs - lastWakeRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                             acquireLocks()
@@ -68,7 +69,7 @@ class DriftUidtJobService : JobService() {
                         releaseLocks()
                         lastWakeRenewMs = 0L
                     }
-                    if (!TransferCoordinator.needsBackground(snap, webUiRunning)) {
+                    if (!TransferCoordinator.needsBackground(snap, webUiRunning, hasActiveExports)) {
                         completedNaturally = true
                         break
                     }
@@ -78,6 +79,15 @@ class DriftUidtJobService : JobService() {
                             params,
                             getString(R.string.alert_vpn_disconnected),
                             "Kill switch active — waiting for VPN",
+                            null,
+                            pauseAction = false
+                        )
+                    } else if (active.isEmpty() && hasActiveExports) {
+                        updateNotif(
+                            gen,
+                            params,
+                            "Exporting completed files…",
+                            "Finishing SAF export",
                             null,
                             pauseAction = false
                         )

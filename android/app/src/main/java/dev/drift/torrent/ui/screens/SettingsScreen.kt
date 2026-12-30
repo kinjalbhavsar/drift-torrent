@@ -61,7 +61,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -117,7 +116,6 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val noPickerMsg = stringResource(R.string.no_file_picker_available)
-    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val s = state.settings
     val systemDark = isSystemInDarkTheme()
@@ -141,39 +139,40 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.importBlocklistFromPickedUri(context, uri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.ImportBlocklist(uri)
+        )
     }
 
     val safExportPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val granted = runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-        }.isSuccess
-        if (!granted) {
-            viewModel.notifyMessage("Could not persist SAF folder permission")
-            return@rememberLauncherForActivityResult
-        }
-        viewModel.updateSettings { it.copy(safExportTreeUri = uri.toString()) }
-        viewModel.notifyMessage("SAF export folder updated")
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.SelectSafExportTree(uri)
+        )
     }
 
     val createBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.pendingBackupUri.value = uri.toString()
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.BackupDestination(uri)
+        )
     }
 
     val openBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.loadRestoreBackupFromUri(context, uri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.RestoreBackup(uri)
+        )
     }
 
     val storageSummary by produceState(initialValue = Pair("", -1L), key1 = s.customSaveDir) {

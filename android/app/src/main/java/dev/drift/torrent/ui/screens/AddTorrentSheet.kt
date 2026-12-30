@@ -43,7 +43,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +74,6 @@ fun AddTorrentSheet(
 ) {
     val context = LocalContext.current
     val noPickerMsg = stringResource(R.string.no_file_picker_available)
-    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -111,7 +109,11 @@ fun AddTorrentSheet(
 
     LaunchedEffect(incomingSeedKey) {
         val currentDraft = viewModel.addTorrentDraft.value
-        if (incomingSeedKey != null && currentDraft.seedKey != incomingSeedKey) {
+        val needsSeed = incomingSeedKey != null && (
+            currentDraft.seedKey != incomingSeedKey ||
+                (currentDraft.inspected == null && currentDraft.errorText == null)
+            )
+        if (needsSeed) {
             if (initialTorrentBytes != null) {
                 viewModel.updateAddTorrentDraft {
                     it.copy(
@@ -178,7 +180,10 @@ fun AddTorrentSheet(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.openTorrentFromUri(context, uri, intoDraftOnly = true)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.OpenTorrent(uri, intoDraftOnly = true)
+        )
     }
 
     val selectedBytes = remember(inspected, priorities) {
@@ -449,27 +454,14 @@ fun AddTorrentSheet(
                             )
                             onDismiss()
                         } else if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-                            viewModel.updateAddTorrentDraft { it.copy(fetchingUrl = true, errorText = null) }
-                            scope.launch {
-                                viewModel.fetchTorrentFromUrl(trimmed)
-                                    .onSuccess { fetched ->
-                                        viewModel.addTorrentBytes(
-                                            bytes = fetched,
-                                            saveDir = saveDir.ifBlank { null },
-                                            priorities = null,
-                                            sequential = sequential,
-                                            startNow = startImmediately,
-                                            tag = tagInput
-                                        )
-                                        viewModel.updateAddTorrentDraft { it.copy(fetchingUrl = false) }
-                                        onDismiss()
-                                    }
-                                    .onFailure { err ->
-                                        viewModel.updateAddTorrentDraft {
-                                            it.copy(fetchingUrl = false, errorText = err.message ?: "Failed to fetch .torrent URL")
-                                        }
-                                    }
-                            }
+                            viewModel.addTorrentFromUrlInDraft(
+                                url = trimmed,
+                                saveDir = saveDir.ifBlank { null },
+                                sequential = sequential,
+                                startNow = startImmediately,
+                                tag = tagInput,
+                                onAdded = onDismiss
+                            )
                         } else {
                             viewModel.updateAddTorrentDraft { it.copy(errorText = "Enter a valid magnet link, .torrent URL, or pick a file") }
                         }

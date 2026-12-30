@@ -94,8 +94,8 @@ jobs:
           apks = []
           for pattern in patterns:
               matched = sorted(glob.glob(pattern))
-              if not matched:
-                  print(f"FAIL: no APKs matched {pattern}", file=sys.stderr)
+              if len(matched) != 1:
+                  print(f"FAIL: expected exactly 1 APK for {pattern}, got {len(matched)}: {matched}", file=sys.stderr)
                   sys.exit(1)
               apks.extend(matched)
           needles = [

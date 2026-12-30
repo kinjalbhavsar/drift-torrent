@@ -75,9 +75,18 @@ class DriftEngineRepository(
     private val stateSyncMutex = Mutex()
     private val webUiMutex = Mutex()
     private val exportJobs = ConcurrentHashMap<String, Job>()
+    private val exportEpochs = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val exportFailures = ConcurrentHashMap<String, ExportFailureState>()
     private val exportedDoneCache = ConcurrentHashMap.newKeySet<String>()
     private val startInitiated = AtomicBoolean(false)
+
+    private fun currentExportEpoch(infoHash: String): Long =
+        exportEpochs[infoHash]?.get() ?: 0L
+
+    private fun bumpExportEpoch(infoHash: String): Long =
+        exportEpochs.computeIfAbsent(infoHash) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+
+    fun hasActiveExports(): Boolean = exportJobs.isNotEmpty()
 
     private val _snapshot = MutableStateFlow(SessionSnapshotUi())
     val snapshot: StateFlow<SessionSnapshotUi> = _snapshot.asStateFlow()
@@ -105,6 +114,7 @@ class DriftEngineRepository(
     private val notifiedErrors = mutableSetOf<String>()
     private val trackedDownloadingHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val previouslyCompleteHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val previouslyCompleteTotalBytes = ConcurrentHashMap<String, Long>()
     @Volatile
     private var lastVpnBlocked = false
     @Volatile
@@ -183,14 +193,16 @@ class DriftEngineRepository(
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun ensureStarted() {
         val currentDeferred = synchronized(startLock) {
-            if (!startInitiated.compareAndSet(false, true)) return
-            engineDeferredRef.get().let { existing ->
+            if (startInitiated.get()) return
+            val next = engineDeferredRef.get().let { existing ->
                 if (existing.isCancelled || (existing.isCompleted && existing.getCompletionExceptionOrNull() != null)) {
                     CompletableDeferred<EngineClient>().also { engineDeferredRef.set(it) }
                 } else {
                     existing
                 }
             }
+            startInitiated.set(true)
+            next
         }
         scope.launch {
             File(defaultSaveDir).mkdirs()
@@ -261,6 +273,7 @@ class DriftEngineRepository(
                 if (t.totalBytes > 0L && t.completedBytes >= t.totalBytes) {
                     synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }
                     previouslyCompleteHashes.add(t.infoHash)
+                    previouslyCompleteTotalBytes[t.infoHash] = t.totalBytes
                 }
             }
 
@@ -270,7 +283,7 @@ class DriftEngineRepository(
                 val nowEpoch = System.currentTimeMillis()
                 val nowElapsed = SystemClock.elapsedRealtime()
                 database.safExportAttemptDao().observeAll().first().forEach { row ->
-                    val deltaMs = (row.nextRetryEpochMs - nowEpoch).coerceAtLeast(0L)
+                    val deltaMs = (row.nextRetryEpochMs - nowEpoch).coerceIn(0L, 600_000L)
                     exportFailures["${row.infoHash}|${row.treeUri}"] = ExportFailureState(
                         attempts = row.attempts,
                         nextRetryElapsedMs = nowElapsed + deltaMs,
@@ -403,6 +416,7 @@ class DriftEngineRepository(
     }
 
     fun cleanupTorrentArtifacts(infoHash: String) {
+        bumpExportEpoch(infoHash)
         val prefix = "$infoHash|"
         exportJobs.entries.removeAll { (key, job) ->
             if (key.startsWith(prefix)) {
@@ -415,6 +429,8 @@ class DriftEngineRepository(
         exportFailures.keys.removeAll { it.startsWith(prefix) }
         exportedDoneCache.removeAll { it.startsWith(prefix) }
         previouslyCompleteHashes.remove(infoHash)
+        previouslyCompleteTotalBytes.remove(infoHash)
+        exportEpochs.remove(infoHash)
         synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
         synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
         trackedDownloadingHashes.remove(infoHash)
@@ -422,6 +438,7 @@ class DriftEngineRepository(
     }
 
     suspend fun clearSafExportStateForTorrent(infoHash: String) {
+        bumpExportEpoch(infoHash)
         val prefix = "$infoHash|"
         exportJobs.entries.removeAll { (key, job) ->
             if (key.startsWith(prefix)) {
@@ -589,6 +606,7 @@ class DriftEngineRepository(
         val inAppLocked = isInAppLocked()
         val liveHashes = snap.torrents.mapTo(HashSet()) { it.infoHash }
         previouslyCompleteHashes.retainAll(liveHashes)
+        previouslyCompleteTotalBytes.keys.retainAll(liveHashes)
         snap.torrents.forEach { t ->
             if (t.state == TorrentStatus.ERROR && synchronized(notifiedErrors) { notifiedErrors.add(t.infoHash) }) {
                 val body = if (inAppLocked) "A transfer encountered an error" else "${t.name}: ${t.errorMessage ?: "Unknown error"}"
@@ -601,11 +619,19 @@ class DriftEngineRepository(
             }
             val isComplete = t.totalBytes > 0L && t.completedBytes >= t.totalBytes
             if (!isComplete && previouslyCompleteHashes.remove(t.infoHash)) {
+                previouslyCompleteTotalBytes.remove(t.infoHash)
                 // Torrent transitioned from complete back to incomplete (e.g., WebUI unskipped a file).
                 clearSafExportStateForTorrent(t.infoHash)
+            } else if (isComplete) {
+                val prevTotal = previouslyCompleteTotalBytes[t.infoHash]
+                if (prevTotal != null && prevTotal != t.totalBytes) {
+                    // Wanted totalBytes changed while remaining complete (e.g., WebUI unskipped a fast/complete file).
+                    clearSafExportStateForTorrent(t.infoHash)
+                }
             }
             if (isComplete) {
                 previouslyCompleteHashes.add(t.infoHash)
+                previouslyCompleteTotalBytes[t.infoHash] = t.totalBytes
                 if (synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }) {
                     val body = if (inAppLocked) "A download has completed" else t.name
                     NotificationChannels.postAlert(
@@ -623,6 +649,7 @@ class DriftEngineRepository(
                     !exportedDoneCache.contains(failKey) &&
                     !exportJobs.containsKey(failKey)
                 ) {
+                    val myEpoch = currentExportEpoch(t.infoHash)
                     lateinit var job: Job
                     job = scope.launch(start = CoroutineStart.LAZY) {
                         try {
@@ -633,6 +660,7 @@ class DriftEngineRepository(
                                 return@launch
                             }
                             if (exportDao.exists(t.infoHash, safUriStr)) {
+                                if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) return@launch
                                 exportedDoneCache.add(failKey)
                                 exportFailures.remove(failKey)
                                 attemptDao.deleteForHash(t.infoHash)
@@ -643,7 +671,9 @@ class DriftEngineRepository(
                             val baseDir = File(t.saveDir)
                             val detail = runCatching { eng.torrentDetail(t.infoHash) }.getOrNull()
                             if (detail == null) {
-                                recordExportFailure(t.infoHash, safUriStr, failKey, t.name, "Could not inspect torrent files")
+                                if (isActive && currentExportEpoch(t.infoHash) == myEpoch) {
+                                    recordExportFailure(t.infoHash, safUriStr, failKey, t.name, "Could not inspect torrent files")
+                                }
                                 return@launch
                             }
                             val filesToExport = detail.files.filter {
@@ -654,7 +684,12 @@ class DriftEngineRepository(
                             }
                             var allOk = true
                             var exportedAny = false
+                            var aborted = false
                             for (f in filesToExport) {
+                                if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) {
+                                    aborted = true
+                                    break
+                                }
                                 if (exportFileDao.exists(t.infoHash, safUriStr, f.path)) {
                                     exportedAny = true
                                     continue
@@ -662,19 +697,37 @@ class DriftEngineRepository(
                                 val local = File(baseDir, f.path)
                                 if (!StorageHelper.isWithinDir(baseDir, local)) {
                                     allOk = false
-                                } else if (!StorageHelper.exportToSafTree(context, safUri, local, f.path)) {
-                                    allOk = false
                                 } else {
-                                    exportFileDao.insert(
-                                        dev.drift.torrent.data.db.ExportedFileEntity(
-                                            infoHash = t.infoHash,
-                                            treeUri = safUriStr,
-                                            relativePath = f.path,
-                                            exportedAtEpochMs = System.currentTimeMillis()
-                                        )
+                                    val ok = StorageHelper.exportToSafTree(
+                                        context = context,
+                                        treeUri = safUri,
+                                        sourceFile = local,
+                                        relativePath = f.path,
+                                        shouldContinue = { isActive && currentExportEpoch(t.infoHash) == myEpoch }
                                     )
-                                    exportedAny = true
+                                    if (!ok) {
+                                        if (!isActive || currentExportEpoch(t.infoHash) != myEpoch) {
+                                            aborted = true
+                                            break
+                                        }
+                                        allOk = false
+                                    } else {
+                                        withContext(kotlinx.coroutines.NonCancellable) {
+                                            exportFileDao.insert(
+                                                dev.drift.torrent.data.db.ExportedFileEntity(
+                                                    infoHash = t.infoHash,
+                                                    treeUri = safUriStr,
+                                                    relativePath = f.path,
+                                                    exportedAtEpochMs = System.currentTimeMillis()
+                                                )
+                                            )
+                                        }
+                                        exportedAny = true
+                                    }
                                 }
+                            }
+                            if (aborted || !isActive || currentExportEpoch(t.infoHash) != myEpoch) {
+                                return@launch
                             }
                             if (exportedAny && allOk) {
                                 exportDao.insert(

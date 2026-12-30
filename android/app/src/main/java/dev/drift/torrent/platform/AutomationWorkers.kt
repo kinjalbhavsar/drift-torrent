@@ -3,6 +3,7 @@ package dev.drift.torrent.platform
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -61,12 +62,12 @@ class RssSyncWorker(
             if (settings.vpnOnlyMode && !app.engineRepo.isStarted() &&
                 !NetworkGuard.isVpnActiveSnapshot(applicationContext)
             ) {
-                return@withLock Result.retry()
+                return@withLock if (force) Result.retry() else Result.success()
             }
             app.engineRepo.ensureStarted()
             val engine = app.engineRepo.awaitReady() ?: return@withLock Result.retry()
             if (NetworkGuard.evaluateVpnBlocked(settings.vpnOnlyMode, app.networkGuard.state.value)) {
-                return@withLock Result.retry()
+                return@withLock if (force) Result.retry() else Result.success()
             }
 
             for (feed in dueFeeds) {
@@ -148,6 +149,7 @@ class RssSyncWorker(
         fun schedulePeriodic(context: Context) {
             val req = PeriodicWorkRequestBuilder<RssSyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 5, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 UNIQUE_NAME,
@@ -159,6 +161,7 @@ class RssSyncWorker(
         fun runNow(context: Context, force: Boolean = true) {
             val req = OneTimeWorkRequestBuilder<RssSyncWorker>()
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 5, TimeUnit.MINUTES)
                 .setInputData(workDataOf(KEY_FORCE to force))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(

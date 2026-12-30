@@ -125,7 +125,10 @@ fun TransfersScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        viewModel.openTorrentFromUri(context, uri)
+        viewModel.dispatchPickerAction(
+            context,
+            dev.drift.torrent.ui.viewmodel.PendingPickerAction.OpenTorrent(uri, intoDraftOnly = false)
+        )
     }
 
     val selectionMode = multiSelected.isNotEmpty()
