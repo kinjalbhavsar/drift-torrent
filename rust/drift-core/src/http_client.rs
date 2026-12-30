@@ -461,7 +461,7 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::time::timeout_at(deadline, stream.flush())
         .await
         .map_err(|_| DriftError::Network("HTTP write timed out".into()))??;
-    let max_total = max_bytes.saturating_add(65_536);
+    let max_total = max_bytes.saturating_add(max_bytes / 16).saturating_add(65_536);
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let mut expected_total_len: Option<usize> = None;
@@ -604,7 +604,9 @@ impl ChunkedFramingState {
                 ChunkStage::SizeLine => {
                     let rem = &buf[self.pos..];
                     let Some(rel_crlf) = rem.windows(2).position(|w| w == b"\r\n") else {
-                        if rem.len() > MAX_CHUNK_LINE_BYTES {
+                        if rem.len() > MAX_CHUNK_LINE_BYTES + 1
+                            || (rem.len() == MAX_CHUNK_LINE_BYTES + 1 && !rem.ends_with(b"\r"))
+                        {
                             return Err(DriftError::Network("HTTP chunk size line exceeds limit".into()));
                         }
                         return Ok(false);
@@ -648,7 +650,9 @@ impl ChunkedFramingState {
                         return Ok(true);
                     }
                     let Some(tr_rel) = rem.windows(2).position(|w| w == b"\r\n") else {
-                        if rem.len() > MAX_CHUNK_LINE_BYTES {
+                        if rem.len() > MAX_CHUNK_LINE_BYTES + 1
+                            || (rem.len() == MAX_CHUNK_LINE_BYTES + 1 && !rem.ends_with(b"\r"))
+                        {
                             return Err(DriftError::Network("HTTP trailer line exceeds limit".into()));
                         }
                         return Ok(false);
@@ -983,5 +987,14 @@ mod tests {
             }
         });
         assert!(http_get(&format!("http://127.0.0.1:{p_trunc}/t"), &gate, mk_opts()).await.is_err());
+
+        // Legal 4096-byte chunk size line split right after CR before LF arrives.
+        let mut split_line = b"1;".to_vec();
+        split_line.resize(MAX_CHUNK_LINE_BYTES, b'a');
+        split_line.push(b'\r');
+        let mut st = ChunkedFramingState::new(0);
+        assert!(!st.advance(&split_line).unwrap(), "split after CR at max line length must be accepted");
+        split_line.extend_from_slice(b"\nx\r\n0\r\n\r\n");
+        assert!(st.advance(&split_line).unwrap(), "completing LF and body must finish cleanly");
     }
 }

@@ -36,6 +36,7 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
     fn prune_missing_have_bits(&self, _have: &mut [bool]) {}
+    fn mark_removed(&self) {}
     fn save_dir(&self) -> PathBuf;
 }
 
@@ -246,6 +247,7 @@ pub struct PosixStorage {
     fd_cache: Mutex<FdCache>,
     info_hash_hex: String,
     is_multi_file: bool,
+    removed: std::sync::atomic::AtomicBool,
 }
 
 impl PosixStorage {
@@ -314,6 +316,7 @@ impl PosixStorage {
             fd_cache: Mutex::new(FdCache::new()),
             info_hash_hex,
             is_multi_file: meta.is_multi_file,
+            removed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -406,6 +409,9 @@ impl PosixStorage {
 
     fn persist_parts(&self) -> Result<()> {
         let _pw = self.parts_write_lock.lock();
+        if self.removed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriftError::InvalidArgument("storage removed".into()));
+        }
         let path = self.parts_path.lock().clone();
         let guard = self.parts_data.lock();
         if guard.is_empty() {
@@ -730,6 +736,9 @@ fn copy_file_no_clobber(src: &Path, dst: &Path, direct_only: &mut bool) -> Resul
 impl StorageBackend for PosixStorage {
     fn write_piece(&self, piece_index: usize, data: &[u8]) -> Result<()> {
         let _io = self.io_lock.read();
+        if self.removed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriftError::InvalidArgument("storage removed".into()));
+        }
         let expected_len = self.piece_size(piece_index) as usize;
         if data.len() != expected_len {
             return Err(DriftError::InvalidArgument(format!(
@@ -747,51 +756,55 @@ impl StorageBackend for PosixStorage {
         let mut rollback: Vec<PartBackup> = Vec::new();
         let mut est_bytes = Self::estimated_parts_file_bytes(&parts);
 
-        for (f_idx, file_offset, buf_offset, span_len) in spans {
-            let entry = &self.files[f_idx];
-            if entry.is_padding {
-                continue;
-            }
-            let slice = &data[buf_offset..buf_offset + span_len];
-            let prio = prios.get(f_idx).copied().unwrap_or(FilePriority::Normal);
-            if prio == FilePriority::Skip {
-                if slice.len() > MAX_SINGLE_PART_BYTES as usize {
-                    for (k, prev) in rollback.into_iter().rev() {
-                        match prev {
-                            Some(v) => { parts.insert(k, v); }
-                            None => { parts.remove(&k); }
-                        }
-                    }
-                    return Err(DriftError::InvalidArgument(format!(
-                        "part slice ({} bytes) exceeds max allowed size ({MAX_SINGLE_PART_BYTES})",
-                        slice.len()
-                    )));
+        let span_res: Result<()> = (|| {
+            for (f_idx, file_offset, buf_offset, span_len) in spans {
+                let entry = &self.files[f_idx];
+                if entry.is_padding {
+                    continue;
                 }
-                let key = (piece_index, f_idx);
-                let prev_len = parts.get(&key).map(|v| 12u64 + v.len() as u64).unwrap_or(0);
-                let next_est = est_bytes
-                    .saturating_sub(prev_len)
-                    .saturating_add(12)
-                    .saturating_add(slice.len() as u64);
-                if next_est > MAX_PARTS_FILE_BYTES {
-                    for (k, prev) in rollback.into_iter().rev() {
-                        match prev {
-                            Some(v) => { parts.insert(k, v); }
-                            None => { parts.remove(&k); }
-                        }
+                let slice = &data[buf_offset..buf_offset + span_len];
+                let prio = prios.get(f_idx).copied().unwrap_or(FilePriority::Normal);
+                if prio == FilePriority::Skip {
+                    if slice.len() > MAX_SINGLE_PART_BYTES as usize {
+                        return Err(DriftError::InvalidArgument(format!(
+                            "part slice ({} bytes) exceeds max allowed size ({MAX_SINGLE_PART_BYTES})",
+                            slice.len()
+                        )));
                     }
-                    return Err(DriftError::InvalidArgument(
-                        "parts sidecar exceeds 256 MiB limit".into(),
-                    ));
+                    let key = (piece_index, f_idx);
+                    let prev_len = parts.get(&key).map(|v| 12u64 + v.len() as u64).unwrap_or(0);
+                    let next_est = est_bytes
+                        .saturating_sub(prev_len)
+                        .saturating_add(12)
+                        .saturating_add(slice.len() as u64);
+                    if next_est > MAX_PARTS_FILE_BYTES {
+                        return Err(DriftError::InvalidArgument(
+                            "parts sidecar exceeds 256 MiB limit".into(),
+                        ));
+                    }
+                    est_bytes = next_est;
+                    let prev = parts.insert(key, slice.to_vec());
+                    rollback.push((key, prev));
+                    touched_parts = true;
+                } else {
+                    let file = self.fd_cache.lock().get_or_open(&base, &entry.path, true)?;
+                    file.write_all_at(slice, file_offset)?;
                 }
-                est_bytes = next_est;
-                let prev = parts.insert(key, slice.to_vec());
-                rollback.push((key, prev));
-                touched_parts = true;
-            } else {
-                let file = self.fd_cache.lock().get_or_open(&base, &entry.path, true)?;
-                file.write_all_at(slice, file_offset)?;
             }
+            Ok(())
+        })();
+        if let Err(e) = span_res {
+            for (k, prev) in rollback.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        parts.insert(k, v);
+                    }
+                    None => {
+                        parts.remove(&k);
+                    }
+                }
+            }
+            return Err(e);
         }
         drop(parts);
         drop(prios);
@@ -970,47 +983,78 @@ impl StorageBackend for PosixStorage {
     }
 
     fn update_priorities(&self, priorities: &[FilePriority]) -> Result<()> {
-        let old = self.priorities.lock().clone();
-        if priorities.len() != old.len() {
+        let _io = self.io_lock.read();
+        if self.removed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriftError::InvalidArgument("storage removed".into()));
+        }
+        let base = self.current_base();
+        let mut prios = self.priorities.lock();
+        if priorities.len() != prios.len() {
             return Ok(());
         }
+        let mut parts = self.parts_data.lock();
+        let mut moved: Vec<(usize, usize)> = Vec::new();
         let mut first_err: Option<DriftError> = None;
-        let mut unskipped_zero = false;
-        let mut to_commit = old.clone();
+
         for (idx, &new_p) in priorities.iter().enumerate() {
-            let prev_p = old[idx];
+            let prev_p = prios[idx];
             if new_p == FilePriority::Skip {
-                to_commit[idx] = FilePriority::Skip;
                 continue;
             }
-            let has_pending_parts = self.parts_data.lock().keys().any(|&(_, f_idx)| f_idx == idx);
+            let Some(entry) = self.files.get(idx) else {
+                continue;
+            };
+            if entry.is_padding {
+                continue;
+            }
+            let has_pending_parts = parts.keys().any(|&(_, f_idx)| f_idx == idx);
             if prev_p == FilePriority::Skip || has_pending_parts {
-                if let Err(e) = self.flush_materialized_from_parts(idx) {
-                    log::warn!("flush_materialized_from_parts({idx}) failed: {e}");
-                    first_err.get_or_insert(e);
-                    // Do not commit non-Skip priority until .parts flush succeeds so retries remain possible.
-                    continue;
+                if has_pending_parts {
+                    for (&(p_idx, f_idx), data) in parts.iter() {
+                        if f_idx != idx {
+                            continue;
+                        }
+                        let p_start = p_idx as u64 * self.piece_length;
+                        let ov_start = p_start.max(entry.offset);
+                        let file_offset = ov_start - entry.offset;
+                        match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
+                            Ok(file) => match file.write_all_at(data, file_offset) {
+                                Ok(()) => moved.push((p_idx, f_idx)),
+                                Err(e) => {
+                                    first_err.get_or_insert_with(|| e.into());
+                                }
+                            },
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                    }
                 }
-                if self.files.get(idx).map(|f| f.length == 0).unwrap_or(false) {
-                    unskipped_zero = true;
+                if entry.length == 0 {
+                    if let Err(e) = self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
+                        first_err.get_or_insert(e);
+                    }
                 }
             }
-            to_commit[idx] = new_p;
         }
-        {
-            let _io = self.io_lock.read();
-            *self.priorities.lock() = to_commit;
-        }
-        if unskipped_zero {
-            if let Err(e) = self.materialize_zero_length_files() {
-                first_err.get_or_insert(e);
-            }
-        }
+
         if let Some(e) = first_err {
-            Err(e)
-        } else {
-            Ok(())
+            return Err(e);
         }
+
+        let had_moved = !moved.is_empty();
+        for key in moved {
+            parts.remove(&key);
+        }
+        *prios = priorities.to_vec();
+        drop(parts);
+        drop(prios);
+        if had_moved {
+            if let Err(pe) = self.persist_parts() {
+                log::warn!("persist_parts after update_priorities failed: {pe}");
+            }
+        }
+        Ok(())
     }
 
     fn materialize_zero_length_files(&self) -> Result<()> {
@@ -1193,6 +1237,14 @@ impl StorageBackend for PosixStorage {
 
     fn save_dir(&self) -> PathBuf {
         self.current_base()
+    }
+
+    fn mark_removed(&self) {
+        let _io = self.io_lock.write();
+        let _pw = self.parts_write_lock.lock();
+        self.removed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.fd_cache.lock().clear();
     }
 }
 
@@ -1596,5 +1648,90 @@ mod tests {
         assert_eq!(st.parts_data.lock().len(), orig_len);
         assert_eq!(st.parts_data.lock().get(&(0, 1)).unwrap(), &b);
         *st.parts_path.lock() = orig_path;
+    }
+
+    #[test]
+    fn update_priorities_is_atomic_on_flush_failure() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let bundle = src.path().join("pkg_atomic");
+        fs::create_dir_all(&bundle).unwrap();
+        let a = vec![0xAAu8; 8_000];
+        let b = vec![0xBBu8; 8_384];
+        fs::write(bundle.join("a.bin"), &a).unwrap();
+        fs::write(bundle.join("b.bin"), &b).unwrap();
+        let (_, meta, _) = create_torrent(
+            &bundle,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new_with_parts_dir(
+            dst.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Skip, FilePriority::Skip],
+            Some(state.path().to_path_buf()),
+        )
+        .unwrap();
+        let mut full = a.clone();
+        full.extend_from_slice(&b);
+        st.write_piece(0, &full).unwrap();
+
+        // Block materializing b.bin by placing a directory at its destination path.
+        fs::create_dir_all(dst.path().join("pkg_atomic/b.bin")).unwrap();
+
+        assert!(st
+            .update_priorities(&[FilePriority::Normal, FilePriority::Normal])
+            .is_err());
+        // Priorities must remain unchanged atomically until ALL files flush cleanly.
+        assert_eq!(
+            *st.priorities.lock(),
+            vec![FilePriority::Skip, FilePriority::Skip]
+        );
+        // b.bin's slice must remain in parts_data for retry.
+        assert_eq!(st.parts_data.lock().get(&(0, 1)).unwrap(), &b);
+    }
+
+    #[test]
+    fn write_piece_rolls_back_parts_on_non_skip_span_error_and_mark_removed() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let bundle = src.path().join("pkg_rollback");
+        fs::create_dir_all(&bundle).unwrap();
+        let a = vec![0x12u8; 8_000];
+        let b = vec![0x34u8; 8_384];
+        fs::write(bundle.join("a.bin"), &a).unwrap();
+        fs::write(bundle.join("b.bin"), &b).unwrap();
+        let (_, meta, _) = create_torrent(
+            &bundle,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new_with_parts_dir(
+            dst.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Skip, FilePriority::Normal],
+            Some(state.path().to_path_buf()),
+        )
+        .unwrap();
+        // Force non-skip b.bin open to fail AFTER skipped a.bin was inserted into parts.
+        fs::create_dir_all(dst.path().join("pkg_rollback/b.bin")).unwrap();
+        let mut full = a.clone();
+        full.extend_from_slice(&b);
+        assert!(st.write_piece(0, &full).is_err());
+        assert!(st.parts_data.lock().is_empty());
+
+        // After mark_removed, write_piece must reject writes immediately.
+        st.mark_removed();
+        assert!(st.write_piece(0, &full).is_err());
     }
 }

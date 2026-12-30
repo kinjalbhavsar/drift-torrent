@@ -30,7 +30,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
@@ -688,14 +687,23 @@ impl TorrentEntry {
         if self.is_banned(addr.ip()) {
             return;
         }
+        {
+            let mut tp = self.tracker_peers.lock();
+            if tp.contains(&addr) {
+                return;
+            }
+            if tp.len() < MAX_TRACKER_PEERS {
+                tp.insert(addr);
+                return;
+            }
+        }
+        let active: HashSet<SocketAddr> = self.active_peers.lock().keys().copied().collect();
         let mut tp = self.tracker_peers.lock();
         if tp.contains(&addr) {
             return;
         }
         if tp.len() >= MAX_TRACKER_PEERS {
-            let active = self.active_peers.lock();
-            let evict = tp.iter().copied().find(|a| !active.contains_key(a));
-            drop(active);
+            let evict = tp.iter().copied().find(|a| !active.contains(a));
             if let Some(old) = evict {
                 tp.remove(&old);
             } else {
@@ -930,7 +938,7 @@ pub struct Session {
     blocklist_error: Mutex<Option<String>>,
     shutdown: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
-    torrent_lifecycle_lock: tokio::sync::Mutex<()>,
+    torrent_lifecycle_locks: Mutex<HashMap<InfoHash, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn read_ip_filter_file(path: &std::path::Path) -> Result<IpFilter> {
@@ -1017,7 +1025,7 @@ impl Session {
             blocklist_error: Mutex::new(init_blocklist_err.clone()),
             shutdown: AtomicBool::new(false),
             shutdown_tx,
-            torrent_lifecycle_lock: tokio::sync::Mutex::new(()),
+            torrent_lifecycle_locks: Mutex::new(HashMap::new()),
         });
 
         let _ = fs::create_dir_all(config.state_dir.join("parts"));
@@ -1751,6 +1759,17 @@ impl Session {
         .await
     }
 
+    async fn lock_torrent_lifecycle(&self, ih: InfoHash) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.torrent_lifecycle_locks.lock();
+            Arc::clone(
+                map.entry(ih)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
+    }
+
     pub async fn add_torrent_bytes(
         self: &Arc<Self>,
         bytes: &[u8],
@@ -1762,7 +1781,7 @@ impl Session {
         let meta = TorrentMeta::from_bencode(bytes)?;
         let ih = meta.info_hash;
         let ih_hex = meta.info_hash_hex();
-        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
+        let _lifecycle = self.lock_torrent_lifecycle(ih).await;
         if self.torrents.read().contains_key(&ih) {
             return Ok(ih_hex);
         }
@@ -1896,7 +1915,7 @@ impl Session {
         let magnet = MagnetLink::parse(magnet_uri)?;
         let ih = magnet.info_hash;
         let ih_hex = magnet.info_hash_hex();
-        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
+        let _lifecycle = self.lock_torrent_lifecycle(ih).await;
         if self.torrents.read().contains_key(&ih) {
             return Ok(ih_hex);
         }
@@ -2063,22 +2082,31 @@ impl Session {
     }
 
     pub async fn remove(self: &Arc<Self>, info_hash_hex: &str, delete_files: bool) -> Result<()> {
-        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
         let ih = parse_info_hash(info_hash_hex)?;
-        let entry = self
-            .torrents
-            .write()
-            .remove(&ih)
-            .ok_or_else(|| DriftError::NotFound(info_hash_hex.into()))?;
+        let lifecycle = self.lock_torrent_lifecycle(ih).await;
+        let entry = match self.torrents.write().remove(&ih) {
+            Some(e) => e,
+            None => {
+                drop(lifecycle);
+                self.torrent_lifecycle_locks
+                    .lock()
+                    .retain(|_, v| Arc::strong_count(v) > 1);
+                return Err(DriftError::NotFound(info_hash_hex.into()));
+            }
+        };
         entry.removed.store(true, Ordering::SeqCst);
         entry.set_stopped(true);
         disconnect_all_peers(&entry);
         self.streaming.unregister(&ih);
-        if delete_files {
-            let storage_opt = entry.storage.read().clone();
-            if let Some(storage) = storage_opt {
-                let _ = tokio::task::spawn_blocking(move || storage.delete_files()).await;
-            }
+        let storage_opt = entry.storage.read().clone();
+        if let Some(storage) = storage_opt {
+            let _ = tokio::task::spawn_blocking(move || {
+                storage.mark_removed();
+                if delete_files {
+                    let _ = storage.delete_files();
+                }
+            })
+            .await;
         }
         let resume_dir = self.config.read().state_dir.join("resume");
         let resume_file = resume_dir.join(format!("{}.json", entry.info_hash_hex));
@@ -2099,7 +2127,10 @@ impl Session {
             let _ = fs::remove_file(parts_file);
         })
         .await;
-        drop(_lifecycle);
+        drop(lifecycle);
+        self.torrent_lifecycle_locks
+            .lock()
+            .retain(|_, v| Arc::strong_count(v) > 1);
         let s = self.clone();
         tokio::spawn(async move {
             s.announce_event_all(&entry, AnnounceEvent::Stopped).await;
@@ -3354,6 +3385,11 @@ impl Session {
                 let budget = (MAX_PEERS_PER_TORRENT - total_slots).min(6);
                 let known_snapshot: Vec<SocketAddr> =
                     entry.known_peers.lock().iter().copied().collect();
+                let private_tracker_snapshot: Option<HashSet<SocketAddr>> = if entry.is_private() {
+                    Some(entry.tracker_peers.lock().clone())
+                } else {
+                    None
+                };
                 let (active_addrs, mut ip_counts): (HashSet<SocketAddr>, HashMap<IpAddr, usize>) = {
                     let guard = entry.active_peers.lock();
                     let mut counts: HashMap<IpAddr, usize> = HashMap::new();
@@ -3371,6 +3407,12 @@ impl Session {
                     for addr in known_snapshot {
                         if list.len() >= budget {
                             break;
+                        }
+                        if private_tracker_snapshot
+                            .as_ref()
+                            .is_some_and(|tp| !tp.contains(&addr))
+                        {
+                            continue;
                         }
                         let ip = addr.ip();
                         let ip_cap = if ip.is_loopback() { 16 } else { MAX_PEERS_PER_IP_TORRENT };
@@ -3873,9 +3915,11 @@ impl Session {
         let encrypted = stream.encrypted;
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         {
+            // Snapshot tracker_peers BEFORE locking active_peers to prevent ABBA deadlock with add_tracker_peer.
+            let in_tracker = incoming || entry.tracker_peers.lock().contains(&addr);
             let mut peers = entry.active_peers.lock();
             peers.retain(|_, p| !p.cmd_tx.is_closed());
-            if entry.is_private() && !incoming && !entry.tracker_peers.lock().contains(&addr) {
+            if entry.is_private() && !in_tracker {
                 return Ok(());
             }
             if peers.contains_key(&addr) {
@@ -3951,6 +3995,10 @@ impl Session {
                 break Ok(());
             }
 
+            // Pin and register piece_notify BEFORE reading entry.meta to avoid lost wakeups.
+            let meta_notify = entry.piece_notify.notified();
+            tokio::pin!(meta_notify);
+            meta_notify.as_mut().enable();
             let meta_piece_count = entry.meta.read().as_ref().map(|m| m.piece_count());
             if meta_piece_count.is_some() {
                 if local_meta_assembly.is_some() {
@@ -4098,14 +4146,10 @@ impl Session {
                         }
                     }
                 }
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.wait_for(|v| *v) => break Ok(()),
-                    _ = tokio::time::timeout(Duration::from_secs(5), stream.flush()) => {}
-                }
             }
 
-            let meta_timer_deadline = if entry.meta.read().is_none() {
+            let awaiting_meta = meta_piece_count.is_none();
+            let meta_timer_deadline = if awaiting_meta {
                 if let Some(ref asm) = local_meta_assembly {
                     Some(tokio::time::Instant::from_std(asm.last_activity) + Duration::from_secs(15))
                 } else {
@@ -4114,7 +4158,6 @@ impl Session {
             } else {
                 None
             };
-            let awaiting_meta = entry.meta.read().is_none() && local_meta_assembly.is_some();
 
             tokio::select! {
                 biased;
@@ -4213,8 +4256,8 @@ impl Session {
                 }, if meta_timer_deadline.is_some() => {
                     // Loop top handles stall eviction or retry timer expiry immediately.
                 }
-                _ = entry.piece_notify.notified(), if awaiting_meta => {
-                    // Loop top cleans up local_meta_assembly immediately after sibling installs metadata.
+                _ = &mut meta_notify, if awaiting_meta => {
+                    // Loop top handles newly installed metadata immediately for all sibling peers.
                 }
                 _ = pex_interval.tick() => {
                     if cfg.enable_pex && !entry.is_private() {
@@ -5605,6 +5648,94 @@ mod tests {
             Ok(PeerCmd::ReevaluateInterest) => {}
             other => panic!("expected PeerCmd::ReevaluateInterest, got {other:?}"),
         }
+        session.shutdown();
+    }
+
+    #[tokio::test]
+    async fn add_tracker_peer_at_cap_preserves_active_and_per_hash_lifecycle_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let save_dir = dir.path().join("save");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+        let cfg = SessionConfig {
+            default_save_dir: save_dir,
+            state_dir,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_upnp: false,
+            enable_utp: false,
+            ..Default::default()
+        };
+        let session = Session::start(cfg).await.unwrap();
+
+        // Two distinct info hashes can hold lifecycle guards concurrently.
+        let ih_a: InfoHash = [0x11; 20];
+        let ih_b: InfoHash = [0x22; 20];
+        let g_a = session.lock_torrent_lifecycle(ih_a).await;
+        let g_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            session.lock_torrent_lifecycle(ih_b),
+        )
+        .await
+        .expect("distinct info hashes must not block each other");
+        drop(g_a);
+        drop(g_b);
+
+        // Fill tracker_peers to MAX_TRACKER_PEERS (512), mark one active, add one more.
+        let info_dict = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"name".to_vec(), crate::bencode::BValue::Bytes(b"cap.bin".to_vec())),
+            (b"piece length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"pieces".to_vec(), crate::bencode::BValue::Bytes(vec![0u8; 20])),
+        ]));
+        let torrent_bytes = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"info".to_vec(), info_dict),
+        ]))
+        .encode();
+        let ih = session
+            .add_torrent_bytes(&torrent_bytes, None, None, false, false)
+            .await
+            .unwrap();
+        let entry = session.find_entry(&ih).unwrap();
+        let active_addr: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+        entry.add_tracker_peer(active_addr);
+        for i in 2..=512u16 {
+            let addr: SocketAddr = format!("198.51.{}.{}:6881", i / 256, i % 256).parse().unwrap();
+            entry.add_tracker_peer(addr);
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        entry.active_peers.lock().insert(
+            active_addr,
+            LivePeerState {
+                conn_id: 42,
+                addr: active_addr,
+                client: "test".into(),
+                encrypted: false,
+                incoming: false,
+                peer_choking: false,
+                am_choking: true,
+                peer_interested: false,
+                am_interested: false,
+                bits: vec![true],
+                dl_bytes_tick: 0,
+                ul_bytes_tick: 0,
+                dl_speed_bps: 0,
+                ul_speed_bps: 0,
+                cmd_tx: tx,
+            },
+        );
+        let extra: SocketAddr = "203.0.113.99:6881".parse().unwrap();
+        entry.add_tracker_peer(extra);
+        {
+            let tp = entry.tracker_peers.lock();
+            assert!(tp.contains(&active_addr), "active peer must not be evicted");
+            assert!(tp.contains(&extra), "new tracker peer should be inserted");
+            assert!(tp.len() <= 512);
+        }
+
+        session.remove(&ih, false).await.unwrap();
+        assert!(session.torrent_lifecycle_locks.lock().is_empty());
         session.shutdown();
     }
 }

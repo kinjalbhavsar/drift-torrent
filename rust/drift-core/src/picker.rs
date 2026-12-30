@@ -695,16 +695,22 @@ impl PiecePicker {
             };
             // Recycle an idle normal partial piece (discarding mixed untrusted bytes) when no fresh piece exists.
             if next_pid.is_none() {
+                let is_recyclable = |pid: u32, ap: &ActivePiece, allow_in_window: bool| {
+                    ap.parole_owner.is_none()
+                        && (allow_in_window || !in_stream_window(pid as usize))
+                        && (0..ap.block_count).all(|i| ap.received[i] || ap.requested[i].is_none())
+                        && now.duration_since(ap.last_progress) >= std::time::Duration::from_secs(15)
+                        && self.can_pick(pid as usize, peer_bits)
+                        && parole_fits(self.piece_size(pid as usize) as usize, parole_count)
+                };
                 let recyclable = self
                     .active
                     .iter()
-                    .find(|&(&pid, ap)| {
-                        ap.parole_owner.is_none()
-                            && !in_stream_window(pid as usize)
-                            && ap.requested.iter().all(|r| r.is_none())
-                            && now.duration_since(ap.last_progress) >= std::time::Duration::from_secs(15)
-                            && self.can_pick(pid as usize, peer_bits)
-                            && parole_fits(self.piece_size(pid as usize) as usize, parole_count)
+                    .find(|&(&pid, ap)| is_recyclable(pid, ap, false))
+                    .or_else(|| {
+                        self.active
+                            .iter()
+                            .find(|&(&pid, ap)| is_recyclable(pid, ap, true))
                     })
                     .map(|(&pid, _)| pid);
                 if let Some(pid) = recyclable {
@@ -1264,5 +1270,56 @@ mod tests {
         assert!(wait_big > std::time::Duration::from_secs(1));
         rl.set_limit(10_000_000);
         assert_eq!(rl.reserve_step(16_384).0, std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn parole_recycles_partially_received_idle_piece() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("parole");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.bin"), vec![1u8; 65_536]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &d,
+            CreateTorrentOptions {
+                piece_length: 32_768,
+                version: TorrentVersion::V1,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mut pk = PiecePicker::new(&meta, vec![false, true], &[FilePriority::Normal]);
+        let bits = vec![true, true];
+        let ip_good: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let ip_bad: std::net::IpAddr = "198.51.100.11".parse().unwrap();
+
+        // Peer 1 receives block 0 of piece 0 (leaving requested[0] set alongside received[0] == true).
+        let reqs = pk.next_requests_for_peer(&bits, 1, &HashSet::new(), Some(ip_good));
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].piece, 0);
+        assert!(
+            pk.record_block_from_peer(
+                reqs[0].piece,
+                reqs[0].begin,
+                &vec![0xAA; 16_384],
+                Some(ip_good)
+            )
+            .0
+        );
+        assert!(pk.active.get(&0).unwrap().received[0]);
+
+        // Age piece 0 past 15s and parole both peers (parole_contributors requires > 1 IP).
+        pk.active.get_mut(&0).unwrap().last_progress =
+            Instant::now() - std::time::Duration::from_secs(20);
+        let mut contribs = HashSet::new();
+        contribs.insert(ip_good);
+        contribs.insert(ip_bad);
+        pk.parole_contributors(&contribs);
+
+        let recycled = pk.next_requests_for_peer(&bits, 1, &HashSet::new(), Some(ip_bad));
+        assert!(!recycled.is_empty(), "paroled peer must recycle idle partial piece");
+        assert_eq!(recycled[0].piece, 0);
+        assert_eq!(recycled[0].begin, 0);
+        assert_eq!(pk.active.get(&0).unwrap().parole_owner, Some(ip_bad));
     }
 }

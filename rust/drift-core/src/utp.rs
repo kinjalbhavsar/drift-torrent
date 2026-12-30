@@ -582,6 +582,7 @@ pub struct UtpConnection {
     recv_id: u16,
     send_id: u16,
     queued_delivery_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    wnd_was_full: std::sync::atomic::AtomicBool,
     state: Mutex<ConnState>,
     rx: tokio::sync::Mutex<mpsc::Receiver<UtpPacket>>,
 }
@@ -604,6 +605,7 @@ struct ConnState {
     delivered: Vec<u8>,
     inflight: HashMap<u16, InflightPkt>,
     cc: LedbatController,
+    fin_seq: Option<u16>,
     closed: bool,
 }
 
@@ -623,6 +625,7 @@ impl UtpConnection {
             recv_id,
             send_id,
             queued_delivery_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wnd_was_full: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(ConnState {
                 next_seq: our_next_seq,
                 last_ack_sent: peer_init_seq,
@@ -634,6 +637,7 @@ impl UtpConnection {
                 delivered: Vec::new(),
                 inflight: HashMap::new(),
                 cc: LedbatController::default(),
+                fin_seq: None,
                 closed: false,
             }),
             rx: tokio::sync::Mutex::new(rx),
@@ -644,7 +648,11 @@ impl UtpConnection {
         let queued = self
             .queued_delivery_bytes
             .load(std::sync::atomic::Ordering::Relaxed);
-        RECV_WINDOW_BYTES.saturating_sub(queued.min(RECV_WINDOW_BYTES as usize) as u32)
+        let wnd = RECV_WINDOW_BYTES.saturating_sub(queued.min(RECV_WINDOW_BYTES as usize) as u32);
+        if wnd == 0 {
+            self.wnd_was_full.store(true, std::sync::atomic::Ordering::Release);
+        }
+        wnd
     }
 
     fn check_egress_allowed(&self) -> Result<()> {
@@ -672,6 +680,31 @@ impl UtpConnection {
             extension: 0,
             connection_id: self.send_id,
             timestamp_us: now,
+            timestamp_diff_us: diff,
+            wnd_size: self.advertised_wnd_size(),
+            seq_nr: seq,
+            ack_nr: ack,
+            payload: Vec::new(),
+        };
+        self.endpoint
+            .socket
+            .send_to(&pkt.encode(), self.remote_addr)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_state_keep_diff(&self) -> Result<()> {
+        self.check_egress_allowed()?;
+        let (seq, ack, diff) = {
+            let st = self.state.lock();
+            (st.next_seq, st.last_ack_sent, st.last_timestamp_diff_us)
+        };
+        let pkt = UtpPacket {
+            packet_type: ST_STATE,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: self.send_id,
+            timestamp_us: now_micros(),
             timestamp_diff_us: diff,
             wnd_size: self.advertised_wnd_size(),
             seq_nr: seq,
@@ -901,29 +934,52 @@ impl UtpConnection {
             match pkt.packet_type {
                 ST_DATA => {
                     st.last_timestamp_diff_us = now.wrapping_sub(pkt.timestamp_us);
-                    let expected = st.last_ack_sent.wrapping_add(1);
-                    if pkt.seq_nr == expected {
-                        st.delivered.extend_from_slice(&pkt.payload);
-                        st.last_ack_sent = pkt.seq_nr;
-                        loop {
-                            let next = st.last_ack_sent.wrapping_add(1);
-                            if let Some(chunk) = st.reorder_buf.remove(&next) {
-                                st.delivered.extend_from_slice(&chunk);
-                                st.last_ack_sent = next;
-                            } else {
-                                break;
+                    let queued_now = self
+                        .queued_delivery_bytes
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let hard_cap = (RECV_WINDOW_BYTES as usize).saturating_mul(4);
+                    if queued_now >= hard_cap {
+                        // Advertise zero window and keep ACKs/RTOs alive without unbounded buffering.
+                        self.wnd_was_full.store(true, std::sync::atomic::Ordering::Release);
+                        need_ack = true;
+                    } else {
+                        let expected = st.last_ack_sent.wrapping_add(1);
+                        if pkt.seq_nr == expected {
+                            st.delivered.extend_from_slice(&pkt.payload);
+                            st.last_ack_sent = pkt.seq_nr;
+                            loop {
+                                let next = st.last_ack_sent.wrapping_add(1);
+                                if let Some(chunk) = st.reorder_buf.remove(&next) {
+                                    st.delivered.extend_from_slice(&chunk);
+                                    st.last_ack_sent = next;
+                                } else {
+                                    break;
+                                }
                             }
+                            if let Some(fseq) = st.fin_seq {
+                                if st.last_ack_sent.wrapping_add(1) == fseq {
+                                    st.closed = true;
+                                }
+                            }
+                        } else if pkt.seq_nr.wrapping_sub(expected) < 32_768
+                            && st.reorder_buf.len() < MAX_REORDER_PACKETS
+                        {
+                            st.reorder_buf.entry(pkt.seq_nr).or_insert(pkt.payload);
                         }
-                    } else if pkt.seq_nr.wrapping_sub(expected) < 32_768
-                        && st.reorder_buf.len() < MAX_REORDER_PACKETS
-                    {
-                        st.reorder_buf.entry(pkt.seq_nr).or_insert(pkt.payload);
+                        need_ack = true;
                     }
-                    need_ack = true;
                 }
-                ST_FIN | ST_RESET => {
+                ST_FIN => {
+                    need_ack = true;
+                    let expected = st.last_ack_sent.wrapping_add(1);
+                    if pkt.seq_nr == expected || (st.reorder_buf.is_empty() && pkt.seq_nr == st.last_ack_sent) {
+                        st.closed = true;
+                    } else if pkt.seq_nr.wrapping_sub(expected) < 32_768 {
+                        st.fin_seq = Some(pkt.seq_nr);
+                    }
+                }
+                ST_RESET => {
                     st.closed = true;
-                    need_ack = pkt.packet_type == ST_FIN;
                 }
                 _ => {}
             }
@@ -991,8 +1047,11 @@ impl UtpConnection {
                 let res = bridge_w.write_all(&data).await;
                 let prev = queued_w.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
                 let now_queued = prev.saturating_sub(len);
-                if prev >= wnd_thresh && now_queued <= wnd_thresh / 2 && !conn_notify.state.lock().closed {
-                    let _ = conn_notify.send_state(now_micros()).await;
+                if now_queued <= wnd_thresh / 2
+                    && conn_notify.wnd_was_full.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    && !conn_notify.state.lock().closed
+                {
+                    let _ = conn_notify.send_state_keep_diff().await;
                 }
                 if res.is_err() {
                     break;
@@ -1004,13 +1063,12 @@ impl UtpConnection {
             let mut idle_since = Instant::now();
             let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
             let mut pending_bytes = 0usize;
-            let hard_cap = (RECV_WINDOW_BYTES as usize).saturating_mul(4);
             let mut eof_drain = false;
             loop {
                 if deliver_tx.is_closed() {
                     break;
                 }
-                if let Some(_front) = pending.front() {
+                if pending.front().is_some() {
                     match deliver_tx.try_reserve() {
                         Ok(permit) => {
                             let item = pending.pop_front().unwrap();
@@ -1023,10 +1081,6 @@ impl UtpConnection {
                             // Keep draining uTP socket for ACKs/RTOs while waiting for space.
                         }
                     }
-                }
-                if pending_bytes >= hard_cap {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
                 }
                 let poll_ms = if pending.is_empty() && conn_r.state.lock().inflight.is_empty() {
                     250
@@ -1276,5 +1330,68 @@ mod tests {
         assert!(client.conns.lock().is_empty(), "cancelled connect() must not leak conns slot");
         client.stop();
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn fin_defers_close_until_missing_data_and_wnd_latch_keeps_diff() {
+        let gate = NetworkGate::new();
+        let ep = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate).await.unwrap();
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let (_tx, rx) = mpsc::channel(8);
+        let conn = UtpConnection::new(ep, peer_addr, 100, 101, 10, 1, rx);
+
+        conn.state.lock().last_timestamp_diff_us = 42_000;
+        let pkt12 = UtpPacket {
+            packet_type: ST_DATA,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 100,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 12,
+            ack_nr: 0,
+            payload: b"world".to_vec(),
+        };
+        let pkt_fin = UtpPacket {
+            packet_type: ST_FIN,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 100,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 13,
+            ack_nr: 0,
+            payload: Vec::new(),
+        };
+        conn.process_incoming(pkt12).await.unwrap();
+        conn.process_incoming(pkt_fin).await.unwrap();
+        assert!(!conn.state.lock().closed, "FIN ahead of missing DATA must not close early");
+        assert_eq!(conn.state.lock().fin_seq, Some(13));
+
+        let pkt11 = UtpPacket {
+            packet_type: ST_DATA,
+            version: UTP_VERSION,
+            extension: 0,
+            connection_id: 100,
+            timestamp_us: now_micros(),
+            timestamp_diff_us: 0,
+            wnd_size: RECV_WINDOW_BYTES,
+            seq_nr: 11,
+            ack_nr: 0,
+            payload: b"hello".to_vec(),
+        };
+        conn.process_incoming(pkt11).await.unwrap();
+        assert!(conn.state.lock().closed, "FIN must close once contiguous seq completes");
+        assert_eq!(conn.state.lock().delivered, b"helloworld");
+
+        conn.queued_delivery_bytes.store(RECV_WINDOW_BYTES as usize, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(conn.advertised_wnd_size(), 0);
+        assert!(conn.wnd_was_full.load(std::sync::atomic::Ordering::Acquire));
+        conn.state.lock().last_timestamp_diff_us = 12_345;
+        conn.send_state_keep_diff().await.unwrap();
+        assert_eq!(conn.state.lock().last_timestamp_diff_us, 12_345);
     }
 }
