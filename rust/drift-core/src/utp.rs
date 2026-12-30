@@ -460,17 +460,26 @@ impl UtpEndpoint {
                 "uTP disabled while SOCKS5/HTTP proxy is active".into(),
             ));
         }
-        let recv_id = (OsRng.next_u32() & 0xfffe) as u16;
-        let send_id = recv_id.wrapping_add(1);
         let init_seq = OsRng.next_u32() as u16;
         let (tx, mut rx) = mpsc::channel(256);
-        {
+        let (recv_id, send_id) = {
             let mut map = self.conns.lock();
             if map.len() >= MAX_UTP_CONNS {
                 return Err(DriftError::Network("uTP connection table full".into()));
             }
+            let mut chosen = None;
+            for _ in 0..8 {
+                let candidate = (OsRng.next_u32() & 0xfffe) as u16;
+                if !map.contains_key(&(addr, candidate)) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let Some(rid) = chosen else {
+                return Err(DriftError::Network("uTP connection id collision".into()));
+            };
             map.insert(
-                (addr, recv_id),
+                (addr, rid),
                 ConnSlot {
                     tx,
                     last_activity: Instant::now(),
@@ -478,7 +487,8 @@ impl UtpEndpoint {
                     syn_ack_seq: init_seq,
                 },
             );
-        }
+            (rid, rid.wrapping_add(1))
+        };
 
         struct ConnectSlotGuard<'a> {
             conns: &'a Arc<Mutex<HashMap<(SocketAddr, u16), ConnSlot>>>,
@@ -715,7 +725,7 @@ impl UtpConnection {
                 connection_id: self.send_id,
                 timestamp_us: now_micros(),
                 timestamp_diff_us: diff,
-                wnd_size: RECV_WINDOW_BYTES,
+                wnd_size: self.advertised_wnd_size(),
                 seq_nr: seq,
                 ack_nr: ack,
                 payload: chunk.to_vec(),
@@ -943,7 +953,7 @@ impl UtpConnection {
                 connection_id: self.send_id,
                 timestamp_us: now_micros(),
                 timestamp_diff_us: diff,
-                wnd_size: RECV_WINDOW_BYTES,
+                wnd_size: self.advertised_wnd_size(),
                 seq_nr: seq,
                 ack_nr: ack,
                 payload: Vec::new(),
@@ -968,16 +978,22 @@ impl UtpConnection {
         let queued_w = queued.clone();
         let conn = Arc::new(self);
         let conn_r = conn.clone();
+        let conn_notify = conn.clone();
         let conn_w = conn;
         let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
         let (deliver_tx, mut deliver_rx) = mpsc::channel::<Vec<u8>>(64);
         // Separate writer task drains into app duplex without blocking uTP ACKs/retransmits.
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
+            let wnd_thresh = RECV_WINDOW_BYTES as usize;
             while let Some(data) = deliver_rx.recv().await {
                 let len = data.len();
                 let res = bridge_w.write_all(&data).await;
-                queued_w.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                let prev = queued_w.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                let now_queued = prev.saturating_sub(len);
+                if prev >= wnd_thresh && now_queued <= wnd_thresh / 2 && !conn_notify.state.lock().closed {
+                    let _ = conn_notify.send_state(now_micros()).await;
+                }
                 if res.is_err() {
                     break;
                 }
@@ -988,11 +1004,13 @@ impl UtpConnection {
             let mut idle_since = Instant::now();
             let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
             let mut pending_bytes = 0usize;
+            let hard_cap = (RECV_WINDOW_BYTES as usize).saturating_mul(4);
+            let mut eof_drain = false;
             loop {
                 if deliver_tx.is_closed() {
                     break;
                 }
-                if let Some(front) = pending.front() {
+                if let Some(_front) = pending.front() {
                     match deliver_tx.try_reserve() {
                         Ok(permit) => {
                             let item = pending.pop_front().unwrap();
@@ -1003,20 +1021,19 @@ impl UtpConnection {
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             // Keep draining uTP socket for ACKs/RTOs while waiting for space.
-                            let _ = front;
                         }
                     }
                 }
-                let allow_recv = pending_bytes < RECV_WINDOW_BYTES as usize;
-                let recv_fut = async {
-                    if allow_recv {
-                        conn_r.recv_bytes(Duration::from_millis(50)).await
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        Ok(Vec::new())
-                    }
+                if pending_bytes >= hard_cap {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                let poll_ms = if pending.is_empty() && conn_r.state.lock().inflight.is_empty() {
+                    250
+                } else {
+                    50
                 };
-                match recv_fut.await {
+                match conn_r.recv_bytes(Duration::from_millis(poll_ms)).await {
                     Ok(data) if !data.is_empty() => {
                         idle_since = Instant::now();
                         let len = data.len();
@@ -1034,6 +1051,19 @@ impl UtpConnection {
                         {
                             continue;
                         }
+                        if msg.contains("EOF") {
+                            eof_drain = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if eof_drain {
+                while let Some(item) = pending.pop_front() {
+                    let len = item.len();
+                    pending_bytes = pending_bytes.saturating_sub(len);
+                    if deliver_tx.send(item).await.is_err() {
+                        queued.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
                 }
@@ -1233,13 +1263,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(server.half_open.lock().is_empty(), "2nd bad probe must evict half-open slot");
 
-        // Cancelling connect() must immediately release its conns slot via ConnectSlotGuard.
+        // Cancelling connect() against a silent UDP socket forces mid-flight drop; ConnectSlotGuard must release the slot.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
         let gate = NetworkGate::new();
         let client = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate)
             .await
             .unwrap();
-        let drop_fut = client.connect(srv_addr, Duration::from_secs(10));
-        let _ = tokio::time::timeout(Duration::from_millis(50), drop_fut).await;
+        let drop_fut = client.connect(silent_addr, Duration::from_secs(10));
+        let res = tokio::time::timeout(Duration::from_millis(50), drop_fut).await;
+        assert!(res.is_err(), "connect to silent socket must time out while waiting for SYN-ACK");
         assert!(client.conns.lock().is_empty(), "cancelled connect() must not leak conns slot");
         client.stop();
         server.stop();

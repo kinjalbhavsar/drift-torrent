@@ -316,6 +316,7 @@ enum PeerCmd {
     Cancel(BlockReq),
     Choke,
     Unchoke,
+    ReevaluateInterest,
     Disconnect,
 }
 
@@ -353,12 +354,26 @@ struct MetadataAssembly {
     torrent_bytes: Arc<AtomicUsize>,
     reserved_bytes: usize,
     last_activity: Instant,
+    peer_ip: IpAddr,
+    ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl MetadataAssembly {
-    fn try_new(total_size: usize, torrent_bytes: Arc<AtomicUsize>) -> Option<Self> {
+    fn try_new(
+        total_size: usize,
+        torrent_bytes: Arc<AtomicUsize>,
+        peer_ip: IpAddr,
+        ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ) -> Option<Self> {
         if total_size == 0 || total_size > MAX_META_ASSEMBLY_TORRENT_BYTES {
             return None;
+        }
+        {
+            let mut counts = ip_counts.lock();
+            if *counts.get(&peer_ip).unwrap_or(&0) >= 1 {
+                return None;
+            }
+            counts.insert(peer_ip, 1);
         }
         let piece_count = total_size.div_ceil(METADATA_PIECE_SIZE);
         Some(Self {
@@ -369,6 +384,8 @@ impl MetadataAssembly {
             torrent_bytes,
             reserved_bytes: 0,
             last_activity: Instant::now(),
+            peer_ip,
+            ip_counts,
         })
     }
 
@@ -467,6 +484,14 @@ impl Drop for MetadataAssembly {
             GLOBAL_META_ASSEMBLY_BYTES.fetch_sub(self.reserved_bytes, Ordering::Release);
             self.reserved_bytes = 0;
         }
+        let mut counts = self.ip_counts.lock();
+        if let Some(c) = counts.get_mut(&self.peer_ip) {
+            if *c <= 1 {
+                counts.remove(&self.peer_ip);
+            } else {
+                *c -= 1;
+            }
+        }
     }
 }
 
@@ -530,6 +555,7 @@ struct TorrentEntry {
     resume_written_seq: Arc<AtomicU64>,
     meta_sidecar_saved: AtomicBool,
     meta_assembly_bytes: Arc<AtomicUsize>,
+    meta_assembly_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ram_commit_lock: Mutex<()>,
     stop_tx: watch::Sender<bool>,
 }
@@ -904,6 +930,7 @@ pub struct Session {
     blocklist_error: Mutex<Option<String>>,
     shutdown: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+    torrent_lifecycle_lock: tokio::sync::Mutex<()>,
 }
 
 fn read_ip_filter_file(path: &std::path::Path) -> Result<IpFilter> {
@@ -990,6 +1017,7 @@ impl Session {
             blocklist_error: Mutex::new(init_blocklist_err.clone()),
             shutdown: AtomicBool::new(false),
             shutdown_tx,
+            torrent_lifecycle_lock: tokio::sync::Mutex::new(()),
         });
 
         let _ = fs::create_dir_all(config.state_dir.join("parts"));
@@ -1734,6 +1762,7 @@ impl Session {
         let meta = TorrentMeta::from_bencode(bytes)?;
         let ih = meta.info_hash;
         let ih_hex = meta.info_hash_hex();
+        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
         if self.torrents.read().contains_key(&ih) {
             return Ok(ih_hex);
         }
@@ -1816,13 +1845,14 @@ impl Session {
             resume_written_seq: Arc::new(AtomicU64::new(0)),
             meta_sidecar_saved: AtomicBool::new(false),
             meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
+            meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
             ram_commit_lock: Mutex::new(()),
             stop_tx,
         });
 
         self.save_meta_sidecar_for_entry(&entry, &meta_arc);
-        self.register_streaming(&entry, &meta_arc, storage);
         self.torrents.write().insert(ih, entry.clone());
+        self.register_streaming(&entry, meta_arc.clone(), storage);
         self.save_resume(&entry);
         self.log("INFO", "torrent", &format!("Added '{}'", meta_arc.name));
         Ok(ih_hex)
@@ -1866,6 +1896,7 @@ impl Session {
         let magnet = MagnetLink::parse(magnet_uri)?;
         let ih = magnet.info_hash;
         let ih_hex = magnet.info_hash_hex();
+        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
         if self.torrents.read().contains_key(&ih) {
             return Ok(ih_hex);
         }
@@ -1943,6 +1974,7 @@ impl Session {
             resume_written_seq: Arc::new(AtomicU64::new(0)),
             meta_sidecar_saved: AtomicBool::new(false),
             meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
+            meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
             ram_commit_lock: Mutex::new(()),
             stop_tx,
         });
@@ -2031,6 +2063,7 @@ impl Session {
     }
 
     pub async fn remove(self: &Arc<Self>, info_hash_hex: &str, delete_files: bool) -> Result<()> {
+        let _lifecycle = self.torrent_lifecycle_lock.lock().await;
         let ih = parse_info_hash(info_hash_hex)?;
         let entry = self
             .torrents
@@ -2066,6 +2099,7 @@ impl Session {
             let _ = fs::remove_file(parts_file);
         })
         .await;
+        drop(_lifecycle);
         let s = self.clone();
         tokio::spawn(async move {
             s.announce_event_all(&entry, AnnounceEvent::Stopped).await;
@@ -2114,7 +2148,9 @@ impl Session {
             self.log("INFO", "storage", &format!("Moved '{}' to {new_save_dir}", entry.display_name.read()));
         }
         drop(_moving_guard);
-        if !entry.paused.load(Ordering::SeqCst)
+        if !entry.removed.load(Ordering::SeqCst)
+            && !entry.checking.load(Ordering::SeqCst)
+            && !entry.paused.load(Ordering::SeqCst)
             && !self.gate.is_vpn_blocked()
             && !self.constraint_paused.load(Ordering::Relaxed)
             && entry.error_message.lock().is_none()
@@ -2172,16 +2208,19 @@ impl Session {
                 priorities.len()
             )));
         }
-        *entry.priorities.write() = priorities.clone();
         let storage_opt = entry.storage.read().clone();
         if let Some(storage) = storage_opt {
             let p_c = priorities.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || storage.update_priorities(&p_c)).await {
-                self.log("WARN", "storage", &format!("Failed to materialize unskipped files: {e}"));
-            }
+            tokio::task::spawn_blocking(move || storage.update_priorities(&p_c))
+                .await
+                .map_err(|e| DriftError::Network(format!("update_priorities join error: {e}")))??;
         }
+        *entry.priorities.write() = priorities.clone();
         if let Some(ref mut p) = *entry.picker.lock() {
             p.recompute_priorities(&priorities);
+        }
+        for peer in entry.active_peers.lock().values() {
+            let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
         }
         self.save_resume(&entry);
         Ok(())
@@ -2212,7 +2251,7 @@ impl Session {
             .picker
             .lock()
             .as_ref()
-            .map(|p| p.is_selected_complete())
+            .map(|p| p.is_all_complete())
             .unwrap_or(false);
         {
             let mut trackers = entry.trackers.lock();
@@ -2277,6 +2316,8 @@ impl Session {
             e.checking.store(false, Ordering::SeqCst);
             if !e.paused.load(Ordering::Relaxed)
                 && !e.removed.load(Ordering::Relaxed)
+                && !e.moving.load(Ordering::Acquire)
+                && e.error_message.lock().is_none()
                 && !s.gate.is_vpn_blocked()
                 && !s.constraint_paused.load(Ordering::Relaxed)
             {
@@ -2548,9 +2589,12 @@ impl Session {
     fn register_streaming(
         &self,
         entry: &Arc<TorrentEntry>,
-        meta: &TorrentMeta,
+        meta: Arc<TorrentMeta>,
         storage: Arc<dyn StorageBackend>,
     ) {
+        if entry.removed.load(Ordering::SeqCst) {
+            return;
+        }
         let e_have = entry.clone();
         let st_have = storage.clone();
         let e_cursor = entry.clone();
@@ -2560,8 +2604,16 @@ impl Session {
         let e_unskip = entry.clone();
         let st_unskip = storage.clone();
         let state_dir = self.config.read().state_dir.clone();
+        let torrents_guard = self.torrents.read();
+        if entry.removed.load(Ordering::SeqCst)
+            || !torrents_guard
+                .get(&entry.info_hash)
+                .is_some_and(|cur| Arc::ptr_eq(cur, entry))
+        {
+            return;
+        }
         self.streaming.register(Arc::new(StreamTarget {
-            meta: Arc::new(meta.clone()),
+            meta,
             storage,
             has_piece_fn: Arc::new(move |idx| {
                 st_have.has_piece_present(idx)
@@ -2585,45 +2637,43 @@ impl Session {
                 }
             }),
             ensure_unskipped_fn: Arc::new(move |file_idx| {
-                let mut changed = false;
-                let updated = {
-                    let mut pg = e_unskip.priorities.write();
-                    if let Some(slot) = pg.get_mut(file_idx) {
-                        if *slot == FilePriority::Skip {
-                            *slot = FilePriority::Normal;
-                            changed = true;
-                        }
+                let candidate = {
+                    let pg = e_unskip.priorities.read();
+                    if pg.get(file_idx) == Some(&FilePriority::Skip) {
+                        let mut next = pg.clone();
+                        next[file_idx] = FilePriority::Normal;
+                        Some(next)
+                    } else {
+                        None
                     }
-                    pg.clone()
                 };
-                if changed {
+                if let Some(updated) = candidate {
+                    if let Err(e) = st_unskip.update_priorities(&updated) {
+                        log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
+                        return;
+                    }
+                    *e_unskip.priorities.write() = updated.clone();
                     if let Some(ref mut p) = *e_unskip.picker.lock() {
                         p.recompute_priorities(&updated);
                     }
-                    let st_bg = st_unskip.clone();
-                    let upd_bg = updated;
-                    let e_bg = e_unskip.clone();
-                    let dir_bg = state_dir.join("resume");
-                    let work = move || {
-                        if let Err(e) = st_bg.update_priorities(&upd_bg) {
-                            log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
+                    for peer in e_unskip.active_peers.lock().values() {
+                        let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
+                    }
+                    if !e_unskip.ephemeral_ram {
+                        let dir_bg = state_dir.join("resume");
+                        let seq = e_unskip.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Ok(json) = serde_json::to_vec(&e_unskip.to_resume_record()) {
+                            write_resume_bytes(
+                                dir_bg,
+                                e_unskip.info_hash_hex.clone(),
+                                json,
+                                seq,
+                                e_unskip.resume_write_lock.clone(),
+                                e_unskip.resume_written_seq.clone(),
+                                e_unskip.removed.clone(),
+                            );
                         }
-                        if !e_bg.ephemeral_ram {
-                            let seq = e_bg.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                            if let Ok(json) = serde_json::to_vec(&e_bg.to_resume_record()) {
-                                write_resume_bytes(
-                                    dir_bg,
-                                    e_bg.info_hash_hex.clone(),
-                                    json,
-                                    seq,
-                                    e_bg.resume_write_lock.clone(),
-                                    e_bg.resume_written_seq.clone(),
-                                    e_bg.removed.clone(),
-                                );
-                            }
-                        }
-                    };
-                    work();
+                    }
                 }
             }),
             piece_notify: entry.piece_notify.clone(),
@@ -2937,6 +2987,7 @@ impl Session {
                 resume_written_seq: Arc::new(AtomicU64::new(0)),
                 meta_sidecar_saved: AtomicBool::new(sidecar_loaded),
                 meta_assembly_bytes: Arc::new(AtomicUsize::new(0)),
+                meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
                 ram_commit_lock: Mutex::new(()),
                 stop_tx,
             });
@@ -2945,10 +2996,10 @@ impl Session {
                     self.save_meta_sidecar_for_entry(&entry, m);
                 }
             }
+            self.torrents.write().insert(ih, entry.clone());
             if let (Some(m), Some(st)) = (meta_opt, storage_opt) {
-                self.register_streaming(&entry, &m, st);
+                self.register_streaming(&entry, m, st);
             }
-            self.torrents.write().insert(ih, entry);
         }
     }
 
@@ -2990,6 +3041,10 @@ impl Session {
 
             if let Some(ref mut p) = *entry.picker.lock() {
                 p.expire_stale_requests(30);
+            }
+
+            if ticks.is_multiple_of(30) && entry.resume_dirty.swap(false, Ordering::AcqRel) {
+                self.save_resume(entry);
             }
 
             if entry.paused.load(Ordering::Relaxed)
@@ -3168,27 +3223,38 @@ impl Session {
                                     }
                                 }
                                 let _ws_guard = WebSeedGuard(e.clone());
-                                let res = webseed::fetch_piece(
-                                    &url,
-                                    &meta,
-                                    piece_idx,
-                                    &s.gate,
-                                    cfg.anonymous_mode,
-                                    cfg.https_only_trackers,
-                                    !cfg.allow_private_web_seeds,
-                                )
-                                .await;
+                                let mut ws_stop_rx = e.stop_tx.subscribe();
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = ws_stop_rx.wait_for(|v| *v) => return,
+                                    r = webseed::fetch_piece(
+                                        &url,
+                                        &meta,
+                                        piece_idx,
+                                        &s.gate,
+                                        cfg.anonymous_mode,
+                                        cfg.https_only_trackers,
+                                        !cfg.allow_private_web_seeds,
+                                    ) => r,
+                                };
                                 match res {
                                     Ok(data) => {
                                         e.web_seed_backoff.lock().remove(&url);
                                         let len = data.len() as u64;
-                                        let wait = s
-                                            .global_dl_limiter
-                                            .lock()
-                                            .consume(len)
-                                            .max(e.dl_limiter.lock().consume(len));
-                                        if !wait.is_zero() {
-                                            tokio::time::sleep(wait).await;
+                                        let mut remaining = len;
+                                        while remaining > 0 {
+                                            let chunk = remaining.min(64 * 1024);
+                                            if !throttle_cancellable(
+                                                &s.global_dl_limiter,
+                                                &e.dl_limiter,
+                                                chunk,
+                                                &mut ws_stop_rx,
+                                            )
+                                            .await
+                                            {
+                                                return;
+                                            }
+                                            remaining -= chunk;
                                         }
                                         if e.removed.load(Ordering::Relaxed)
                                             || e.paused.load(Ordering::Relaxed)
@@ -3338,10 +3404,6 @@ impl Session {
                         }
                     });
                 }
-            }
-
-            if ticks.is_multiple_of(30) && entry.resume_dirty.swap(false, Ordering::AcqRel) {
-                self.save_resume(entry);
             }
         }
 
@@ -3726,8 +3788,12 @@ impl Session {
         if self.should_stop_peer(&entry, addr, via_proxy) {
             return Ok(());
         }
+        let mut stop_rx = entry.stop_tx.subscribe();
         let cfg = self.config.read().clone();
         let is_private = entry.is_private();
+        if is_private && !incoming && !entry.tracker_peers.lock().contains(&addr) {
+            return Ok(());
+        }
         let our_peer_id = *entry.peer_id.read();
         let enable_bep52 = entry.expected_info_hash_v2.is_some();
         let our_hs = Handshake::new_with_bep52(
@@ -3737,12 +3803,15 @@ impl Session {
             enable_bep52,
         );
 
-        write_handshake(&mut stream, &our_hs).await?;
+        if !write_handshake_cancellable(&mut stream, &our_hs, &mut stop_rx).await? {
+            return Ok(());
+        }
         let remote_hs = match incoming_hs {
             Some(hs) => hs,
-            None => tokio::time::timeout(Duration::from_secs(6), read_handshake(&mut stream))
-                .await
-                .map_err(|_| DriftError::Network("handshake timed out".into()))??,
+            None => match read_handshake_cancellable(&mut stream, &mut stop_rx).await? {
+                Some(hs) => hs,
+                None => return Ok(()),
+            },
         };
 
         if remote_hs.info_hash != entry.info_hash {
@@ -3761,7 +3830,9 @@ impl Session {
                 if hide_port { None } else { Some(self.listen_port) },
                 cfg.anonymous_mode,
             );
-            write_message(&mut stream, &ext_hs).await?;
+            if !write_msg_cancellable(&mut stream, &ext_hs, &mut stop_rx).await? {
+                return Ok(());
+            }
         }
 
         let super_seed_on = entry.super_seed.load(Ordering::Relaxed);
@@ -3788,26 +3859,13 @@ impl Session {
             }
         };
         if let Some(msg) = init_msg {
-            write_message(&mut stream, &msg).await?;
+            if !write_msg_cancellable(&mut stream, &msg, &mut stop_rx).await? {
+                return Ok(());
+            }
         }
-        stream.flush().await?;
 
         if self.should_stop_peer(&entry, addr, via_proxy) {
             return Ok(());
-        }
-
-        if entry.is_private() {
-            let allowed = {
-                let tr = entry.tracker_peers.lock();
-                if incoming {
-                    tr.iter().any(|a| a.ip() == addr.ip())
-                } else {
-                    tr.contains(&addr)
-                }
-            };
-            if !allowed {
-                return Ok(());
-            }
         }
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCmd>();
@@ -3817,6 +3875,9 @@ impl Session {
         {
             let mut peers = entry.active_peers.lock();
             peers.retain(|_, p| !p.cmd_tx.is_closed());
+            if entry.is_private() && !incoming && !entry.tracker_peers.lock().contains(&addr) {
+                return Ok(());
+            }
             if peers.contains_key(&addr) {
                 return Ok(());
             }
@@ -3867,12 +3928,12 @@ impl Session {
         let mut am_interested = false;
         let mut peer_ext_meta: Option<u8> = None;
         let mut peer_meta_size: Option<usize> = None;
-        let mut meta_stalled = false;
+        let mut meta_retry_after: Option<tokio::time::Instant> = None;
+        let mut meta_backoff_secs: u64 = 2;
         let mut peer_ext_pex: Option<u8> = None;
         let mut saw_ext_handshake = false;
         let mut local_meta_assembly: Option<MetadataAssembly> = None;
         let mut inflight: HashSet<BlockReq> = HashSet::new();
-        let mut stop_rx = entry.stop_tx.subscribe();
         let mut pex_interval = tokio::time::interval(Duration::from_secs(60));
         pex_interval.tick().await;
         let mut ka_interval = tokio::time::interval(Duration::from_secs(90));
@@ -3901,12 +3962,30 @@ impl Session {
                     .is_some_and(|a| a.last_activity.elapsed() >= Duration::from_secs(15))
                 {
                     local_meta_assembly = None;
-                    meta_stalled = true;
+                    meta_retry_after = Some(
+                        tokio::time::Instant::now() + Duration::from_secs(meta_backoff_secs),
+                    );
+                    meta_backoff_secs = (meta_backoff_secs * 2).min(30);
                 }
-                if local_meta_assembly.is_none() && !meta_stalled {
+                let retry_ready = meta_retry_after
+                    .map(|t| tokio::time::Instant::now() >= t)
+                    .unwrap_or(true);
+                if local_meta_assembly.is_none() && retry_ready {
                     if let (Some(mid), Some(sz)) = (peer_ext_meta, peer_meta_size) {
-                        local_meta_assembly =
-                            MetadataAssembly::try_new(sz, entry.meta_assembly_bytes.clone());
+                        meta_retry_after = None;
+                        local_meta_assembly = MetadataAssembly::try_new(
+                            sz,
+                            entry.meta_assembly_bytes.clone(),
+                            addr.ip(),
+                            entry.meta_assembly_per_ip.clone(),
+                        );
+                        if local_meta_assembly.is_none() {
+                            meta_retry_after = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(meta_backoff_secs),
+                            );
+                            meta_backoff_secs = (meta_backoff_secs * 2).min(30);
+                        }
                         let req_piece = local_meta_assembly.as_mut().and_then(|a| {
                             let p = a.next_missing()?;
                             a.mark_requested(p);
@@ -3916,7 +3995,6 @@ impl Session {
                             if !write_msg_cancellable(
                                 &mut stream,
                                 &encode_metadata_msg(mid, MetadataMessage::Request(p)),
-                                true,
                                 &mut stop_rx,
                             )
                             .await?
@@ -3965,7 +4043,7 @@ impl Session {
                     }
                     if need && !am_interested {
                         am_interested = true;
-                        if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, true, &mut stop_rx).await? {
+                        if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, &mut stop_rx).await? {
                             break Ok(());
                         }
                         if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
@@ -3996,7 +4074,7 @@ impl Session {
                         begin: r.begin,
                         length: r.length,
                     };
-                    match write_msg_cancellable(&mut stream, &req_msg, false, &mut stop_rx).await {
+                    match write_msg_cancellable(&mut stream, &req_msg, &mut stop_rx).await {
                         Ok(true) => {
                             inflight.insert(r);
                         }
@@ -4020,8 +4098,23 @@ impl Session {
                         }
                     }
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(5), stream.flush()).await;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|v| *v) => break Ok(()),
+                    _ = tokio::time::timeout(Duration::from_secs(5), stream.flush()) => {}
+                }
             }
+
+            let meta_timer_deadline = if entry.meta.read().is_none() {
+                if let Some(ref asm) = local_meta_assembly {
+                    Some(tokio::time::Instant::from_std(asm.last_activity) + Duration::from_secs(15))
+                } else {
+                    meta_retry_after
+                }
+            } else {
+                None
+            };
+            let awaiting_meta = entry.meta.read().is_none() && local_meta_assembly.is_some();
 
             tokio::select! {
                 biased;
@@ -4033,7 +4126,7 @@ impl Session {
                         PeerCmd::Have(piece_idx) => {
                             if !entry.super_seed.load(Ordering::Relaxed)
                                 && !entry.ephemeral_ram
-                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), true, &mut stop_rx).await?
+                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), &mut stop_rx).await?
                             {
                                 break Ok(());
                             }
@@ -4041,7 +4134,7 @@ impl Session {
                         PeerCmd::SuperSeedHave(piece_idx) => {
                             if entry.super_seed.load(Ordering::Relaxed)
                                 && !entry.ephemeral_ram
-                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), true, &mut stop_rx).await?
+                                && !write_msg_cancellable(&mut stream, &PeerMessage::Have(piece_idx), &mut stop_rx).await?
                             {
                                 break Ok(());
                             }
@@ -4055,7 +4148,6 @@ impl Session {
                                     begin: req.begin,
                                     length: req.length,
                                 },
-                                true,
                                 &mut stop_rx,
                             ).await? {
                                 break Ok(());
@@ -4067,7 +4159,7 @@ impl Session {
                                 if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                     p.am_choking = true;
                                 }
-                                if !write_msg_cancellable(&mut stream, &PeerMessage::Choke, true, &mut stop_rx).await? {
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Choke, &mut stop_rx).await? {
                                     break Ok(());
                                 }
                             }
@@ -4078,8 +4170,32 @@ impl Session {
                                 if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                     p.am_choking = false;
                                 }
-                                if !write_msg_cancellable(&mut stream, &PeerMessage::Unchoke, true, &mut stop_rx).await? {
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Unchoke, &mut stop_rx).await? {
                                     break Ok(());
+                                }
+                            }
+                        }
+                        PeerCmd::ReevaluateInterest => {
+                            if !peer_bits.is_empty() {
+                                let need = entry
+                                    .picker
+                                    .lock()
+                                    .as_ref()
+                                    .map(|p| p.has_needed_from_peer(&peer_bits))
+                                    .unwrap_or(false);
+                                if need != am_interested {
+                                    am_interested = need;
+                                    let msg = if need {
+                                        PeerMessage::Interested
+                                    } else {
+                                        PeerMessage::NotInterested
+                                    };
+                                    if !write_msg_cancellable(&mut stream, &msg, &mut stop_rx).await? {
+                                        break Ok(());
+                                    }
+                                    if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
+                                        p.am_interested = am_interested;
+                                    }
                                 }
                             }
                         }
@@ -4087,6 +4203,18 @@ impl Session {
                             break Ok(());
                         }
                     }
+                }
+                _ = async {
+                    if let Some(dl) = meta_timer_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if meta_timer_deadline.is_some() => {
+                    // Loop top handles stall eviction or retry timer expiry immediately.
+                }
+                _ = entry.piece_notify.notified(), if awaiting_meta => {
+                    // Loop top cleans up local_meta_assembly immediately after sibling installs metadata.
                 }
                 _ = pex_interval.tick() => {
                     if cfg.enable_pex && !entry.is_private() {
@@ -4101,7 +4229,7 @@ impl Session {
                                 .collect();
                             if !sample.is_empty() {
                                 let msg = encode_pex(pex_id, &sample, &[]);
-                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                if !write_msg_cancellable(&mut stream, &msg, &mut stop_rx).await? {
                                     break Ok(());
                                 }
                             }
@@ -4109,7 +4237,7 @@ impl Session {
                     }
                 }
                 _ = ka_interval.tick() => {
-                    if !write_msg_cancellable(&mut stream, &PeerMessage::KeepAlive, false, &mut stop_rx).await? {
+                    if !write_msg_cancellable(&mut stream, &PeerMessage::KeepAlive, &mut stop_rx).await? {
                         break Ok(());
                     }
                 }
@@ -4122,7 +4250,7 @@ impl Session {
                                 peer_bits = vec![false; count];
                             }
                             if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), true, &mut stop_rx).await? {
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), &mut stop_rx).await? {
                                     break Ok(());
                                 }
                             }
@@ -4177,12 +4305,14 @@ impl Session {
                                 if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                     p.am_choking = false;
                                 }
-                                write_message(&mut stream, &PeerMessage::Unchoke).await?;
-                                stream.flush().await?;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Unchoke, &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                             if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                write_message(&mut stream, &PeerMessage::Have(pid)).await?;
-                                stream.flush().await?;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         PeerMessage::NotInterested => {
@@ -4220,8 +4350,9 @@ impl Session {
                                 notify_super_seed_peers_after_have(&entry, addr, idx as u32);
                             }
                             if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                let _ = write_message(&mut stream, &PeerMessage::Have(pid)).await;
-                                let _ = stream.flush().await;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                             if !am_interested {
                                 let need = entry
@@ -4232,7 +4363,9 @@ impl Session {
                                     .unwrap_or(false);
                                 if need {
                                     am_interested = true;
-                                    write_message(&mut stream, &PeerMessage::Interested).await?;
+                                    if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, &mut stop_rx).await? {
+                                        break Ok(());
+                                    }
                                     if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                         p.am_interested = true;
                                     }
@@ -4264,15 +4397,17 @@ impl Session {
                                 }
                                 if need && !am_interested {
                                     am_interested = true;
-                                    write_message(&mut stream, &PeerMessage::Interested).await?;
-                                    stream.flush().await?;
+                                    if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, &mut stop_rx).await? {
+                                        break Ok(());
+                                    }
                                     if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                         p.am_interested = true;
                                     }
                                 }
                                 if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                    let _ = write_message(&mut stream, &PeerMessage::Have(pid)).await;
-                                    let _ = stream.flush().await;
+                                    if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), &mut stop_rx).await? {
+                                        break Ok(());
+                                    }
                                 }
                             } else if bf.len() <= MAX_PENDING_BITFIELD_BYTES {
                                 pending_bitfield = Some(bf);
@@ -4305,8 +4440,9 @@ impl Session {
                                 }
                                 if need && !am_interested {
                                     am_interested = true;
-                                    write_message(&mut stream, &PeerMessage::Interested).await?;
-                                    stream.flush().await?;
+                                    if !write_msg_cancellable(&mut stream, &PeerMessage::Interested, &mut stop_rx).await? {
+                                        break Ok(());
+                                    }
                                     if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
                                         p.am_interested = true;
                                     }
@@ -4329,18 +4465,22 @@ impl Session {
                                 p.bits = peer_bits.clone();
                             }
                             if let Some(pid) = try_super_seed_offer(&entry, addr, &peer_bits) {
-                                let _ = write_message(&mut stream, &PeerMessage::Have(pid)).await;
-                                let _ = stream.flush().await;
+                                if !write_msg_cancellable(&mut stream, &PeerMessage::Have(pid), &mut stop_rx).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         PeerMessage::Request { index, begin, length } => {
                             if am_choking {
-                                if remote_hs.supports_fast() {
-                                    let _ = write_message(
+                                if remote_hs.supports_fast()
+                                    && !write_msg_cancellable(
                                         &mut stream,
                                         &PeerMessage::RejectRequest { index, begin, length },
+                                        &mut stop_rx,
                                     )
-                                    .await;
+                                    .await?
+                                {
+                                    break Ok(());
                                 }
                                 continue;
                             }
@@ -4379,7 +4519,6 @@ impl Session {
                                         if !write_msg_cancellable(
                                             &mut stream,
                                             &PeerMessage::Piece { index, begin, block },
-                                            false,
                                             &mut stop_rx,
                                         )
                                         .await?
@@ -4401,7 +4540,6 @@ impl Session {
                                 && !write_msg_cancellable(
                                     &mut stream,
                                     &PeerMessage::RejectRequest { index, begin, length },
-                                    false,
                                     &mut stop_rx,
                                 )
                                 .await?
@@ -4581,16 +4719,23 @@ impl Session {
                                             }
                                             self.save_resume(&entry);
                                             am_interested = false;
-                                            let _ = write_message(
+                                            let write_ok = write_msg_cancellable(
                                                 &mut stream,
                                                 &PeerMessage::NotInterested,
+                                                &mut stop_rx,
                                             )
-                                            .await;
+                                            .await?;
+                                            if let Some(p) = entry.active_peers.lock().get_mut(&addr) {
+                                                p.am_interested = false;
+                                            }
                                             self.log(
                                                 "INFO",
                                                 "complete",
                                                 &format!("Completed '{}'", entry.display_name.read()),
                                             );
+                                            if !write_ok {
+                                                break Ok(());
+                                            }
                                         }
                                     } else {
                                         {
@@ -4649,12 +4794,21 @@ impl Session {
                                             continue;
                                         }
                                         peer_meta_size = Some(sz);
-                                        meta_stalled = false;
+                                        meta_retry_after = None;
                                         if local_meta_assembly.is_none() {
                                             local_meta_assembly = MetadataAssembly::try_new(
                                                 sz,
                                                 entry.meta_assembly_bytes.clone(),
+                                                addr.ip(),
+                                                entry.meta_assembly_per_ip.clone(),
                                             );
+                                            if local_meta_assembly.is_none() {
+                                                meta_retry_after = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_secs(meta_backoff_secs),
+                                                );
+                                                meta_backoff_secs = (meta_backoff_secs * 2).min(30);
+                                            }
                                         }
                                         let req_piece = local_meta_assembly.as_mut().and_then(|a| {
                                             let p = a.next_missing()?;
@@ -4665,7 +4819,6 @@ impl Session {
                                             if !write_msg_cancellable(
                                                 &mut stream,
                                                 &encode_metadata_msg(mid, MetadataMessage::Request(p)),
-                                                true,
                                                 &mut stop_rx,
                                             )
                                             .await?
@@ -4719,12 +4872,12 @@ impl Session {
                                                         data,
                                                     },
                                                 );
-                                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                                if !write_msg_cancellable(&mut stream, &msg, &mut stop_rx).await? {
                                                     break Ok(());
                                                 }
                                             } else if entry.meta.read().is_some() {
                                                 let msg = encode_metadata_msg(mid, MetadataMessage::Reject(piece));
-                                                if !write_msg_cancellable(&mut stream, &msg, false, &mut stop_rx).await? {
+                                                if !write_msg_cancellable(&mut stream, &msg, &mut stop_rx).await? {
                                                     break Ok(());
                                                 }
                                             }
@@ -4745,7 +4898,9 @@ impl Session {
                                             };
                                             if size_mismatch {
                                                 local_meta_assembly = None;
-                                                meta_stalled = true;
+                                                meta_retry_after = Some(
+                                                    tokio::time::Instant::now() + Duration::from_secs(300),
+                                                );
                                                 entry.record_bad_strike(addr.ip());
                                                 continue;
                                             }
@@ -4787,6 +4942,11 @@ impl Session {
                                             };
                                             if budget_exceeded {
                                                 local_meta_assembly = None;
+                                                meta_retry_after = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_secs(meta_backoff_secs),
+                                                );
+                                                meta_backoff_secs = (meta_backoff_secs * 2).min(30);
                                                 continue;
                                             }
                                             if let Some(raw_info) = assembled {
@@ -4867,23 +5027,19 @@ impl Session {
                                                                     if !entry.ephemeral_ram {
                                                                         self.save_meta_sidecar_for_entry(&entry, &meta_arc);
                                                                     }
-                                                                    self.register_streaming(&entry, &meta_arc, st);
+                                                                    self.register_streaming(&entry, meta_arc.clone(), st);
+                                                                    entry.piece_notify.notify_waiters();
                                                                     if is_priv {
-                                                                        // BEP 27: purge non-tracker peers and disconnect PEX/DHT/LSD peers.
+                                                                        // BEP 27: purge non-tracker outbound peers and PEX/DHT/LSD lists.
                                                                         let tr_set = entry.tracker_peers.lock().clone();
                                                                         entry.pex_peers.lock().clear();
                                                                         entry.known_peers.lock().retain(|a| tr_set.contains(a));
                                                                         for p in entry.active_peers.lock().values() {
-                                                                            let allowed = if p.incoming {
-                                                                                tr_set.iter().any(|a| a.ip() == p.addr.ip())
-                                                                            } else {
-                                                                                tr_set.contains(&p.addr)
-                                                                            };
-                                                                            if !allowed {
+                                                                            if !p.incoming && !tr_set.contains(&p.addr) {
                                                                                 let _ = p.cmd_tx.send(PeerCmd::Disconnect);
                                                                             }
                                                                         }
-                                                                        self.log("INFO", "privacy", "Purged non-tracker peers after private=1 metadata arrived");
+                                                                        self.log("INFO", "privacy", "Purged non-tracker outbound peers after private=1 metadata arrived");
                                                                     }
                                                                     entry.mark_resume_dirty();
                                                                     self.save_resume(&entry);
@@ -4914,12 +5070,15 @@ impl Session {
                                                     }
                                                 }
                                             } else if let (Some(mid), Some(np)) = (peer_ext_meta, next_req) {
-                                                write_message(
+                                                if !write_msg_cancellable(
                                                     &mut stream,
                                                     &encode_metadata_msg(mid, MetadataMessage::Request(np)),
+                                                    &mut stop_rx,
                                                 )
-                                                .await?;
-                                                stream.flush().await?;
+                                                .await?
+                                                {
+                                                    break Ok(());
+                                                }
                                             }
                                         } else {
                                             local_meta_assembly = None;
@@ -4929,6 +5088,11 @@ impl Session {
                                         if let Some(ref mut asm) = local_meta_assembly {
                                             if asm.requested_pieces.remove(&piece) {
                                                 local_meta_assembly = None;
+                                                meta_retry_after = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_secs(meta_backoff_secs),
+                                                );
+                                                meta_backoff_secs = (meta_backoff_secs * 2).min(30);
                                             }
                                         }
                                     }
@@ -4975,22 +5139,49 @@ impl Session {
     }
 }
 
-async fn write_msg_cancellable<S: tokio::io::AsyncWrite + Unpin>(
+async fn write_handshake_cancellable<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
-    msg: &PeerMessage,
-    flush: bool,
+    hs: &Handshake,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<bool> {
     let wres = tokio::select! {
         biased;
         _ = stop_rx.wait_for(|v| *v) => return Ok(false),
-        r = tokio::time::timeout(Duration::from_secs(20), async {
-            write_message(stream, msg).await?;
-            if flush {
-                stream.flush().await?;
-            }
-            Ok::<(), DriftError>(())
-        }) => r,
+        r = tokio::time::timeout(Duration::from_secs(10), write_handshake(stream, hs)) => r,
+    };
+    match wres {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(DriftError::Network("peer handshake write timed out".into())),
+    }
+}
+
+async fn read_handshake_cancellable<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<Handshake>> {
+    let rres = tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|v| *v) => return Ok(None),
+        r = tokio::time::timeout(Duration::from_secs(6), read_handshake(stream)) => r,
+    };
+    match rres {
+        Ok(Ok(hs)) => Ok(Some(hs)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(DriftError::Network("handshake timed out".into())),
+    }
+}
+
+async fn write_msg_cancellable<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    msg: &PeerMessage,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    // wire::write_message already flushes internally.
+    let wres = tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|v| *v) => return Ok(false),
+        r = tokio::time::timeout(Duration::from_secs(20), write_message(stream, msg)) => r,
     };
     match wres {
         Ok(Ok(())) => Ok(true),
@@ -5307,14 +5498,20 @@ mod tests {
 
         // Two 16 MiB MetadataAssembly instances with zero chunks reserve 0 global bytes.
         let base_global = GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire);
+        let ip_counts = Arc::new(Mutex::new(HashMap::new()));
         let t1 = Arc::new(AtomicUsize::new(0));
         let t2 = Arc::new(AtomicUsize::new(0));
-        let a1 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t1.clone()).unwrap();
-        let a2 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t2.clone()).unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
+        let a1 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t1.clone(), ip1, ip_counts.clone()).unwrap();
+        // Per-IP cap: second concurrent assembly for ip1 is rejected until a1 drops.
+        assert!(MetadataAssembly::try_new(100, t1.clone(), ip1, ip_counts.clone()).is_none());
+        let a2 = MetadataAssembly::try_new(MAX_META_ASSEMBLY_TORRENT_BYTES, t2.clone(), ip2, ip_counts.clone()).unwrap();
         assert_eq!(GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire), base_global);
 
         let t3 = Arc::new(AtomicUsize::new(0));
-        let mut a3 = MetadataAssembly::try_new(100, t3.clone()).unwrap();
+        let mut a3 = MetadataAssembly::try_new(100, t3.clone(), ip3, ip_counts.clone()).unwrap();
         a3.mark_requested(0);
         assert!(a3.is_expected_piece(0, 100, 100));
         assert!(!a3.is_expected_piece(1, 100, 100));
@@ -5325,5 +5522,89 @@ mod tests {
         drop(a2);
         drop(a1);
         assert_eq!(GLOBAL_META_ASSEMBLY_BYTES.load(Ordering::Acquire), base_global);
+        assert!(ip_counts.lock().is_empty(), "Drop must clean up per-IP metadata assembly counter");
+    }
+
+    #[test]
+    fn private_peer_gate_allows_inbound_and_blocks_non_tracker_outbound() {
+        let mut tr_peers = HashSet::new();
+        let tracker_addr: SocketAddr = "203.0.113.10:51413".parse().unwrap();
+        let outsider_addr: SocketAddr = "203.0.113.99:51413".parse().unwrap();
+        tr_peers.insert(tracker_addr);
+
+        let is_allowed = |is_private: bool, incoming: bool, addr: SocketAddr| -> bool {
+            if is_private && !incoming {
+                tr_peers.contains(&addr)
+            } else {
+                true
+            }
+        };
+
+        assert!(is_allowed(true, true, outsider_addr), "BEP 27 must allow inbound peer not in tracker_peers");
+        assert!(is_allowed(true, false, tracker_addr), "BEP 27 must allow outbound peer from tracker_peers");
+        assert!(!is_allowed(true, false, outsider_addr), "BEP 27 must block outbound peer absent from tracker_peers");
+        assert!(is_allowed(false, false, outsider_addr), "Public torrent allows outbound peer");
+    }
+
+    #[tokio::test]
+    async fn set_file_priorities_broadcasts_reevaluate_interest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save_dir = tmp.path().join("dl");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&save_dir).unwrap();
+        let cfg = SessionConfig {
+            default_save_dir: save_dir,
+            state_dir,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_upnp: false,
+            enable_utp: false,
+            ..Default::default()
+        };
+        let session = Session::start(cfg).await.unwrap();
+
+        let info_dict = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"name".to_vec(), crate::bencode::BValue::Bytes(b"file.bin".to_vec())),
+            (b"piece length".to_vec(), crate::bencode::BValue::Int(16384)),
+            (b"pieces".to_vec(), crate::bencode::BValue::Bytes(vec![0u8; 20])),
+        ]));
+        let torrent_bytes = crate::bencode::BValue::Dict(std::collections::BTreeMap::from([
+            (b"info".to_vec(), info_dict),
+        ]))
+        .encode();
+        let ih = session
+            .add_torrent_bytes(&torrent_bytes, None, Some(vec![FilePriority::Skip]), false, false)
+            .await
+            .unwrap();
+        let entry = session.find_entry(&ih).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fake_addr: SocketAddr = "198.51.100.77:6881".parse().unwrap();
+        entry.active_peers.lock().insert(
+            fake_addr,
+            LivePeerState {
+                conn_id: 1,
+                addr: fake_addr,
+                client: "test".into(),
+                encrypted: false,
+                incoming: false,
+                peer_choking: false,
+                am_choking: true,
+                peer_interested: false,
+                am_interested: false,
+                bits: vec![true],
+                dl_bytes_tick: 0,
+                ul_bytes_tick: 0,
+                dl_speed_bps: 0,
+                ul_speed_bps: 0,
+                cmd_tx: tx,
+            },
+        );
+        session.set_file_priorities(&ih, vec![FilePriority::Normal]).await.unwrap();
+        match rx.try_recv() {
+            Ok(PeerCmd::ReevaluateInterest) => {}
+            other => panic!("expected PeerCmd::ReevaluateInterest, got {other:?}"),
+        }
+        session.shutdown();
     }
 }

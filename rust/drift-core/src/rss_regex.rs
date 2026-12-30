@@ -130,4 +130,22 @@ mod tests {
         assert!(!matches_rss_filter("Ubuntu 24.04", "[unclosed", ""));
         assert!(validate_rss_regex("(?<n>a)\\k<n>").is_some()); // backrefs rejected by regex crate
     }
+
+    #[test]
+    fn batch_filter_matches_once_and_fails_closed() {
+        let titles = vec![
+            "Show.S01E02.1080p.WEB".to_string(),
+            "Show.S01E02.1080p.CAM".to_string(),
+            "Show.S01E02.720p.WEB".to_string(),
+        ];
+        assert_eq!(
+            filter_rss_titles(&titles, "S\\d+E\\d+.*1080p", "CAM"),
+            vec![true, false, false]
+        );
+        assert_eq!(filter_rss_titles(&[], "1080p", ""), Vec::<bool>::new());
+        assert_eq!(
+            filter_rss_titles(&titles, "[unclosed", ""),
+            vec![false, false, false]
+        );
+    }
 }

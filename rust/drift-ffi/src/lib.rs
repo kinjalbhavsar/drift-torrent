@@ -589,6 +589,7 @@ pub struct DriftEngine {
     runtime: Arc<Runtime>,
     session: Arc<Session>,
     webui: Mutex<Option<WebUiServer>>,
+    webui_op_lock: tokio::sync::Mutex<()>,
     webui_gen: AtomicU64,
     is_shutdown: AtomicBool,
 }
@@ -616,6 +617,7 @@ impl DriftEngine {
             runtime,
             session,
             webui: Mutex::new(None),
+            webui_op_lock: tokio::sync::Mutex::new(()),
             webui_gen: AtomicU64::new(0),
             is_shutdown: AtomicBool::new(false),
         }))
@@ -901,9 +903,27 @@ impl DriftEngine {
 
     pub fn configure_webui(&self, cfg: WebUiConfigFfi) -> Result<WebUiStatusFfi, DriftFfiError> {
         let generation = self.webui_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let existing = {
-            let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
-            if self.webui_gen.load(Ordering::Acquire) != generation {
+        self.runtime.block_on(async {
+            let _op = self.webui_op_lock.lock().await;
+            let existing = {
+                let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
+                if self.webui_gen.load(Ordering::Acquire) != generation {
+                    return Ok(WebUiStatusFfi {
+                        running: false,
+                        port: 0,
+                        use_tls: false,
+                        cert_fingerprint: None,
+                    });
+                }
+                guard.take()
+            };
+            if let Some(mut existing) = existing {
+                existing.stop_and_wait().await;
+            }
+            if !cfg.enabled
+                || self.is_shutdown.load(Ordering::Acquire)
+                || self.webui_gen.load(Ordering::Acquire) != generation
+            {
                 return Ok(WebUiStatusFfi {
                     running: false,
                     port: 0,
@@ -911,30 +931,12 @@ impl DriftEngine {
                     cert_fingerprint: None,
                 });
             }
-            guard.take()
-        };
-        if let Some(mut existing) = existing {
-            self.runtime.block_on(existing.stop_and_wait());
-        }
-        if !cfg.enabled
-            || self.is_shutdown.load(Ordering::Acquire)
-            || self.webui_gen.load(Ordering::Acquire) != generation
-        {
-            return Ok(WebUiStatusFfi {
-                running: false,
-                port: 0,
-                use_tls: false,
-                cert_fingerprint: None,
-            });
-        }
-        let bind_addr = if cfg.bind_addr.trim().is_empty() {
-            "127.0.0.1".into()
-        } else {
-            cfg.bind_addr
-        };
-        let mut server = self
-            .runtime
-            .block_on(WebUiServer::start(
+            let bind_addr = if cfg.bind_addr.trim().is_empty() {
+                "127.0.0.1".into()
+            } else {
+                cfg.bind_addr
+            };
+            let mut server = WebUiServer::start(
                 self.session.clone(),
                 WebUiSettings {
                     enabled: true,
@@ -944,33 +946,35 @@ impl DriftEngine {
                     password_hash: cfg.password_hash,
                     use_tls: cfg.use_tls,
                 },
-            ))
+            )
+            .await
             .map_err(DriftFfiError::from)?;
-        let status = WebUiStatusFfi {
-            running: true,
-            port: server.bound_port,
-            use_tls: server.use_tls,
-            cert_fingerprint: server.cert_fingerprint.clone(),
-        };
-        let stale = {
-            let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
-            if self.is_shutdown.load(Ordering::Acquire)
-                || self.webui_gen.load(Ordering::Acquire) != generation
-            {
-                true
-            } else {
-                *guard = Some(server);
-                return Ok(status);
+            let status = WebUiStatusFfi {
+                running: true,
+                port: server.bound_port,
+                use_tls: server.use_tls,
+                cert_fingerprint: server.cert_fingerprint.clone(),
+            };
+            let stale = {
+                let mut guard = self.webui.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_shutdown.load(Ordering::Acquire)
+                    || self.webui_gen.load(Ordering::Acquire) != generation
+                {
+                    true
+                } else {
+                    *guard = Some(server);
+                    return Ok(status);
+                }
+            };
+            if stale {
+                server.stop_and_wait().await;
             }
-        };
-        if stale {
-            self.runtime.block_on(server.stop_and_wait());
-        }
-        Ok(WebUiStatusFfi {
-            running: false,
-            port: 0,
-            use_tls: false,
-            cert_fingerprint: None,
+            Ok(WebUiStatusFfi {
+                running: false,
+                port: 0,
+                use_tls: false,
+                cert_fingerprint: None,
+            })
         })
     }
 
@@ -994,10 +998,13 @@ impl DriftEngine {
     pub fn shutdown(&self) {
         self.is_shutdown.store(true, Ordering::Release);
         self.webui_gen.fetch_add(1, Ordering::SeqCst);
-        let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut w) = existing {
-            self.runtime.block_on(w.stop_and_wait());
-        }
+        self.runtime.block_on(async {
+            let _op = self.webui_op_lock.lock().await;
+            let existing = self.webui.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut w) = existing {
+                w.stop_and_wait().await;
+            }
+        });
         let _guard = self.runtime.enter();
         self.session.shutdown();
     }

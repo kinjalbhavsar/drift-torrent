@@ -396,6 +396,14 @@ impl PosixStorage {
         spans
     }
 
+    fn estimated_parts_file_bytes(parts: &HashMap<(usize, usize), Vec<u8>>) -> u64 {
+        let mut total = 8u64;
+        for data in parts.values() {
+            total = total.saturating_add(12).saturating_add(data.len() as u64);
+        }
+        total
+    }
+
     fn persist_parts(&self) -> Result<()> {
         let _pw = self.parts_write_lock.lock();
         let path = self.parts_path.lock().clone();
@@ -407,7 +415,13 @@ impl PosixStorage {
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut buf = Vec::with_capacity(8 + guard.len() * 16);
+        let est_bytes = Self::estimated_parts_file_bytes(&guard);
+        if est_bytes > MAX_PARTS_FILE_BYTES {
+            return Err(DriftError::InvalidArgument(
+                "parts sidecar exceeds 256 MiB limit".into(),
+            ));
+        }
+        let mut buf = Vec::with_capacity(est_bytes as usize);
         buf.extend_from_slice(PARTS_MAGIC);
         buf.extend_from_slice(&(guard.len() as u32).to_le_bytes());
         for (&(p, f), data) in guard.iter() {
@@ -423,11 +437,6 @@ impl PosixStorage {
             buf.extend_from_slice(data);
         }
         drop(guard);
-        if buf.len() as u64 > MAX_PARTS_FILE_BYTES {
-            return Err(DriftError::InvalidArgument(
-                "parts sidecar exceeds 256 MiB limit".into(),
-            ));
-        }
         let tmp = path.with_extension(format!("parts.{}.tmp", rand::random::<u32>()));
         let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;
@@ -734,6 +743,9 @@ impl StorageBackend for PosixStorage {
         let prios = self.priorities.lock();
         let mut parts = self.parts_data.lock();
         let mut touched_parts = false;
+        type PartBackup = ((usize, usize), Option<Vec<u8>>);
+        let mut rollback: Vec<PartBackup> = Vec::new();
+        let mut est_bytes = Self::estimated_parts_file_bytes(&parts);
 
         for (f_idx, file_offset, buf_offset, span_len) in spans {
             let entry = &self.files[f_idx];
@@ -743,7 +755,38 @@ impl StorageBackend for PosixStorage {
             let slice = &data[buf_offset..buf_offset + span_len];
             let prio = prios.get(f_idx).copied().unwrap_or(FilePriority::Normal);
             if prio == FilePriority::Skip {
-                parts.insert((piece_index, f_idx), slice.to_vec());
+                if slice.len() > MAX_SINGLE_PART_BYTES as usize {
+                    for (k, prev) in rollback.into_iter().rev() {
+                        match prev {
+                            Some(v) => { parts.insert(k, v); }
+                            None => { parts.remove(&k); }
+                        }
+                    }
+                    return Err(DriftError::InvalidArgument(format!(
+                        "part slice ({} bytes) exceeds max allowed size ({MAX_SINGLE_PART_BYTES})",
+                        slice.len()
+                    )));
+                }
+                let key = (piece_index, f_idx);
+                let prev_len = parts.get(&key).map(|v| 12u64 + v.len() as u64).unwrap_or(0);
+                let next_est = est_bytes
+                    .saturating_sub(prev_len)
+                    .saturating_add(12)
+                    .saturating_add(slice.len() as u64);
+                if next_est > MAX_PARTS_FILE_BYTES {
+                    for (k, prev) in rollback.into_iter().rev() {
+                        match prev {
+                            Some(v) => { parts.insert(k, v); }
+                            None => { parts.remove(&k); }
+                        }
+                    }
+                    return Err(DriftError::InvalidArgument(
+                        "parts sidecar exceeds 256 MiB limit".into(),
+                    ));
+                }
+                est_bytes = next_est;
+                let prev = parts.insert(key, slice.to_vec());
+                rollback.push((key, prev));
                 touched_parts = true;
             } else {
                 let file = self.fd_cache.lock().get_or_open(&base, &entry.path, true)?;
@@ -753,7 +796,16 @@ impl StorageBackend for PosixStorage {
         drop(parts);
         drop(prios);
         if touched_parts {
-            self.persist_parts()?;
+            if let Err(e) = self.persist_parts() {
+                let mut parts = self.parts_data.lock();
+                for (k, prev) in rollback.into_iter().rev() {
+                    match prev {
+                        Some(v) => { parts.insert(k, v); }
+                        None => { parts.remove(&k); }
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -837,8 +889,9 @@ impl StorageBackend for PosixStorage {
         if entry.is_padding {
             return Ok(out);
         }
-        // Snapshot overlapping .parts slices BEFORE reading disk so a concurrent
-        // flush_materialized_from_parts cannot remove a slice after we read zeros.
+        // Snapshot ONLY overlapping .parts sub-slices BEFORE reading disk so a concurrent
+        // flush_materialized_from_parts cannot remove a slice after we read zeros without
+        // cloning an entire 64 MiB piece per 64 KiB stream read.
         let abs_start = entry.offset + offset;
         let abs_end = abs_start + to_read as u64;
         let mut parts_snap: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -850,7 +903,17 @@ impl StorageBackend for PosixStorage {
             if !parts.is_empty() {
                 for pi in (fp as usize)..=(lp as usize) {
                     if let Some(part) = parts.get(&(pi, file_index)) {
-                        parts_snap.push((pi, part.clone()));
+                        let p_start = pi as u64 * self.piece_length;
+                        let part_abs_start = p_start.max(entry.offset);
+                        let part_abs_end = part_abs_start + part.len() as u64;
+                        let ov_start = abs_start.max(part_abs_start);
+                        let ov_end = abs_end.min(part_abs_end);
+                        if ov_end > ov_start {
+                            let dst_off = (ov_start - abs_start) as usize;
+                            let src_off = (ov_start - part_abs_start) as usize;
+                            let n = (ov_end - ov_start) as usize;
+                            parts_snap.push((dst_off, part[src_off..src_off + n].to_vec()));
+                        }
                     }
                 }
             }
@@ -871,21 +934,12 @@ impl StorageBackend for PosixStorage {
             Err(DriftError::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        for (pi, part) in parts_snap {
-            let p_start = pi as u64 * self.piece_length;
-            let part_abs_start = p_start.max(entry.offset);
-            let part_abs_end = part_abs_start + part.len() as u64;
-            let ov_start = abs_start.max(part_abs_start);
-            let ov_end = abs_end.min(part_abs_end);
-            if ov_end > ov_start {
-                let dst_off = (ov_start - abs_start) as usize;
-                let src_off = (ov_start - part_abs_start) as usize;
-                let n = (ov_end - ov_start) as usize;
-                out[dst_off..dst_off + n].copy_from_slice(&part[src_off..src_off + n]);
-                let end_off = dst_off + n;
-                if end_off > filled {
-                    filled = end_off;
-                }
+        for (dst_off, sub) in parts_snap {
+            let n = sub.len();
+            out[dst_off..dst_off + n].copy_from_slice(&sub);
+            let end_off = dst_off + n;
+            if end_off > filled {
+                filled = end_off;
             }
         }
         out.truncate(filled);
@@ -916,28 +970,36 @@ impl StorageBackend for PosixStorage {
     }
 
     fn update_priorities(&self, priorities: &[FilePriority]) -> Result<()> {
-        let _io = self.io_lock.read();
-        let mut guard = self.priorities.lock();
-        let old = guard.clone();
-        if priorities.len() == guard.len() {
-            *guard = priorities.to_vec();
+        let old = self.priorities.lock().clone();
+        if priorities.len() != old.len() {
+            return Ok(());
         }
-        drop(guard);
-        drop(_io);
         let mut first_err: Option<DriftError> = None;
         let mut unskipped_zero = false;
-        for (idx, new_p) in priorities.iter().enumerate() {
-            if *new_p != FilePriority::Skip
-                && old.get(idx).copied().unwrap_or(FilePriority::Normal) == FilePriority::Skip
-            {
+        let mut to_commit = old.clone();
+        for (idx, &new_p) in priorities.iter().enumerate() {
+            let prev_p = old[idx];
+            if new_p == FilePriority::Skip {
+                to_commit[idx] = FilePriority::Skip;
+                continue;
+            }
+            let has_pending_parts = self.parts_data.lock().keys().any(|&(_, f_idx)| f_idx == idx);
+            if prev_p == FilePriority::Skip || has_pending_parts {
                 if let Err(e) = self.flush_materialized_from_parts(idx) {
                     log::warn!("flush_materialized_from_parts({idx}) failed: {e}");
                     first_err.get_or_insert(e);
+                    // Do not commit non-Skip priority until .parts flush succeeds so retries remain possible.
+                    continue;
                 }
                 if self.files.get(idx).map(|f| f.length == 0).unwrap_or(false) {
                     unskipped_zero = true;
                 }
             }
+            to_commit[idx] = new_p;
+        }
+        {
+            let _io = self.io_lock.read();
+            *self.priorities.lock() = to_commit;
         }
         if unskipped_zero {
             if let Err(e) = self.materialize_zero_length_files() {
@@ -1487,5 +1549,52 @@ mod tests {
         fs::remove_file(dst.path().join("pkg/a.bin")).unwrap();
         st.fd_cache.lock().clear();
         assert!(st.read_block(0, 0, 16_384).is_err());
+    }
+
+    #[test]
+    fn read_file_range_returns_subslice_and_persist_failure_rolls_back() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let bundle = src.path().join("pkg2");
+        fs::create_dir_all(&bundle).unwrap();
+        let a = vec![0x11u8; 10_000];
+        let b: Vec<u8> = (0..6_384u32).map(|i| (i % 251) as u8).collect();
+        fs::write(bundle.join("a.bin"), &a).unwrap();
+        fs::write(bundle.join("b.bin"), &b).unwrap();
+        let (_, meta, _) = create_torrent(
+            &bundle,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new_with_parts_dir(
+            dst.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Normal, FilePriority::Skip],
+            Some(state.path().to_path_buf()),
+        )
+        .unwrap();
+        let mut full = a.clone();
+        full.extend_from_slice(&b);
+        st.write_piece(0, &full).unwrap();
+
+        // Reading a sub-range from skipped b.bin must return the exact sub-slice from .parts.
+        assert_eq!(st.read_file_range(1, 100, 256).unwrap(), b[100..356].to_vec());
+
+        // Pointing parts_path at an unwritable directory path forces persist_parts failure;
+        // rollback must prevent stale in-memory .parts entries from remaining.
+        let bad_path = state.path().join("not_a_file_dir");
+        fs::create_dir_all(&bad_path).unwrap();
+        let orig_path = st.parts_path.lock().clone();
+        *st.parts_path.lock() = bad_path;
+        let orig_len = st.parts_data.lock().len();
+        assert!(st.write_piece(0, &vec![0x55u8; 16_384]).is_err());
+        assert_eq!(st.parts_data.lock().len(), orig_len);
+        assert_eq!(st.parts_data.lock().get(&(0, 1)).unwrap(), &b);
+        *st.parts_path.lock() = orig_path;
     }
 }

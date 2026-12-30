@@ -342,6 +342,7 @@ async fn handle_client(
                         &mut stream,
                         "431 Request Header Fields Too Large",
                         "Headers too large",
+                        &mut stop_rx,
                     )
                     .await;
                 }
@@ -356,40 +357,40 @@ async fn handle_client(
     let path = parts.next().unwrap_or("");
 
     if method != "GET" && method != "HEAD" {
-        return send_simple(&mut stream, "405 Method Not Allowed", "Method not allowed").await;
+        return send_simple(&mut stream, "405 Method Not Allowed", "Method not allowed", &mut stop_rx).await;
     }
 
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if segs.len() < 4 || segs[0] != "stream" {
-        return send_simple(&mut stream, "404 Not Found", "Not found").await;
+        return send_simple(&mut stream, "404 Not Found", "Not found", &mut stop_rx).await;
     }
     let token_ok: bool = segs[1].as_bytes().ct_eq(expected_token.as_bytes()).into();
     if !token_ok {
-        return send_simple(&mut stream, "403 Forbidden", "Invalid stream token").await;
+        return send_simple(&mut stream, "403 Forbidden", "Invalid stream token", &mut stop_rx).await;
     }
     let Ok(ih_bytes) = hex::decode(segs[2]) else {
-        return send_simple(&mut stream, "400 Bad Request", "Invalid info hash").await;
+        return send_simple(&mut stream, "400 Bad Request", "Invalid info hash", &mut stop_rx).await;
     };
     if ih_bytes.len() != 20 {
-        return send_simple(&mut stream, "400 Bad Request", "Invalid info hash").await;
+        return send_simple(&mut stream, "400 Bad Request", "Invalid info hash", &mut stop_rx).await;
     }
     let mut ih = [0u8; 20];
     ih.copy_from_slice(&ih_bytes);
     let Ok(file_idx) = segs[3].parse::<usize>() else {
-        return send_simple(&mut stream, "400 Bad Request", "Invalid file index").await;
+        return send_simple(&mut stream, "400 Bad Request", "Invalid file index", &mut stop_rx).await;
     };
     if let Some((allowed_ih, allowed_file)) = scope_lock {
         if ih != allowed_ih || file_idx != allowed_file {
-            return send_simple(&mut stream, "403 Forbidden", "Out of cast scope").await;
+            return send_simple(&mut stream, "403 Forbidden", "Out of cast scope", &mut stop_rx).await;
         }
     }
 
     let target = targets.read().get(&ih).cloned();
     let Some(target) = target else {
-        return send_simple(&mut stream, "404 Not Found", "Torrent not found").await;
+        return send_simple(&mut stream, "404 Not Found", "Torrent not found", &mut stop_rx).await;
     };
     let Some(file) = target.meta.files.get(file_idx).cloned() else {
-        return send_simple(&mut stream, "404 Not Found", "File not found").await;
+        return send_simple(&mut stream, "404 Not Found", "File not found", &mut stop_rx).await;
     };
 
     let range_hdr = lines.find_map(|line| {
@@ -615,12 +616,23 @@ fn guess_mime(path: &str) -> &'static str {
     }
 }
 
-async fn send_simple(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+async fn send_simple(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await
+    tokio::select! {
+        biased;
+        _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => Ok(()),
+        r = tokio::time::timeout(Duration::from_secs(10), stream.write_all(resp.as_bytes())) => {
+            r.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream response write timed out"))?
+        }
+    }
 }
 
 #[cfg(test)]

@@ -591,24 +591,25 @@ impl PiecePicker {
         let now = Instant::now();
         let mut abandoned_parole = Vec::new();
         for (&pid, piece) in self.active.iter_mut() {
-            let mut any_pending = false;
             for i in 0..piece.block_count {
                 if !piece.received[i] {
                     if let Some(ts) = piece.requested[i] {
                         if now.duration_since(ts).as_secs() >= max_age_secs {
                             piece.requested[i] = None;
-                        } else {
-                            any_pending = true;
                         }
                     }
                 }
             }
-            if piece.parole_owner.is_some()
-                && (now.duration_since(piece.last_progress).as_secs() >= max_age_secs
-                    || (now.duration_since(piece.opened_at).as_secs() >= max_age_secs.saturating_mul(4)
-                        && !any_pending))
-            {
-                abandoned_parole.push(pid);
+            if piece.parole_owner.is_some() {
+                let hard_cap_secs = max_age_secs
+                    .saturating_mul(4)
+                    .max(((piece.piece_size as u64) / (16 * 1024)).saturating_mul(2))
+                    .min(600);
+                if now.duration_since(piece.last_progress).as_secs() >= max_age_secs
+                    || now.duration_since(piece.opened_at).as_secs() >= hard_cap_secs
+                {
+                    abandoned_parole.push(pid);
+                }
             }
         }
         for pid in abandoned_parole {
@@ -638,17 +639,19 @@ impl PiecePicker {
             .map(|ip| self.parole_strikes.contains_key(&ip))
             .unwrap_or(false);
 
-        // Paroled peer: only allow blocks on a single piece exclusively owned by this IP
+        // Paroled peer: strictly 1 solo piece exclusively owned by this IP
         // so poisoners are isolated onto solo pieces and banned cleanly.
         if is_paroled {
             let ip = peer_ip.unwrap();
-            let owned_pid = self
+            if let Some(&pid) = self
                 .active
                 .iter()
-                .find(|&(&pid, ap)| ap.parole_owner == Some(ip) && self.can_pick(pid as usize, peer_bits))
-                .map(|(&pid, _)| pid);
-            if let Some(pid) = owned_pid {
-                self.pick_from_piece(pid, max_requests, now, &mut out, Some(ip));
+                .find(|&(_, ap)| ap.parole_owner == Some(ip))
+                .map(|(pid, _)| pid)
+            {
+                if self.can_pick(pid as usize, peer_bits) {
+                    self.pick_from_piece(pid, max_requests, now, &mut out, Some(ip));
+                }
                 return out;
             }
             // Do not open new parole pieces during active endgame.
@@ -656,14 +659,18 @@ impl PiecePicker {
                 return out;
             }
             // Keep at most 2 concurrent parole pieces and cap total parole RAM at 32 MiB (allow 1 piece if empty).
-            if self.parole_active_count() >= 2 {
+            let parole_count = self.parole_active_count();
+            if parole_count >= 2 {
                 return out;
             }
             let cur_parole_bytes = self.parole_active_bytes();
             let parole_fits = |sz: usize, count: usize| {
                 count == 0 || cur_parole_bytes.saturating_add(sz) <= MAX_PAROLE_ACTIVE_BYTES
             };
-            let parole_count = self.parole_active_count();
+            let in_stream_window = |p: usize| {
+                self.stream_window
+                    .is_some_and(|(sw_s, sw_e)| p >= sw_s && p < sw_e.min(self.piece_count))
+            };
             let ram_range = self.active_ram_range();
             let mut next_pid = if let Some((rs, re)) = ram_range {
                 (rs..re).find(|&p| {
@@ -672,10 +679,6 @@ impl PiecePicker {
                         && parole_fits(self.piece_size(p) as usize, parole_count)
                 })
             } else {
-                let in_stream_window = |p: usize| {
-                    self.stream_window
-                        .is_some_and(|(sw_s, sw_e)| p >= sw_s && p < sw_e.min(self.piece_count))
-                };
                 (0..self.piece_count)
                     .filter(|&p| {
                         !in_stream_window(p)
@@ -690,19 +693,24 @@ impl PiecePicker {
                         FilePriority::Skip => 3,
                     })
             };
-            if ram_range.is_none() && next_pid.is_none() {
-                next_pid = (0..self.piece_count)
-                    .filter(|&p| {
-                        self.can_pick(p, peer_bits)
-                            && !self.active.contains_key(&(p as u32))
-                            && parole_fits(self.piece_size(p) as usize, parole_count)
+            // Recycle an idle normal partial piece (discarding mixed untrusted bytes) when no fresh piece exists.
+            if next_pid.is_none() {
+                let recyclable = self
+                    .active
+                    .iter()
+                    .find(|&(&pid, ap)| {
+                        ap.parole_owner.is_none()
+                            && !in_stream_window(pid as usize)
+                            && ap.requested.iter().all(|r| r.is_none())
+                            && now.duration_since(ap.last_progress) >= std::time::Duration::from_secs(15)
+                            && self.can_pick(pid as usize, peer_bits)
+                            && parole_fits(self.piece_size(pid as usize) as usize, parole_count)
                     })
-                    .min_by_key(|&p| match self.piece_priority[p] {
-                        FilePriority::High => 0u8,
-                        FilePriority::Normal => 1,
-                        FilePriority::Low => 2,
-                        FilePriority::Skip => 3,
-                    });
+                    .map(|(&pid, _)| pid);
+                if let Some(pid) = recyclable {
+                    self.active.remove(&pid);
+                    next_pid = Some(pid as usize);
+                }
             }
             if let Some(p) = next_pid {
                 self.pick_from_piece(p as u32, max_requests, now, &mut out, Some(ip));
@@ -1034,11 +1042,6 @@ impl RateLimiter {
         self.next_free_at = base + cost;
         (wait, true)
     }
-
-    pub fn consume(&mut self, bytes: u64) -> std::time::Duration {
-        let (dur, _) = self.reserve_step(bytes);
-        dur
-    }
 }
 
 #[cfg(test)]
@@ -1201,9 +1204,10 @@ mod tests {
     fn rate_limiter_gcra_paces_concurrent_callers_accurately() {
         // 16 KiB/s cap: burst allows ~16 KiB immediately; each subsequent 16 KiB advances slot by ~1s.
         let mut rl = RateLimiter::new(16_384);
-        let w0 = rl.consume(16_384);
-        let w1 = rl.consume(16_384);
-        let w2 = rl.consume(16_384);
+        let (w0, ok0) = rl.reserve_step(16_384);
+        let (w1, ok1) = rl.reserve_step(16_384);
+        let (w2, ok2) = rl.reserve_step(16_384);
+        assert!(ok0 && ok1 && ok2);
         assert_eq!(w0, std::time::Duration::ZERO);
         assert!(w1.as_secs_f64() >= 0.9 && w1.as_secs_f64() <= 1.2);
         assert!(w2.as_secs_f64() >= 1.9 && w2.as_secs_f64() <= 2.2);
@@ -1254,11 +1258,11 @@ mod tests {
 
         // RateLimiter: raising limit clears stale debt immediately.
         let mut rl = RateLimiter::new(1024);
-        let _ = rl.consume(4096);
+        let _ = rl.reserve_step(4096);
         let (wait_big, reserved) = rl.reserve_step(16_384);
         assert!(reserved);
         assert!(wait_big > std::time::Duration::from_secs(1));
         rl.set_limit(10_000_000);
-        assert_eq!(rl.consume(16_384), std::time::Duration::ZERO);
+        assert_eq!(rl.reserve_step(16_384).0, std::time::Duration::ZERO);
     }
 }

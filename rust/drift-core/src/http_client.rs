@@ -467,24 +467,23 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     let mut expected_total_len: Option<usize> = None;
     let mut headers_parsed = false;
     let mut is_chunked_resp = false;
-    let mut body_start_idx = 0usize;
+    let mut chunk_state = ChunkedFramingState::default();
     loop {
         if let Some(target_len) = expected_total_len {
             if buf.len() >= target_len {
                 break;
             }
         }
-        if headers_parsed
-            && is_chunked_resp
-            && buf.len() >= body_start_idx
-            && is_chunked_body_complete(&buf[body_start_idx..])?
-        {
+        if headers_parsed && is_chunked_resp && chunk_state.advance(&buf)? {
             break;
         }
         let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| DriftError::Network("HTTP read timed out".into()))??;
         if n == 0 {
+            if headers_parsed && is_chunked_resp && !chunk_state.is_done() {
+                return Err(DriftError::Network("truncated chunked HTTP response".into()));
+            }
             break;
         }
         if buf.len().saturating_add(n) > max_total {
@@ -507,13 +506,16 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
+            if status == 101 {
+                return Err(DriftError::Network("HTTP 101 Switching Protocols is not supported".into()));
+            }
             // Skip interim 1xx informational responses (e.g. 100 Continue, 103 Early Hints).
-            if (100..200).contains(&status) && status != 101 {
+            if (100..200).contains(&status) {
                 buf.drain(..body_start);
                 continue;
             }
             headers_parsed = true;
-            body_start_idx = body_start;
+            chunk_state = ChunkedFramingState::new(body_start);
             let no_body_status = is_head || matches!(status, 204 | 304);
             if no_body_status {
                 return Ok(buf);
@@ -559,45 +561,112 @@ async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(buf)
 }
 
-fn is_chunked_body_complete(body: &[u8]) -> Result<bool> {
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(false);
-        };
-        let line_end = pos + rel_crlf;
-        let line = std::str::from_utf8(&body[pos..line_end])
-            .map_err(|_| DriftError::Network("invalid UTF-8 in chunk size line".into()))?;
-        let hex_part = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| DriftError::Network("invalid HTTP chunk size".into()))?;
-        pos = line_end + 2;
-        if chunk_len == 0 {
-            // Consume optional trailer header lines until the terminating empty CRLF line.
-            loop {
-                if body.len().saturating_sub(pos) < 2 {
-                    return Ok(false);
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkStage {
+    SizeLine,
+    Data(usize),
+    Trailers,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChunkedFramingState {
+    pos: usize,
+    stage: ChunkStage,
+}
+
+impl Default for ChunkedFramingState {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl ChunkedFramingState {
+    fn new(body_start: usize) -> Self {
+        Self {
+            pos: body_start,
+            stage: ChunkStage::SizeLine,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.stage == ChunkStage::Done
+    }
+
+    /// Incrementally advances chunk framing state in O(N) total time across reads.
+    /// Returns `Ok(true)` once the terminating chunk and optional trailers are complete.
+    fn advance(&mut self, buf: &[u8]) -> Result<bool> {
+        loop {
+            match self.stage {
+                ChunkStage::Done => return Ok(true),
+                ChunkStage::SizeLine => {
+                    let rem = &buf[self.pos..];
+                    let Some(rel_crlf) = rem.windows(2).position(|w| w == b"\r\n") else {
+                        if rem.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(DriftError::Network("HTTP chunk size line exceeds limit".into()));
+                        }
+                        return Ok(false);
+                    };
+                    if rel_crlf > MAX_CHUNK_LINE_BYTES {
+                        return Err(DriftError::Network("HTTP chunk size line exceeds limit".into()));
+                    }
+                    let line = std::str::from_utf8(&rem[..rel_crlf])
+                        .map_err(|_| DriftError::Network("invalid UTF-8 in chunk size line".into()))?;
+                    let hex_part = line.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_part, 16)
+                        .map_err(|_| DriftError::Network("invalid HTTP chunk size".into()))?;
+                    self.pos += rel_crlf + 2;
+                    if chunk_len == 0 {
+                        self.stage = ChunkStage::Trailers;
+                    } else {
+                        self.stage = ChunkStage::Data(chunk_len);
+                    }
                 }
-                if &body[pos..pos + 2] == b"\r\n" {
-                    return Ok(true);
+                ChunkStage::Data(chunk_len) => {
+                    let Some(after_data) = self.pos.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
+                        return Err(DriftError::Network("HTTP chunk size overflow".into()));
+                    };
+                    if buf.len() < after_data {
+                        return Ok(false);
+                    }
+                    if &buf[self.pos + chunk_len..after_data] != b"\r\n" {
+                        return Err(DriftError::Network("missing CRLF after HTTP chunk".into()));
+                    }
+                    self.pos = after_data;
+                    self.stage = ChunkStage::SizeLine;
                 }
-                let Some(tr_rel) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
-                    return Ok(false);
-                };
-                pos += tr_rel + 2;
+                ChunkStage::Trailers => {
+                    let rem = &buf[self.pos..];
+                    if rem.len() < 2 {
+                        return Ok(false);
+                    }
+                    if &rem[..2] == b"\r\n" {
+                        self.pos += 2;
+                        self.stage = ChunkStage::Done;
+                        return Ok(true);
+                    }
+                    let Some(tr_rel) = rem.windows(2).position(|w| w == b"\r\n") else {
+                        if rem.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(DriftError::Network("HTTP trailer line exceeds limit".into()));
+                        }
+                        return Ok(false);
+                    };
+                    if tr_rel > MAX_CHUNK_LINE_BYTES {
+                        return Err(DriftError::Network("HTTP trailer line exceeds limit".into()));
+                    }
+                    self.pos += tr_rel + 2;
+                }
             }
         }
-        let Some(after_data) = pos.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
-            return Err(DriftError::Network("HTTP chunk size overflow".into()));
-        };
-        if body.len() < after_data {
-            return Ok(false);
-        }
-        if &body[pos + chunk_len..after_data] != b"\r\n" {
-            return Err(DriftError::Network("missing CRLF after HTTP chunk".into()));
-        }
-        pos = after_data;
     }
+}
+
+#[cfg(test)]
+fn is_chunked_body_complete(body: &[u8]) -> Result<bool> {
+    let mut state = ChunkedFramingState::new(0);
+    state.advance(body)
 }
 
 type ParsedHttpResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
@@ -864,5 +933,55 @@ mod tests {
         assert!(is_chunked_body_complete(with_ext_and_trailer).unwrap());
         let incomplete_trailer = b"5\r\nhello\r\n0\r\nX-Check: 1\r\n";
         assert!(!is_chunked_body_complete(incomplete_trailer).unwrap());
+
+        // Incremental byte-by-byte feeding matches full-buffer result.
+        let mut inc = ChunkedFramingState::new(0);
+        for i in 1..with_ext_and_trailer.len() {
+            assert!(!inc.advance(&with_ext_and_trailer[..i]).unwrap());
+        }
+        assert!(inc.advance(with_ext_and_trailer).unwrap());
+
+        // Oversized chunk size line must fail fast.
+        let huge_line = vec![b'a'; MAX_CHUNK_LINE_BYTES + 16];
+        assert!(is_chunked_body_complete(&huge_line).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_client_rejects_101_and_truncated_chunked_eof() {
+        let gate = NetworkGate::new();
+        let mk_opts = || HttpGetOptions {
+            max_bytes: 1024,
+            timeout: Duration::from_secs(3),
+            anonymous: false,
+            https_only: false,
+            block_private_ips: false,
+            range_header: None,
+            accept_gzip: false,
+            follow_redirects: false,
+        };
+
+        let srv101 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p101 = srv101.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = srv101.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").await;
+            }
+        });
+        assert!(http_get(&format!("http://127.0.0.1:{p101}/ws"), &gate, mk_opts()).await.is_err());
+
+        let srv_trunc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_trunc = srv_trunc.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = srv_trunc.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+                    .await;
+            }
+        });
+        assert!(http_get(&format!("http://127.0.0.1:{p_trunc}/t"), &gate, mk_opts()).await.is_err());
     }
 }
