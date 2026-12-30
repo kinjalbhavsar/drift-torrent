@@ -86,11 +86,18 @@ jobs:
       - name: Verify R8 minified release APKs keep required entrypoints
         run: |
           python3 - <<'PY'
-          import sys, zipfile
-          apks = [
-              "android/app/build/outputs/apk/play/release/app-play-release.apk",
-              "android/app/build/outputs/apk/foss/release/app-foss-release.apk",
+          import glob, sys, zipfile
+          patterns = [
+              "android/app/build/outputs/apk/play/release/*.apk",
+              "android/app/build/outputs/apk/foss/release/*.apk",
           ]
+          apks = []
+          for pattern in patterns:
+              matched = sorted(glob.glob(pattern))
+              if not matched:
+                  print(f"FAIL: no APKs matched {pattern}", file=sys.stderr)
+                  sys.exit(1)
+              apks.extend(matched)
           needles = [
               b"Luniffi/drift_core/",
               b"Ldev/drift/torrent/platform/DriftForegroundService;",
