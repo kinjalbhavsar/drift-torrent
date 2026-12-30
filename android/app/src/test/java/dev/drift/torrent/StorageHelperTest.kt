@@ -133,4 +133,103 @@ class StorageHelperTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun sweepOrphanedCreateStagingDirsSkipsActiveDirs() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val stagingRoot = File(context.cacheDir, "create_src").apply { mkdirs() }
+        val activeDir = File(stagingRoot, "active-uuid").apply {
+            mkdirs()
+            File(this, "payload.bin").writeText("active")
+        }
+        val staleDir = File(stagingRoot, "stale-uuid").apply {
+            mkdirs()
+            File(this, "old.bin").writeText("stale")
+        }
+        try {
+            StorageHelper.registerCreateStagingDir(activeDir.absolutePath)
+            StorageHelper.sweepOrphanedCreateStagingDirs(context)
+            assertTrue("Active staging dir must survive sweep", activeDir.exists())
+            assertFalse("Stale staging dir must be deleted", staleDir.exists())
+
+            StorageHelper.unregisterCreateStagingDir(activeDir.absolutePath)
+            StorageHelper.sweepOrphanedCreateStagingDirs(context)
+            assertFalse("Unregistered staging dir should be deleted", activeDir.exists())
+        } finally {
+            StorageHelper.unregisterCreateStagingDir(activeDir.absolutePath)
+            stagingRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sweepOrphanedSafTempFilesProtectsFinalizedAndTransientErrors() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val authority = "test.drift.stable.saf"
+        val finalizedUri = "content://$authority/doc/stable-1"
+        val errorUri = "content://$authority/doc/error-1"
+        var deleteCalled = false
+
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: android.net.Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): android.database.Cursor {
+                if (uri.toString() == errorUri) {
+                    throw SecurityException("Simulated transient provider error")
+                }
+                val c = android.database.MatrixCursor(
+                    arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                )
+                c.addRow(arrayOf("movie.mkv"))
+                return c
+            }
+
+            override fun getType(uri: android.net.Uri): String? = null
+            override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? = null
+            override fun delete(
+                uri: android.net.Uri,
+                selection: String?,
+                selectionArgs: Array<out String>?
+            ): Int {
+                deleteCalled = true
+                return 1
+            }
+
+            override fun update(
+                uri: android.net.Uri,
+                values: android.content.ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?
+            ): Int = 0
+        }
+        val info = android.content.pm.ProviderInfo().apply { this.authority = authority }
+        provider.attachInfo(context, info)
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider)
+
+        val prefs = context.getSharedPreferences("drift_saf_part_journal", Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(
+            "pending_uris",
+            setOf(
+                "$finalizedUri\n.drift-part-deadbeef-movie.mkv",
+                "$errorUri\n.drift-part-cafebabe-other.mkv"
+            )
+        ).commit()
+
+        StorageHelper.sweepOrphanedSafTempFiles(context)
+
+        assertFalse("Finalized stable-ID export must never be deleted", deleteCalled)
+        val remaining = prefs.getStringSet("pending_uris", emptySet()).orEmpty()
+        assertFalse(
+            "Finalized stable-ID entry should be pruned",
+            remaining.any { it.startsWith(finalizedUri) }
+        )
+        assertTrue(
+            "Transient error entry must remain in journal",
+            remaining.any { it.startsWith(errorUri) }
+        )
+    }
 }

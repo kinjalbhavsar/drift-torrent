@@ -536,7 +536,8 @@ private fun TorrentSummaryFfi.toUi() = TorrentSummaryUi(
     version = version.toUi(),
     saveDir = saveDir,
     errorMessage = errorMessage,
-    addedAtEpochSecs = addedAtEpochSecs.toLong()
+    addedAtEpochSecs = addedAtEpochSecs.toLong(),
+    prioritiesVersion = prioritiesVersion.toLong()
 )
 
 private fun TorrentDetailFfi.toUi() = TorrentDetailUi(

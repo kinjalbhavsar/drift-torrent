@@ -32,50 +32,150 @@ object StorageHelper {
     private const val KEY_PENDING_URIS = "pending_uris"
     private val safJournalLock = Any()
     private val activeSafTempUris = ConcurrentHashMap.newKeySet<String>()
+    private val activeCreateStagingDirs = ConcurrentHashMap.newKeySet<String>()
 
-    private fun recordSafTempUri(context: Context, uriStr: String) {
+    private sealed class SafQueryResult {
+        data class Found(val displayName: String?) : SafQueryResult()
+        data object Missing : SafQueryResult()
+        data object TransientError : SafQueryResult()
+    }
+
+    private fun parseJournalEntry(raw: String): Pair<String, String?> {
+        val nl = raw.indexOf('\n')
+        return if (nl >= 0) {
+            raw.substring(0, nl) to raw.substring(nl + 1).ifEmpty { null }
+        } else {
+            raw to null
+        }
+    }
+
+    private fun encodeJournalEntry(uriStr: String, tempName: String): String = "$uriStr\n$tempName"
+
+    private fun recordSafTempUri(context: Context, uriStr: String, tempName: String) {
         activeSafTempUris.add(uriStr)
         synchronized(safJournalLock) {
             val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
-            val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toMutableSet() ?: mutableSetOf()
-            next.add(uriStr)
-            prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+            val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())
+                ?.filterNot { parseJournalEntry(it).first == uriStr }
+                ?.toMutableSet()
+                ?: mutableSetOf()
+            next.add(encodeJournalEntry(uriStr, tempName))
+            val committed = prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+            if (!committed) {
+                android.util.Log.w("StorageHelper", "Failed to commit SAF temp URI journal entry")
+            }
         }
     }
 
     private fun removeSafTempUri(context: Context, uriStr: String) {
         synchronized(safJournalLock) {
             val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
-            val next = prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toMutableSet() ?: return
-            if (next.remove(uriStr)) {
-                prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+            val current = prefs.getStringSet(KEY_PENDING_URIS, emptySet()) ?: return
+            val next = current.filterNot { parseJournalEntry(it).first == uriStr }.toSet()
+            if (next.size != current.size) {
+                val committed = prefs.edit().putStringSet(KEY_PENDING_URIS, next).commit()
+                if (!committed) {
+                    android.util.Log.w("StorageHelper", "Failed to remove SAF temp URI journal entry")
+                }
             }
+        }
+    }
+
+    private fun querySafDisplayName(context: Context, uri: Uri): SafQueryResult {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    SafQueryResult.Missing
+                } else {
+                    val idx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val name = if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+                    SafQueryResult.Found(name)
+                }
+            } ?: SafQueryResult.Missing
+        } catch (_: Throwable) {
+            SafQueryResult.TransientError
+        }
+    }
+
+    fun registerCreateStagingDir(path: String) {
+        if (path.isBlank()) return
+        activeCreateStagingDirs.add(path)
+        runCatching { File(path).canonicalPath }.getOrNull()?.let { activeCreateStagingDirs.add(it) }
+    }
+
+    fun unregisterCreateStagingDir(path: String?) {
+        if (path.isNullOrBlank()) return
+        activeCreateStagingDirs.remove(path)
+        runCatching { File(path).canonicalPath }.getOrNull()?.let { activeCreateStagingDirs.remove(it) }
+    }
+
+    fun sweepOrphanedCreateStagingDirs(context: Context) {
+        val stagingRoot = File(context.cacheDir, "create_src")
+        if (!stagingRoot.exists() || !stagingRoot.isDirectory) return
+        stagingRoot.listFiles()?.forEach { child ->
+            val abs = child.absolutePath
+            val canon = runCatching { child.canonicalPath }.getOrNull()
+            if (activeCreateStagingDirs.contains(abs) || (canon != null && activeCreateStagingDirs.contains(canon))) {
+                return@forEach
+            }
+            runCatching { child.deleteRecursively() }
         }
     }
 
     /**
      * Deletes only Drift-created incomplete SAF temp documents recorded in our durable URI journal
-     * that are not currently active in-memory. Never deletes user files by filename pattern.
+     * that are not currently active in-memory and still retain their temporary `.drift-part-` name.
+     * Never deletes finalized files on stable-ID providers or prunes entries on transient query errors.
      */
     fun sweepOrphanedSafTempFiles(context: Context) {
         val snapshot = synchronized(safJournalLock) {
             val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
             prefs.getStringSet(KEY_PENDING_URIS, emptySet())?.toSet().orEmpty()
         }
-        for (uriStr in snapshot) {
+        for (raw in snapshot) {
+            val (uriStr, expectedTempName) = parseJournalEntry(raw)
             if (activeSafTempUris.contains(uriStr)) continue
             val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
             if (uri == null) {
                 removeSafTempUri(context, uriStr)
                 continue
             }
-            val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
-            if (doc == null || !doc.exists()) {
-                removeSafTempUri(context, uriStr)
-                continue
+            when (val q = querySafDisplayName(context, uri)) {
+                is SafQueryResult.TransientError -> continue
+                is SafQueryResult.Missing -> {
+                    removeSafTempUri(context, uriStr)
+                    continue
+                }
+                is SafQueryResult.Found -> {
+                    val name = q.displayName
+                    val stillTemp = (expectedTempName != null && name == expectedTempName) ||
+                        name?.startsWith(".drift-part-") == true
+                    if (!stillTemp) {
+                        // Already renamed to final name on a stable-ID provider; prune without deleting.
+                        removeSafTempUri(context, uriStr)
+                        continue
+                    }
+                }
             }
-            val deleted = runCatching { doc.delete() }.getOrDefault(false)
-            if (deleted || !doc.exists()) {
+            val stillJournaled = synchronized(safJournalLock) {
+                if (activeSafTempUris.contains(uriStr)) return@synchronized false
+                val prefs = context.applicationContext.getSharedPreferences(SAF_JOURNAL_PREFS, Context.MODE_PRIVATE)
+                prefs.getStringSet(KEY_PENDING_URIS, emptySet())
+                    ?.any { parseJournalEntry(it).first == uriStr } == true
+            }
+            if (!stillJournaled) continue
+            val deleted = runCatching {
+                android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri)
+            }.getOrElse {
+                runCatching { DocumentFile.fromSingleUri(context, uri)?.delete() == true }.getOrDefault(false)
+            }
+            if (deleted || querySafDisplayName(context, uri) is SafQueryResult.Missing) {
                 removeSafTempUri(context, uriStr)
             }
         }
@@ -266,8 +366,9 @@ object StorageHelper {
             if (!shouldContinue()) return false
             tempDoc = dir.createFile("application/octet-stream", tempName) ?: return false
             val uriStr = tempDoc.uri.toString()
+            val actualTempName = runCatching { tempDoc.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: tempName
             tempUriStr = uriStr
-            recordSafTempUri(context, uriStr)
+            recordSafTempUri(context, uriStr, actualTempName)
             if (!tempDoc.isFile) {
                 return false
             }
@@ -325,7 +426,9 @@ object StorageHelper {
                 deleted = runCatching { tempDoc.delete() }.getOrDefault(false)
             }
             if (tempUriStr != null) {
-                if (finalized || deleted || tempDoc?.exists() != true) {
+                val missing = finalized || deleted ||
+                    (tempDoc != null && querySafDisplayName(context, tempDoc.uri) is SafQueryResult.Missing)
+                if (missing) {
                     removeSafTempUri(context, tempUriStr)
                 }
                 activeSafTempUris.remove(tempUriStr)

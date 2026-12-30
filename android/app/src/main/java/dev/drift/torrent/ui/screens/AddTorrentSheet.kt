@@ -108,53 +108,13 @@ fun AddTorrentSheet(
     }
 
     LaunchedEffect(incomingSeedKey) {
-        val currentDraft = viewModel.addTorrentDraft.value
-        val needsSeed = incomingSeedKey != null && (
-            currentDraft.seedKey != incomingSeedKey ||
-                (currentDraft.inspected == null && currentDraft.errorText == null)
+        if (incomingSeedKey != null) {
+            viewModel.seedIncomingAddDraft(
+                seedKey = incomingSeedKey,
+                initialMagnet = initialMagnet,
+                initialTorrentBytes = initialTorrentBytes,
+                defaultSaveDir = defaultDir
             )
-        if (needsSeed) {
-            if (initialTorrentBytes != null) {
-                viewModel.updateAddTorrentDraft {
-                    it.copy(
-                        magnetOrUrlInput = "",
-                        torrentBytes = initialTorrentBytes,
-                        directPlayRam = false,
-                        seedKey = incomingSeedKey,
-                        errorText = null
-                    )
-                }
-                viewModel.inspectTorrentBytesResult(initialTorrentBytes)
-                    .onSuccess { meta ->
-                        viewModel.updateAddTorrentDraft {
-                            it.copy(
-                                inspected = meta,
-                                priorities = List(meta.files.size) { FilePriorityModel.NORMAL },
-                                errorText = null
-                            )
-                        }
-                    }
-                    .onFailure { err ->
-                        viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
-                    }
-            } else if (!initialMagnet.isNullOrBlank()) {
-                viewModel.updateAddTorrentDraft {
-                    it.copy(
-                        magnetOrUrlInput = initialMagnet,
-                        torrentBytes = null,
-                        priorities = emptyList(),
-                        seedKey = incomingSeedKey,
-                        errorText = null
-                    )
-                }
-                viewModel.parseMagnetResult(initialMagnet)
-                    .onSuccess { meta ->
-                        viewModel.updateAddTorrentDraft { it.copy(inspected = meta, errorText = null) }
-                    }
-                    .onFailure { err ->
-                        viewModel.updateAddTorrentDraft { it.copy(errorText = err.message) }
-                    }
-            }
         }
     }
 
@@ -319,9 +279,7 @@ fun AddTorrentSheet(
                             Text("Change .torrent")
                         }
                         TextButton(onClick = {
-                            viewModel.updateAddTorrentDraft {
-                                it.copy(torrentBytes = null, inspected = null, priorities = emptyList(), errorText = null)
-                            }
+                            viewModel.switchAddDraftToMagnetMode()
                         }) {
                             Text("Use magnet")
                         }

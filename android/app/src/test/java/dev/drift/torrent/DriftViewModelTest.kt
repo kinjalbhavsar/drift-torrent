@@ -385,4 +385,39 @@ class DriftViewModelTest {
         assertTrue(dev.drift.torrent.platform.TransferCoordinator.needsBackground(emptySnap, webUiRunning = false, hasActiveExports = true))
         assertTrue(dev.drift.torrent.platform.TransferCoordinator.needsBackground(emptySnap, webUiRunning = true, hasActiveExports = false))
     }
+
+    @Test
+    fun seedIncomingAddDraftAndSwitchToMagnetAndClearPendingPicker() = runTest {
+        val fake = FakeEngineClient()
+        val snapFlow = MutableStateFlow(fake.snapshot())
+        val settingsFlow = MutableStateFlow(AppSettings())
+        val vm = DriftViewModel(
+            engine = fake,
+            snapshotFlow = snapFlow,
+            settingsFlow = settingsFlow,
+            networkFlow = MutableStateFlow(NetworkState(isConnected = true, isVpnActive = true)),
+            webUiFlow = MutableStateFlow(WebUiStatusUi()),
+            updateSettingsFn = { t -> settingsFlow.value = t(settingsFlow.value) },
+            ioDispatcher = testDispatcher
+        )
+
+        vm.updateAddTorrentDraft { it.copy(fetchingUrl = true, magnetOrUrlInput = "https://example.com/slow.torrent") }
+        vm.seedIncomingAddDraft(
+            seedKey = "magnet-1",
+            initialMagnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            initialTorrentBytes = null,
+            defaultSaveDir = "/downloads"
+        )
+        assertTrue(!vm.addTorrentDraft.value.fetchingUrl)
+        assertEquals("magnet-1", vm.addTorrentDraft.value.seedKey)
+        assertEquals("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", vm.addTorrentDraft.value.magnetOrUrlInput)
+
+        vm.switchAddDraftToMagnetMode()
+        assertEquals(null, vm.incomingAddRequest.value)
+        assertTrue(vm.addTorrentDraft.value.seedKey?.startsWith("manual:") == true)
+        assertEquals(null, vm.addTorrentDraft.value.torrentBytes)
+
+        vm.clearPendingPickerAction()
+        assertEquals(null, vm.peekPendingPickerActionForTest())
+    }
 }

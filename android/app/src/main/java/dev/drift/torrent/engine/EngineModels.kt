@@ -84,7 +84,8 @@ data class TorrentSummaryUi(
     val version: TorrentVersionModel = TorrentVersionModel.V1,
     val saveDir: String,
     val errorMessage: String?,
-    val addedAtEpochSecs: Long
+    val addedAtEpochSecs: Long,
+    val prioritiesVersion: Long = 0L
 )
 
 @Immutable

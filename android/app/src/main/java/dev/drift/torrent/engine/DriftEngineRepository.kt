@@ -75,16 +75,17 @@ class DriftEngineRepository(
     private val stateSyncMutex = Mutex()
     private val webUiMutex = Mutex()
     private val exportJobs = ConcurrentHashMap<String, Job>()
-    private val exportEpochs = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val exportEpochGen = java.util.concurrent.atomic.AtomicLong(1L)
+    private val exportEpochs = ConcurrentHashMap<String, Long>()
     private val exportFailures = ConcurrentHashMap<String, ExportFailureState>()
     private val exportedDoneCache = ConcurrentHashMap.newKeySet<String>()
     private val startInitiated = AtomicBoolean(false)
 
     private fun currentExportEpoch(infoHash: String): Long =
-        exportEpochs[infoHash]?.get() ?: 0L
+        exportEpochs.computeIfAbsent(infoHash) { exportEpochGen.incrementAndGet() }
 
     private fun bumpExportEpoch(infoHash: String): Long =
-        exportEpochs.computeIfAbsent(infoHash) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+        exportEpochs.compute(infoHash) { _, _ -> exportEpochGen.incrementAndGet() }!!
 
     fun hasActiveExports(): Boolean = exportJobs.isNotEmpty()
 
@@ -115,6 +116,7 @@ class DriftEngineRepository(
     private val trackedDownloadingHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val previouslyCompleteHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val previouslyCompleteTotalBytes = ConcurrentHashMap<String, Long>()
+    private val previouslyCompletePriorityVersion = ConcurrentHashMap<String, Long>()
     @Volatile
     private var lastVpnBlocked = false
     @Volatile
@@ -274,6 +276,7 @@ class DriftEngineRepository(
                     synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }
                     previouslyCompleteHashes.add(t.infoHash)
                     previouslyCompleteTotalBytes[t.infoHash] = t.totalBytes
+                    previouslyCompletePriorityVersion[t.infoHash] = t.prioritiesVersion
                 }
             }
 
@@ -430,7 +433,7 @@ class DriftEngineRepository(
         exportedDoneCache.removeAll { it.startsWith(prefix) }
         previouslyCompleteHashes.remove(infoHash)
         previouslyCompleteTotalBytes.remove(infoHash)
-        exportEpochs.remove(infoHash)
+        previouslyCompletePriorityVersion.remove(infoHash)
         synchronized(notifiedCompleted) { notifiedCompleted.remove(infoHash) }
         synchronized(notifiedErrors) { notifiedErrors.remove(infoHash) }
         trackedDownloadingHashes.remove(infoHash)
@@ -440,14 +443,17 @@ class DriftEngineRepository(
     suspend fun clearSafExportStateForTorrent(infoHash: String) {
         bumpExportEpoch(infoHash)
         val prefix = "$infoHash|"
+        val toJoin = mutableListOf<Job>()
         exportJobs.entries.removeAll { (key, job) ->
             if (key.startsWith(prefix)) {
                 job.cancel()
+                toJoin.add(job)
                 true
             } else {
                 false
             }
         }
+        toJoin.forEach { runCatching { it.join() } }
         exportFailures.keys.removeAll { it.startsWith(prefix) }
         exportedDoneCache.removeAll { it.startsWith(prefix) }
         _safExportFailures.update { it - infoHash }
@@ -548,7 +554,8 @@ class DriftEngineRepository(
         }
 
         val hasActiveExports = exportJobs.isNotEmpty()
-        if (TransferCoordinator.needsBackground(snap, wStatus.running, hasActiveExports = hasActiveExports)) {
+        val wasBackgroundNeeded = TransferCoordinator.needsBackground(snap, wStatus.running, hasActiveExports = hasActiveExports)
+        if (wasBackgroundNeeded) {
             val remaining = activeTorrents.sumOf { (it.totalBytes - it.completedBytes).coerceAtLeast(0L) }
             val started = TransferCoordinator.ensureBackgroundActive(
                 context = context,
@@ -607,6 +614,8 @@ class DriftEngineRepository(
         val liveHashes = snap.torrents.mapTo(HashSet()) { it.infoHash }
         previouslyCompleteHashes.retainAll(liveHashes)
         previouslyCompleteTotalBytes.keys.retainAll(liveHashes)
+        previouslyCompletePriorityVersion.keys.retainAll(liveHashes)
+        var startedNewExport = false
         snap.torrents.forEach { t ->
             if (t.state == TorrentStatus.ERROR && synchronized(notifiedErrors) { notifiedErrors.add(t.infoHash) }) {
                 val body = if (inAppLocked) "A transfer encountered an error" else "${t.name}: ${t.errorMessage ?: "Unknown error"}"
@@ -620,18 +629,23 @@ class DriftEngineRepository(
             val isComplete = t.totalBytes > 0L && t.completedBytes >= t.totalBytes
             if (!isComplete && previouslyCompleteHashes.remove(t.infoHash)) {
                 previouslyCompleteTotalBytes.remove(t.infoHash)
+                previouslyCompletePriorityVersion.remove(t.infoHash)
                 // Torrent transitioned from complete back to incomplete (e.g., WebUI unskipped a file).
                 clearSafExportStateForTorrent(t.infoHash)
             } else if (isComplete) {
                 val prevTotal = previouslyCompleteTotalBytes[t.infoHash]
-                if (prevTotal != null && prevTotal != t.totalBytes) {
-                    // Wanted totalBytes changed while remaining complete (e.g., WebUI unskipped a fast/complete file).
+                val prevPrioVer = previouslyCompletePriorityVersion[t.infoHash]
+                if ((prevTotal != null && prevTotal != t.totalBytes) ||
+                    (prevPrioVer != null && prevPrioVer != t.prioritiesVersion)
+                ) {
+                    // Wanted totalBytes or prioritiesVersion changed while remaining complete (e.g., WebUI unskipped a file).
                     clearSafExportStateForTorrent(t.infoHash)
                 }
             }
             if (isComplete) {
                 previouslyCompleteHashes.add(t.infoHash)
                 previouslyCompleteTotalBytes[t.infoHash] = t.totalBytes
+                previouslyCompletePriorityVersion[t.infoHash] = t.prioritiesVersion
                 if (synchronized(notifiedCompleted) { notifiedCompleted.add(t.infoHash) }) {
                     val body = if (inAppLocked) "A download has completed" else t.name
                     NotificationChannels.postAlert(
@@ -655,7 +669,8 @@ class DriftEngineRepository(
                         try {
                             val persisted = attemptDao.get(t.infoHash)
                             if (persisted != null && persisted.treeUri == safUriStr &&
-                                (persisted.attempts >= MAX_EXPORT_RETRIES || nowEpoch < persisted.nextRetryEpochMs)
+                                (persisted.attempts >= MAX_EXPORT_RETRIES ||
+                                    (persisted.nextRetryEpochMs - nowEpoch) in 1L..600_000L)
                             ) {
                                 return@launch
                             }
@@ -749,12 +764,23 @@ class DriftEngineRepository(
                         }
                     }
                     if (exportJobs.putIfAbsent(failKey, job) == null) {
+                        startedNewExport = true
                         job.start()
                     } else {
                         job.cancel()
                     }
                 }
             }
+        }
+        if (startedNewExport && !wasBackgroundNeeded) {
+            TransferCoordinator.ensureBackgroundActive(
+                context = context,
+                estimatedRemainingBytes = 0L,
+                wifiOnly = latestSettings.wifiOnly,
+                webUiRunning = wStatus.running,
+                hasUserActiveTransfers = true,
+                allowUidtStart = allowUidtStart
+            )
         }
     }
 

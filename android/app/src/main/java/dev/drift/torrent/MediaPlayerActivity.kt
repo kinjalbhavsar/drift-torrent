@@ -409,9 +409,8 @@ class MediaPlayerActivity : AppCompatActivity() {
     private fun dismissPlayerControllerNow() {
         val pv = playerViewRef?.get() ?: return
         pv.hideController()
-        // Cycling useController tears down Media3's internal settingsWindow PopupWindow synchronously.
         pv.useController = false
-        pv.useController = true
+        pv.clearFocus()
     }
 
     override fun onStart() {

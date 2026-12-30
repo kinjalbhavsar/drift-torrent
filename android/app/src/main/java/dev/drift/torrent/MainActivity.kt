@@ -249,6 +249,7 @@ class MainActivity : AppCompatActivity() {
         if (isChangingConfigurations) {
             app.onActivityStoppedConfigChange()
         } else {
+            viewModel.clearPendingPickerAction()
             app.onActivityStoppedNonConfig()
         }
         super.onStop()
@@ -304,10 +305,12 @@ class MainActivity : AppCompatActivity() {
                 lockedState = false
                 unlocked = true
                 consumePendingIntent()
+                viewModel.consumePendingPickerAction(this@MainActivity)
             },
             onError = { err ->
                 promptInFlight = false
                 lockError = err
+                viewModel.clearPendingPickerAction()
             }
         )
     }

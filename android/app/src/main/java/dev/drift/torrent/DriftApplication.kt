@@ -126,15 +126,10 @@ class DriftApplication : Application(), Configuration.Provider {
         WatchFolderWorker.schedulePeriodic(this)
 
         engineRepo.backgroundScopeLaunch {
+            runCatching { dev.drift.torrent.platform.StorageHelper.sweepOrphanedCreateStagingDirs(this@DriftApplication) }
+        }
+        engineRepo.backgroundScopeLaunch {
             runCatching { dev.drift.torrent.platform.StorageHelper.sweepOrphanedSafTempFiles(this@DriftApplication) }
-            runCatching {
-                val stagingRoot = java.io.File(cacheDir, "create_src")
-                if (stagingRoot.exists() && stagingRoot.isDirectory) {
-                    stagingRoot.listFiles()?.forEach { child ->
-                        runCatching { child.deleteRecursively() }
-                    }
-                }
-            }
         }
     }
 
