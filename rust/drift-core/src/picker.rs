@@ -693,17 +693,25 @@ impl PiecePicker {
                         FilePriority::Skip => 3,
                     })
                     .or_else(|| {
-                        (0..self.piece_count)
+                        let (sw_s, sw_e) = self.stream_window?;
+                        let end = sw_e.min(self.piece_count);
+                        if sw_s >= end {
+                            return None;
+                        }
+                        (sw_s..end)
                             .filter(|&p| {
                                 self.can_pick(p, peer_bits)
                                     && !self.active.contains_key(&(p as u32))
                                     && parole_fits(self.piece_size(p) as usize, parole_count)
                             })
-                            .min_by_key(|&p| match self.piece_priority[p] {
-                                FilePriority::High => 0u8,
-                                FilePriority::Normal => 1,
-                                FilePriority::Low => 2,
-                                FilePriority::Skip => 3,
+                            .min_by_key(|&p| {
+                                let rank = match self.piece_priority[p] {
+                                    FilePriority::High => 0u8,
+                                    FilePriority::Normal => 1,
+                                    FilePriority::Low => 2,
+                                    FilePriority::Skip => 3,
+                                };
+                                (rank, std::cmp::Reverse(p))
                             })
                     })
             };
@@ -1335,5 +1343,36 @@ mod tests {
         assert_eq!(recycled[0].piece, 0);
         assert_eq!(recycled[0].begin, 0);
         assert_eq!(pk.active.get(&0).unwrap().parole_owner, Some(ip_bad));
+    }
+
+    #[test]
+    fn parole_in_window_fallback_picks_tail_and_gates_on_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("parole_win");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("v.mp4"), vec![7u8; 4 * 16_384]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &d,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                version: TorrentVersion::V1,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let mut pk = PiecePicker::new(&meta, vec![false, false, false, false], &[FilePriority::Normal]);
+        let ip_bad: std::net::IpAddr = "198.51.100.22".parse().unwrap();
+        let ip_other: std::net::IpAddr = "198.51.100.23".parse().unwrap();
+        let mut contribs = HashSet::new();
+        contribs.insert(ip_bad);
+        contribs.insert(ip_other);
+        pk.parole_contributors(&contribs);
+        pk.set_stream_window(0, 4);
+
+        let bits = vec![true, true, true, true];
+        let reqs = pk.next_requests_for_peer(&bits, 1, &HashSet::new(), Some(ip_bad));
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].piece, 3, "in-window parole fallback must pick window tail, not playback head");
     }
 }

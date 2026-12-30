@@ -10,6 +10,8 @@ use std::sync::Arc;
 const FD_CACHE_CAP: usize = 32;
 const PARTS_MAGIC: &[u8; 4] = b"DRPT";
 
+pub type MoveCommitFn = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
+
 /// Pluggable storage backend trait (POSIX direct I/O or RAM-bounded Direct Play; zero mmap).
 pub trait StorageBackend: Send + Sync {
     fn write_piece(&self, piece_index: usize, data: &[u8]) -> Result<()>;
@@ -27,9 +29,18 @@ pub trait StorageBackend: Send + Sync {
     fn verify_all(&self) -> Vec<bool>;
     fn update_priorities(&self, priorities: &[FilePriority]) -> Result<()>;
     fn delete_files(&self) -> Result<()>;
+    fn move_storage_with_commit(
+        &self,
+        new_base_dir: PathBuf,
+        on_committed: MoveCommitFn,
+    ) -> Result<()> {
+        let _ = (new_base_dir, on_committed);
+        Err(DriftError::InvalidArgument(
+            "move not supported for RAM storage".into(),
+        ))
+    }
     fn move_storage(&self, new_base_dir: PathBuf) -> Result<()> {
-        let _ = new_base_dir;
-        Err(DriftError::InvalidArgument("move not supported for RAM storage".into()))
+        self.move_storage_with_commit(new_base_dir, Box::new(|_| Ok(())))
     }
     fn set_protected_window(&self, _window: Option<(usize, usize)>) {}
     fn materialize_zero_length_files(&self) -> Result<()> {
@@ -71,12 +82,33 @@ fn retry_eintr<F: FnMut() -> libc::c_int>(mut f: F) -> libc::c_int {
     }
 }
 
-/// Open a relative path beneath `base` using `openat`/`mkdirat` with `O_NOFOLLOW | O_CLOEXEC`
-/// on every path component plus `O_NONBLOCK` + `S_ISREG` to eliminate symlink-swap TOCTOU and FIFO hangs.
-fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> {
-    use std::os::unix::io::FromRawFd;
+fn split_rel_components(rel: &Path) -> Result<(Vec<&std::ffi::OsStr>, &std::ffi::OsStr)> {
     use std::path::Component;
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => normals.push(seg),
+            Component::CurDir => {}
+            _ => {
+                return Err(DriftError::PathTraversal(
+                    "invalid path component in storage path".into(),
+                ));
+            }
+        }
+    }
+    let Some((file_name, parent_segs)) = normals.split_last() else {
+        return Err(DriftError::PathTraversal(
+            "empty storage relative path".into(),
+        ));
+    };
+    Ok((parent_segs.to_vec(), *file_name))
+}
 
+fn open_dir_chain_no_follow(
+    base: &Path,
+    parent_segs: &[&std::ffi::OsStr],
+    create: bool,
+) -> Result<RawFdGuard> {
     let base_c = cstring_from_os(base.as_os_str())?;
     let mut dir_fd = retry_eintr(|| unsafe {
         libc::open(
@@ -95,25 +127,9 @@ fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> 
     }
     let mut dir_guard = RawFdGuard(dir_fd);
 
-    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(seg) => normals.push(seg),
-            Component::CurDir => {}
-            _ => {
-                return Err(DriftError::PathTraversal(
-                    "invalid path component in storage path".into(),
-                ));
-            }
-        }
-    }
-    let Some((file_name, parent_segs)) = normals.split_last() else {
-        return Err(DriftError::PathTraversal("empty storage relative path".into()));
-    };
-
     for seg in parent_segs {
         let seg_c = cstring_from_os(seg)?;
-        if writable {
+        if create {
             let mk = retry_eintr(|| unsafe { libc::mkdirat(dir_guard.0, seg_c.as_ptr(), 0o755) });
             if mk < 0 {
                 let err = std::io::Error::last_os_error();
@@ -131,7 +147,8 @@ fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> 
         });
         if dir_fd < 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
                 return Err(DriftError::PathTraversal(
                     "symlink or non-directory component rejected inside storage directory".into(),
                 ));
@@ -140,7 +157,225 @@ fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> 
         }
         dir_guard = RawFdGuard(dir_fd);
     }
+    Ok(dir_guard)
+}
 
+fn fsync_dir_best_effort(base: &Path, rel_dir: &Path) {
+    let segs: Vec<&std::ffi::OsStr> = rel_dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            std::path::Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+    let Ok(dir_fd) = open_dir_chain_no_follow(base, &segs, false) else {
+        return;
+    };
+    let rc = retry_eintr(|| unsafe { libc::fsync(dir_fd.0) });
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::EROFS) | Some(libc::EPERM) | Some(libc::EACCES)
+        ) {
+            log::warn!("parent dir fsync failed for {}: {err}", rel_dir.display());
+        }
+    }
+}
+
+fn unlink_file_under_base(base: &Path, rel: &Path) -> Result<()> {
+    let (parent_segs, file_name) = split_rel_components(rel)?;
+    let dir_guard = open_dir_chain_no_follow(base, &parent_segs, false)?;
+    let file_c = cstring_from_os(file_name)?;
+    let rc = retry_eintr(|| unsafe { libc::unlinkat(dir_guard.0, file_c.as_ptr(), 0) });
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn rmdir_under_base(base: &Path, rel_dir: &Path) -> Result<()> {
+    let (parent_segs, dir_name) = split_rel_components(rel_dir)?;
+    let dir_guard = open_dir_chain_no_follow(base, &parent_segs, false)?;
+    let dir_c = cstring_from_os(dir_name)?;
+    let rc = retry_eintr(|| unsafe {
+        libc::unlinkat(dir_guard.0, dir_c.as_ptr(), libc::AT_REMOVEDIR)
+    });
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn copy_or_link_file_at(
+    src_dir_fd: libc::c_int,
+    src_name: &std::ffi::CString,
+    dst_dir_fd: libc::c_int,
+    dst_name: &std::ffi::CString,
+    direct_only: &mut bool,
+) -> Result<()> {
+    use std::os::unix::io::FromRawFd;
+
+    let mut st_dst: libc::stat = unsafe { std::mem::zeroed() };
+    if retry_eintr(|| unsafe {
+        libc::fstatat(
+            dst_dir_fd,
+            dst_name.as_ptr(),
+            &mut st_dst,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    }) == 0
+    {
+        return Err(DriftError::InvalidArgument(format!(
+            "destination file already exists: {}",
+            dst_name.to_string_lossy()
+        )));
+    }
+
+    let src_fd = retry_eintr(|| unsafe {
+        libc::openat(
+            src_dir_fd,
+            src_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    });
+    if src_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(DriftError::PathTraversal(
+                "symlink source rejected inside storage directory".into(),
+            ));
+        }
+        return Err(err.into());
+    }
+    let src_guard = RawFdGuard(src_fd);
+    let mut st_src: libc::stat = unsafe { std::mem::zeroed() };
+    if retry_eintr(|| unsafe { libc::fstat(src_guard.0, &mut st_src) }) < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st_src.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        return Err(DriftError::PathTraversal(
+            "non-regular source file rejected inside storage directory".into(),
+        ));
+    }
+    let cur_fl = unsafe { libc::fcntl(src_guard.0, libc::F_GETFL) };
+    if cur_fl >= 0 && (cur_fl & libc::O_NONBLOCK) != 0 {
+        unsafe {
+            libc::fcntl(src_guard.0, libc::F_SETFL, cur_fl & !libc::O_NONBLOCK);
+        }
+    }
+
+    if !*direct_only {
+        let lk = retry_eintr(|| unsafe {
+            libc::linkat(src_dir_fd, src_name.as_ptr(), dst_dir_fd, dst_name.as_ptr(), 0)
+        });
+        if lk == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !is_link_unsupported_err(&err) {
+            return Err(err.into());
+        }
+    }
+
+    let raw_src = src_guard.0;
+    std::mem::forget(src_guard);
+    let mut src_file = unsafe { File::from_raw_fd(raw_src) };
+
+    let copy_direct_at = |src_f: &mut File| -> Result<()> {
+        let dst_fd = retry_eintr(|| unsafe {
+            libc::openat(
+                dst_dir_fd,
+                dst_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            )
+        });
+        if dst_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut dst_file = unsafe { File::from_raw_fd(dst_fd) };
+        let res = (|| -> std::io::Result<()> {
+            std::io::copy(src_f, &mut dst_file)?;
+            dst_file.sync_all()?;
+            Ok(())
+        })();
+        drop(dst_file);
+        if let Err(e) = res {
+            unsafe {
+                libc::unlinkat(dst_dir_fd, dst_name.as_ptr(), 0);
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    };
+
+    if *direct_only {
+        return copy_direct_at(&mut src_file);
+    }
+
+    let tmp_name = std::ffi::CString::new(format!(
+        ".drift_mv_{}_{}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ))
+    .map_err(|_| DriftError::PathTraversal("invalid temp filename".into()))?;
+    let tmp_fd = retry_eintr(|| unsafe {
+        libc::openat(
+            dst_dir_fd,
+            tmp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    });
+    if tmp_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut tmp_file = unsafe { File::from_raw_fd(tmp_fd) };
+    let res = (|| -> std::io::Result<()> {
+        std::io::copy(&mut src_file, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = res {
+        unsafe {
+            libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
+        }
+        return Err(e.into());
+    }
+
+    let lk = retry_eintr(|| unsafe {
+        libc::linkat(dst_dir_fd, tmp_name.as_ptr(), dst_dir_fd, dst_name.as_ptr(), 0)
+    });
+    if lk == 0 {
+        unsafe {
+            libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
+        }
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
+    }
+    if is_link_unsupported_err(&err) {
+        use std::io::Seek;
+        *direct_only = true;
+        src_file.seek(std::io::SeekFrom::Start(0))?;
+        return copy_direct_at(&mut src_file);
+    }
+    Err(err.into())
+}
+
+/// Open a relative path beneath `base` using `openat`/`mkdirat` with `O_NOFOLLOW | O_CLOEXEC`
+/// on every path component plus `O_NONBLOCK` + `S_ISREG` to eliminate symlink-swap TOCTOU and FIFO hangs.
+fn open_file_no_follow(base: &Path, rel: &Path, writable: bool) -> Result<File> {
+    use std::os::unix::io::FromRawFd;
+
+    let (parent_segs, file_name) = split_rel_components(rel)?;
+    let dir_guard = open_dir_chain_no_follow(base, &parent_segs, writable)?;
     let file_c = cstring_from_os(file_name)?;
     let flags = if writable {
         libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
@@ -282,9 +517,28 @@ impl PosixStorage {
             let migrated = load_parts_file(&legacy_parts_path);
             if !migrated.is_empty() {
                 let mut direct_only = false;
-                if copy_file_no_clobber(&legacy_parts_path, &parts_path, &mut direct_only).is_ok() {
-                    let _ = fs::remove_file(&legacy_parts_path);
-                } else {
+                let copy_res = (|| -> Result<()> {
+                    let src_parent = legacy_parts_path
+                        .parent()
+                        .ok_or_else(|| DriftError::InvalidArgument("legacy parts has no parent".into()))?;
+                    let src_name = legacy_parts_path
+                        .file_name()
+                        .ok_or_else(|| DriftError::InvalidArgument("legacy parts has no name".into()))?;
+                    let dst_parent = parts_path
+                        .parent()
+                        .ok_or_else(|| DriftError::InvalidArgument("parts path has no parent".into()))?;
+                    let dst_name = parts_path
+                        .file_name()
+                        .ok_or_else(|| DriftError::InvalidArgument("parts path has no name".into()))?;
+                    let src_dir = open_dir_chain_no_follow(src_parent, &[], false)?;
+                    let dst_dir = open_dir_chain_no_follow(dst_parent, &[], false)?;
+                    let src_c = cstring_from_os(src_name)?;
+                    let dst_c = cstring_from_os(dst_name)?;
+                    copy_or_link_file_at(src_dir.0, &src_c, dst_dir.0, &dst_c, &mut direct_only)?;
+                    let _ = unlink_file_under_base(src_parent, Path::new(src_name));
+                    Ok(())
+                })();
+                if copy_res.is_err() {
                     // Keep the existing legacy file authoritative if migration copy failed.
                     parts_path = legacy_parts_path.clone();
                     parts_in_state_dir = false;
@@ -322,12 +576,6 @@ impl PosixStorage {
 
     fn current_base(&self) -> PathBuf {
         self.base_dir.lock().clone()
-    }
-
-    fn resolve_file_path(&self, entry: &FileEntry) -> Result<PathBuf> {
-        let base = self.current_base();
-        verify_no_symlinks_under(&base, &entry.path)
-            .map_err(|_| DriftError::PathTraversal(format!("resolved path escaped save directory: {}", entry.relative_path)))
     }
 
     fn piece_size(&self, index: usize) -> u64 {
@@ -465,57 +713,6 @@ impl PosixStorage {
 
 }
 
-fn verify_no_symlinks_under(base: &Path, rel: &Path) -> Result<PathBuf> {
-    let base_canon = base
-        .canonicalize()
-        .map_err(|_| DriftError::PathTraversal("invalid storage base directory".into()))?;
-    let mut cur = base_canon.clone();
-    let mut existing_prefix = base_canon.clone();
-    let mut still_exists = true;
-    for comp in rel.components() {
-        match comp {
-            std::path::Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(DriftError::PathTraversal(
-                                "symlink component rejected inside storage directory".into(),
-                            ));
-                        }
-                        if still_exists {
-                            existing_prefix = cur.clone();
-                        }
-                    }
-                    Err(_) => {
-                        still_exists = false;
-                    }
-                }
-            }
-            std::path::Component::CurDir => {}
-            _ => {
-                return Err(DriftError::PathTraversal(
-                    "invalid path component in storage path".into(),
-                ));
-            }
-        }
-    }
-    let canon_prefix = existing_prefix
-        .canonicalize()
-        .map_err(|_| DriftError::PathTraversal("failed to canonicalize storage path".into()))?;
-    if !canon_prefix.starts_with(&base_canon) {
-        return Err(DriftError::PathTraversal(
-            "resolved path escaped storage directory".into(),
-        ));
-    }
-    if !cur.starts_with(&base_canon) {
-        return Err(DriftError::PathTraversal(
-            "resolved path escaped storage directory".into(),
-        ));
-    }
-    Ok(cur)
-}
-
 fn is_link_unsupported_err(e: &std::io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -589,100 +786,43 @@ fn load_parts_file(path: &Path) -> HashMap<(usize, usize), Vec<u8>> {
 }
 
 fn probe_hard_link_supported(dir: &Path) -> bool {
+    let Ok(dir_guard) = open_dir_chain_no_follow(dir, &[], false) else {
+        return true;
+    };
     let id: u64 = rand::random();
-    let a = dir.join(format!(".drift_lk_a_{}_{}.tmp", std::process::id(), id));
-    let b = dir.join(format!(".drift_lk_b_{}_{}.tmp", std::process::id(), id));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    if opts.open(&a).is_err() {
+    let Ok(a_c) = std::ffi::CString::new(format!(".drift_lk_a_{}_{}.tmp", std::process::id(), id))
+    else {
+        return true;
+    };
+    let Ok(b_c) = std::ffi::CString::new(format!(".drift_lk_b_{}_{}.tmp", std::process::id(), id))
+    else {
+        return true;
+    };
+    let fd = retry_eintr(|| unsafe {
+        libc::openat(
+            dir_guard.0,
+            a_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    });
+    if fd < 0 {
         return true;
     }
-    let supported = match fs::hard_link(&a, &b) {
-        Ok(()) => true,
-        Err(e) if is_link_unsupported_err(&e) => false,
-        Err(_) => true,
+    let _fg = RawFdGuard(fd);
+    let lk = retry_eintr(|| unsafe {
+        libc::linkat(dir_guard.0, a_c.as_ptr(), dir_guard.0, b_c.as_ptr(), 0)
+    });
+    let supported = if lk == 0 {
+        true
+    } else {
+        !is_link_unsupported_err(&std::io::Error::last_os_error())
     };
-    let _ = fs::remove_file(&a);
-    let _ = fs::remove_file(&b);
+    unsafe {
+        libc::unlinkat(dir_guard.0, a_c.as_ptr(), 0);
+        libc::unlinkat(dir_guard.0, b_c.as_ptr(), 0);
+    }
     supported
-}
-
-fn copy_file_no_clobber(src: &Path, dst: &Path, direct_only: &mut bool) -> Result<()> {
-    let copy_direct = |src: &Path, dst: &Path| -> Result<()> {
-        let mut src_direct = File::open(src)?;
-        let mut direct_opts = OpenOptions::new();
-        direct_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            direct_opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut direct_dst = direct_opts.open(dst)?;
-        let copy_res = (|| -> std::io::Result<()> {
-            std::io::copy(&mut src_direct, &mut direct_dst)?;
-            direct_dst.sync_all()?;
-            Ok(())
-        })();
-        drop(direct_dst);
-        if let Err(ce) = copy_res {
-            let _ = fs::remove_file(dst);
-            return Err(ce.into());
-        }
-        Ok(())
-    };
-
-    if *direct_only {
-        return copy_direct(src, dst);
-    }
-
-    let parent = dst
-        .parent()
-        .ok_or_else(|| DriftError::InvalidArgument("move destination has no parent".into()))?;
-    let rand_id: u64 = rand::random();
-    let tmp_name = format!(".drift_mv_{}_{}.tmp", std::process::id(), rand_id);
-    let tmp_path = parent.join(tmp_name);
-    let mut src_f = File::open(src)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut dst_f = opts.open(&tmp_path)?;
-    let res = (|| -> std::io::Result<()> {
-        std::io::copy(&mut src_f, &mut dst_f)?;
-        dst_f.sync_all()?;
-        Ok(())
-    })();
-    drop(dst_f);
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    // Atomic non-clobbering publish via hard_link (fails with AlreadyExists if dst appeared concurrently).
-    match fs::hard_link(&tmp_path, dst) {
-        Ok(()) => {
-            let _ = fs::remove_file(&tmp_path);
-            Ok(())
-        }
-        Err(e) if is_link_unsupported_err(&e) => {
-            // Android MediaProvider FUSE, SELinux, and exFAT/FAT32 reject link(2).
-            // Remember this so subsequent files copy once directly without double-writing.
-            let _ = fs::remove_file(&tmp_path);
-            *direct_only = true;
-            copy_direct(src, dst)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(e.into())
-        }
-    }
 }
 
 impl StorageBackend for PosixStorage {
@@ -946,10 +1086,14 @@ impl StorageBackend for PosixStorage {
         }
         let mut parts = self.parts_data.lock();
         let mut moved: Vec<(usize, usize)> = Vec::new();
-        let mut touched_files: HashMap<usize, Arc<File>> = HashMap::new();
+        let mut dirty_parent_dirs: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         let mut first_err: Option<DriftError> = None;
 
         for (idx, &new_p) in priorities.iter().enumerate() {
+            if first_err.is_some() {
+                break;
+            }
             let prev_p = prios[idx];
             if new_p == FilePriority::Skip {
                 continue;
@@ -962,6 +1106,8 @@ impl StorageBackend for PosixStorage {
             }
             let has_pending_parts = parts.keys().any(|&(_, f_idx)| f_idx == idx);
             if prev_p == FilePriority::Skip || has_pending_parts {
+                let mut file_for_idx: Option<Arc<File>> = None;
+                let mut materialized_any = false;
                 if has_pending_parts {
                     for (&(p_idx, f_idx), data) in parts.iter() {
                         if f_idx != idx {
@@ -970,41 +1116,69 @@ impl StorageBackend for PosixStorage {
                         let p_start = p_idx as u64 * self.piece_length;
                         let ov_start = p_start.max(entry.offset);
                         let file_offset = ov_start - entry.offset;
-                        match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
-                            Ok(file) => match file.write_all_at(data, file_offset) {
-                                Ok(()) => {
-                                    touched_files.entry(idx).or_insert_with(|| Arc::clone(&file));
-                                    moved.push((p_idx, f_idx));
+                        let file_res = if let Some(ref f) = file_for_idx {
+                            Ok(Arc::clone(f))
+                        } else {
+                            self.fd_cache.lock().get_or_open(&base, &entry.path, true)
+                        };
+                        match file_res {
+                            Ok(file) => {
+                                if file_for_idx.is_none() {
+                                    file_for_idx = Some(Arc::clone(&file));
                                 }
-                                Err(e) => {
-                                    first_err.get_or_insert_with(|| e.into());
+                                match file.write_all_at(data, file_offset) {
+                                    Ok(()) => {
+                                        moved.push((p_idx, f_idx));
+                                        materialized_any = true;
+                                    }
+                                    Err(e) => {
+                                        first_err.get_or_insert_with(|| e.into());
+                                        break;
+                                    }
                                 }
-                            },
+                            }
                             Err(e) => {
                                 first_err.get_or_insert(e);
+                                break;
                             }
                         }
                     }
                 }
-                if entry.length == 0 {
-                    if let Err(e) = self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
-                        first_err.get_or_insert(e);
+                if first_err.is_none() && entry.length == 0 {
+                    match self.fd_cache.lock().get_or_open(&base, &entry.path, true) {
+                        Ok(file) => {
+                            materialized_any = true;
+                            if file_for_idx.is_none() {
+                                file_for_idx = Some(file);
+                            }
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
                 }
-            }
-        }
-
-        if first_err.is_none() {
-            for file in touched_files.values() {
-                if let Err(e) = file.sync_data() {
-                    first_err.get_or_insert_with(|| e.into());
-                    break;
+                // Sync and drop this file's handle immediately so bulk unskips respect FD_CACHE_CAP.
+                if let Some(file) = file_for_idx.take() {
+                    if first_err.is_none() {
+                        if let Err(e) = file.sync_data() {
+                            first_err.get_or_insert_with(|| e.into());
+                        }
+                    }
+                    drop(file);
+                }
+                if materialized_any && first_err.is_none() {
+                    let parent_rel = entry.path.parent().unwrap_or_else(|| Path::new(""));
+                    dirty_parent_dirs.insert(parent_rel.to_path_buf());
                 }
             }
         }
 
         if let Some(e) = first_err {
             return Err(e);
+        }
+
+        for rel_dir in dirty_parent_dirs {
+            fsync_dir_best_effort(&base, &rel_dir);
         }
 
         let had_moved = !moved.is_empty();
@@ -1074,40 +1248,48 @@ impl StorageBackend for PosixStorage {
         let base = self.current_base();
         let mut parent_dirs: Vec<PathBuf> = Vec::new();
         for f in &self.files {
-            if let Ok(path) = self.resolve_file_path(f) {
-                let _ = fs::remove_file(&path);
-                if self.is_multi_file {
-                    let mut p = path.parent();
-                    while let Some(dir) = p {
-                        if dir == base || !dir.starts_with(&base) {
-                            break;
-                        }
-                        parent_dirs.push(dir.to_path_buf());
-                        p = dir.parent();
+            if f.is_padding {
+                continue;
+            }
+            let _ = unlink_file_under_base(&base, &f.path);
+            if self.is_multi_file {
+                let mut p = f.path.parent();
+                while let Some(dir) = p {
+                    if dir.as_os_str().is_empty() {
+                        break;
                     }
+                    parent_dirs.push(dir.to_path_buf());
+                    p = dir.parent();
                 }
             }
         }
-        // Remove ONLY empty directories bottom-up so unrelated sibling files are never wiped.
+        // Remove ONLY empty directories bottom-up via dir-FD unlinkat(AT_REMOVEDIR).
         parent_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         parent_dirs.dedup();
         for dir in parent_dirs {
-            let _ = fs::remove_dir(dir);
+            let _ = rmdir_under_base(&base, &dir);
         }
-        let _ = fs::remove_file(self.parts_path.lock().clone());
+        let parts_path = self.parts_path.lock().clone();
+        if let (Some(parent), Some(name)) = (parts_path.parent(), parts_path.file_name()) {
+            let _ = unlink_file_under_base(parent, Path::new(name));
+        }
         Ok(())
     }
 
-    fn move_storage(&self, new_base_dir: PathBuf) -> Result<()> {
+    fn move_storage_with_commit(
+        &self,
+        new_base_dir: PathBuf,
+        on_committed: MoveCommitFn,
+    ) -> Result<()> {
         struct RollbackGuard {
-            created: Vec<PathBuf>,
+            created: Vec<(PathBuf, PathBuf)>,
             committed: bool,
         }
         impl Drop for RollbackGuard {
             fn drop(&mut self) {
                 if !self.committed {
-                    for p in self.created.drain(..) {
-                        let _ = fs::remove_file(p);
+                    for (base, rel) in self.created.drain(..) {
+                        let _ = unlink_file_under_base(&base, &rel);
                     }
                 }
             }
@@ -1125,9 +1307,9 @@ impl StorageBackend for PosixStorage {
         }
         self.fd_cache.lock().clear();
 
-        // Phase 1: Probe hardlink support once (falls back to single O_EXCL copy on EXDEV/EPERM/EACCES/EOPNOTSUPP/ENOSYS/EMLINK).
+        // Phase 1: Probe hardlink support once via dir-FD and copy/link all files without TOCTOU.
         let mut direct_only = !probe_hard_link_supported(&new_canon);
-        let mut to_remove: Vec<PathBuf> = Vec::new();
+        let mut to_remove: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut rollback = RollbackGuard {
             created: Vec::new(),
             committed: false,
@@ -1136,72 +1318,84 @@ impl StorageBackend for PosixStorage {
             if f.is_padding {
                 continue;
             }
-            let src = verify_no_symlinks_under(&old_base, &f.path)?;
-            if !src.exists() {
-                continue;
-            }
-            let dst = verify_no_symlinks_under(&new_canon, &f.path)
-                .map_err(|_| DriftError::PathTraversal("move destination escaped base dir".into()))?;
-            if fs::symlink_metadata(&dst).is_ok() {
-                return Err(DriftError::InvalidArgument(format!(
-                    "destination file already exists: {}",
-                    dst.display()
-                )));
-            }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if direct_only {
-                copy_file_no_clobber(&src, &dst, &mut direct_only)?;
-            } else {
-                match fs::hard_link(&src, &dst) {
-                    Ok(()) => {}
-                    Err(e) if is_link_unsupported_err(&e) => {
-                        copy_file_no_clobber(&src, &dst, &mut direct_only)?
-                    }
-                    Err(e) => return Err(e.into()),
+            let (parent_segs, file_name) = split_rel_components(&f.path)?;
+            let src_dir = match open_dir_chain_no_follow(&old_base, &parent_segs, false) {
+                Ok(fd) => fd,
+                Err(DriftError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let file_c = cstring_from_os(file_name)?;
+            let mut st_src: libc::stat = unsafe { std::mem::zeroed() };
+            if retry_eintr(|| unsafe {
+                libc::fstatat(
+                    src_dir.0,
+                    file_c.as_ptr(),
+                    &mut st_src,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            }) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    continue;
                 }
+                return Err(err.into());
             }
-            rollback.created.push(dst);
-            to_remove.push(src);
+            let dst_dir = open_dir_chain_no_follow(&new_canon, &parent_segs, true)?;
+            copy_or_link_file_at(src_dir.0, &file_c, dst_dir.0, &file_c, &mut direct_only)?;
+            rollback.created.push((new_canon.clone(), f.path.clone()));
+            to_remove.push((old_base.clone(), f.path.clone()));
         }
 
         let mut new_parts_opt: Option<PathBuf> = None;
         if !self.parts_in_state_dir {
             let old_parts = self.parts_path.lock().clone();
-            let new_parts = new_canon.join(format!(".drift.{}.parts", &self.info_hash_hex[..12]));
-            if old_parts.exists() {
-                if fs::symlink_metadata(&new_parts).is_ok() {
-                    return Err(DriftError::InvalidArgument(format!(
-                        "destination sidecar already exists: {}",
-                        new_parts.display()
-                    )));
-                }
-                if direct_only {
-                    copy_file_no_clobber(&old_parts, &new_parts, &mut direct_only)?;
-                } else {
-                    match fs::hard_link(&old_parts, &new_parts) {
-                        Ok(()) => {}
-                        Err(e) if is_link_unsupported_err(&e) => {
-                            copy_file_no_clobber(&old_parts, &new_parts, &mut direct_only)?
-                        }
-                        Err(e) => return Err(e.into()),
+            let new_parts_name = format!(".drift.{}.parts", &self.info_hash_hex[..12]);
+            let new_parts = new_canon.join(&new_parts_name);
+            if let (Some(old_parent), Some(old_name)) = (old_parts.parent(), old_parts.file_name())
+            {
+                if let Ok(src_dir) = open_dir_chain_no_follow(old_parent, &[], false) {
+                    let old_c = cstring_from_os(old_name)?;
+                    let mut st_p: libc::stat = unsafe { std::mem::zeroed() };
+                    if retry_eintr(|| unsafe {
+                        libc::fstatat(
+                            src_dir.0,
+                            old_c.as_ptr(),
+                            &mut st_p,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    }) == 0
+                    {
+                        let dst_dir = open_dir_chain_no_follow(&new_canon, &[], true)?;
+                        let new_c = cstring_from_os(std::ffi::OsStr::new(&new_parts_name))?;
+                        copy_or_link_file_at(
+                            src_dir.0,
+                            &old_c,
+                            dst_dir.0,
+                            &new_c,
+                            &mut direct_only,
+                        )?;
+                        rollback
+                            .created
+                            .push((new_canon.clone(), PathBuf::from(&new_parts_name)));
+                        to_remove.push((old_parent.to_path_buf(), PathBuf::from(old_name)));
                     }
                 }
-                rollback.created.push(new_parts.clone());
-                to_remove.push(old_parts);
             }
             new_parts_opt = Some(new_parts);
         }
 
-        // Phase 2: Commit new base dir atomically, then delete originals.
+        // Phase 2: Durably persist resume record pointing to new_canon BEFORE unlinking originals.
+        on_committed(&new_canon)?;
+
+        // Phase 3: Commit in-memory paths, then unlink originals via dir-FD unlinkat.
         rollback.committed = true;
         *self.base_dir.lock() = new_canon;
         if let Some(np) = new_parts_opt {
             *self.parts_path.lock() = np;
         }
-        for src in to_remove {
-            let _ = fs::remove_file(src);
+        for (base, rel) in to_remove {
+            let _ = unlink_file_under_base(&base, &rel);
         }
         Ok(())
     }
@@ -1707,5 +1901,76 @@ mod tests {
         assert!(st.materialize_zero_length_files().is_err());
         let moved_dst = tempfile::tempdir().unwrap();
         assert!(st.move_storage(moved_dst.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn move_storage_with_commit_rollback_preserves_originals() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let file_path = src.path().join("rollback.bin");
+        let payload = vec![0xABu8; 16_384];
+        fs::write(&file_path, &payload).unwrap();
+        let (_, meta, _) = create_torrent(
+            &file_path,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new(dst.path().to_path_buf(), &meta, vec![FilePriority::Normal]).unwrap();
+        st.write_piece(0, &payload).unwrap();
+
+        let err = st.move_storage_with_commit(
+            moved.path().to_path_buf(),
+            Box::new(|_| Err(DriftError::InvalidArgument("simulated resume failure".into()))),
+        );
+        assert!(err.is_err());
+        assert_eq!(st.save_dir(), dst.path().canonicalize().unwrap());
+        assert!(dst.path().join("rollback.bin").exists(), "original must remain intact on commit failure");
+        assert!(!moved.path().join("rollback.bin").exists(), "destination copy must be rolled back");
+    }
+
+    #[test]
+    fn bulk_unskip_over_fd_cache_cap_succeeds() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let bundle = src.path().join("many_files");
+        fs::create_dir_all(&bundle).unwrap();
+        let count = 40usize;
+        let mut full = Vec::new();
+        for i in 0..count {
+            let data = vec![(i as u8).wrapping_add(1); 1024];
+            fs::write(bundle.join(format!("f_{i:02}.bin")), &data).unwrap();
+            full.extend_from_slice(&data);
+        }
+        let (_, meta, _) = create_torrent(
+            &bundle,
+            CreateTorrentOptions {
+                piece_length: 65_536,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let st = PosixStorage::new_with_parts_dir(
+            dst.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Skip; meta.files.len()],
+            Some(state.path().to_path_buf()),
+        )
+        .unwrap();
+        st.write_piece(0, &full).unwrap();
+        st.update_priorities(&vec![FilePriority::Normal; meta.files.len()])
+            .unwrap();
+        assert!(st.parts_data.lock().is_empty());
+        assert!(st.fd_cache.lock().entries.len() <= FD_CACHE_CAP);
+        for i in 0..count {
+            let p = dst.path().join(format!("many_files/f_{i:02}.bin"));
+            assert_eq!(fs::read(p).unwrap().len(), 1024);
+        }
     }
 }

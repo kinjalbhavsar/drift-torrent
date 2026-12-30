@@ -24,7 +24,8 @@ pub struct StreamTarget {
     pub has_piece_fn: Arc<dyn Fn(usize) -> bool + Send + Sync>,
     pub set_cursor_fn: Arc<dyn Fn(usize, usize) + Send + Sync>,
     pub clear_cursor_fn: Arc<dyn Fn() + Send + Sync>,
-    pub ensure_unskipped_fn: Arc<dyn Fn(usize) + Send + Sync>,
+    pub ensure_unskipped_fn:
+        Arc<dyn Fn(usize, Instant) -> std::result::Result<(), String> + Send + Sync>,
     pub piece_notify: Arc<Notify>,
     pub active_streams: AtomicUsize,
 }
@@ -432,11 +433,24 @@ async fn handle_client(
     // Ensure auto-unskip completes before sending headers so materialization finishes cleanly.
     if method != "HEAD" {
         let cb = target.ensure_unskipped_fn.clone();
-        let _ = tokio::time::timeout(
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let unskip_res = tokio::time::timeout(
             Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || (cb)(file_idx)),
+            tokio::task::spawn_blocking(move || (cb)(file_idx, deadline)),
         )
         .await;
+        match unskip_res {
+            Ok(Ok(Ok(()))) => {}
+            _ => {
+                let hdr = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
+                    r = write_with_timeout(&mut stream, hdr.as_bytes()) => r?,
+                }
+                return Ok(());
+            }
+        }
     }
 
     let content_len = end - start + 1;
@@ -684,8 +698,9 @@ mod tests {
             clear_cursor_fn: Arc::new(move || {
                 cl.store(true, Ordering::SeqCst);
             }),
-            ensure_unskipped_fn: Arc::new(move |_| {
+            ensure_unskipped_fn: Arc::new(move |_, _| {
                 us.store(true, Ordering::SeqCst);
+                Ok(())
             }),
             piece_notify: Arc::new(Notify::new()),
             active_streams: AtomicUsize::new(0),
@@ -721,5 +736,47 @@ mod tests {
             .await
             .unwrap();
         assert!(cast_url.contains("http://127.0.0.1:"));
+    }
+
+    #[tokio::test]
+    async fn streaming_server_returns_503_when_unskip_fails() {
+        let src = tempfile::tempdir().unwrap();
+        let file_path = src.path().join("video.mp4");
+        fs::write(&file_path, vec![1u8; 32_768]).unwrap();
+        let (_, meta, _) = create_torrent(
+            &file_path,
+            CreateTorrentOptions {
+                piece_length: 16_384,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+        let storage = PosixStorage::new(
+            src.path().to_path_buf(),
+            &meta,
+            vec![FilePriority::Skip],
+        )
+        .unwrap();
+        let server = StreamingServer::start().await.unwrap();
+        server.register(Arc::new(StreamTarget {
+            meta: Arc::new(meta.clone()),
+            storage,
+            has_piece_fn: Arc::new(|_| true),
+            set_cursor_fn: Arc::new(|_, _| {}),
+            clear_cursor_fn: Arc::new(|| {}),
+            ensure_unskipped_fn: Arc::new(|_, _| Err("disk full".into())),
+            piece_notify: Arc::new(Notify::new()),
+            active_streams: AtomicUsize::new(0),
+        }));
+        let url = server.stream_url(&meta.info_hash_hex(), 0, "video.mp4");
+        let path = url.split(&format!(":{}", server.port)).nth(1).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let hdr = String::from_utf8_lossy(&resp);
+        assert!(hdr.starts_with("HTTP/1.1 503 Service Unavailable"), "got: {hdr}");
     }
 }

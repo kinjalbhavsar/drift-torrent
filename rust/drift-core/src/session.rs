@@ -307,6 +307,8 @@ struct ResumeRecord {
     download_limit_bps: u64,
     upload_limit_bps: u64,
     added_at_epoch_secs: u64,
+    #[serde(default)]
+    priorities_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +859,7 @@ impl TorrentEntry {
             download_limit_bps,
             upload_limit_bps,
             added_at_epoch_secs: self.added_at_epoch_secs,
+            priorities_version: self.priorities_version.load(Ordering::SeqCst),
         }
     }
 
@@ -2092,17 +2095,17 @@ impl Session {
     pub async fn remove(self: &Arc<Self>, info_hash_hex: &str, delete_files: bool) -> Result<()> {
         let ih = parse_info_hash(info_hash_hex)?;
         let lifecycle = self.lock_torrent_lifecycle(ih).await;
-        let entry = match self.torrents.write().remove(&ih) {
-            Some(e) => e,
-            None => {
-                drop(lifecycle);
-                self.torrent_lifecycle_locks
-                    .lock()
-                    .retain(|_, v| Arc::strong_count(v) > 1);
-                return Err(DriftError::NotFound(info_hash_hex.into()));
-            }
+        let entry_opt = self.torrents.write().remove(&ih);
+        let Some(entry) = entry_opt else {
+            drop(lifecycle);
+            self.torrent_lifecycle_locks
+                .lock()
+                .retain(|_, v| Arc::strong_count(v) > 1);
+            return Err(DriftError::NotFound(info_hash_hex.into()));
         };
         entry.removed.store(true, Ordering::SeqCst);
+        // Barrier: wait for any in-flight BEP 9 metadata install holding meta.write() to finish.
+        drop(entry.meta.write());
         entry.set_stopped(true);
         disconnect_all_peers(&entry);
         self.streaming.unregister(&ih);
@@ -2178,14 +2181,44 @@ impl Session {
         disconnect_all_peers(&entry);
 
         let target = PathBuf::from(&new_save_dir);
-        let target_c = target.clone();
-        let res = tokio::task::spawn_blocking(move || storage.move_storage(target_c))
-            .await
-            .map_err(|e| DriftError::Network(e.to_string()))?;
+        let old_save_dir = entry.save_dir.read().clone();
+        let resume_dir = self.config.read().state_dir.join("resume");
+        let entry_c = entry.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            storage.move_storage_with_commit(
+                target,
+                Box::new(move |new_canon| {
+                    *entry_c.save_dir.write() = new_canon.to_path_buf();
+                    let seq = entry_c.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let json = match serde_json::to_vec(&entry_c.to_resume_record()) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            *entry_c.save_dir.write() = old_save_dir;
+                            return Err(DriftError::InvalidArgument(format!(
+                                "failed to serialize resume record before move commit: {e}"
+                            )));
+                        }
+                    };
+                    if let Err(e) = write_resume_bytes_checked(
+                        resume_dir,
+                        entry_c.info_hash_hex.clone(),
+                        json,
+                        seq,
+                        entry_c.resume_write_lock.clone(),
+                        entry_c.resume_written_seq.clone(),
+                        entry_c.removed.clone(),
+                    ) {
+                        *entry_c.save_dir.write() = old_save_dir;
+                        return Err(e);
+                    }
+                    Ok(())
+                }),
+            )
+        })
+        .await
+        .map_err(|e| DriftError::Network(e.to_string()))?;
         if res.is_ok() {
-            *entry.save_dir.write() = target;
             entry.mark_resume_dirty();
-            self.save_resume(&entry);
             self.log("INFO", "storage", &format!("Moved '{}' to {new_save_dir}", entry.display_name.read()));
         }
         drop(_moving_guard);
@@ -2237,23 +2270,38 @@ impl Session {
         priorities: Vec<FilePriority>,
     ) -> Result<()> {
         let entry = self.find_entry(info_hash_hex)?;
-        let expected_len = entry
-            .meta
-            .read()
-            .as_ref()
-            .map(|m| m.files.len())
-            .unwrap_or(0);
-        if priorities.len() != expected_len {
-            return Err(DriftError::InvalidArgument(format!(
-                "expected {expected_len} priorities, got {}",
-                priorities.len()
-            )));
+        if entry.meta.read().is_none() {
+            return Err(DriftError::InvalidArgument("metadata not loaded yet".into()));
         }
-        let storage_opt = entry.storage.read().clone();
         let entry_c = entry.clone();
         let p_c = priorities.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        let changed = tokio::task::spawn_blocking(move || -> Result<bool> {
             let _prio_guard = entry_c.priority_update_lock.lock();
+            if entry_c.removed.load(Ordering::Acquire) {
+                return Err(DriftError::InvalidArgument("torrent removed".into()));
+            }
+            let expected_len = entry_c
+                .meta
+                .read()
+                .as_ref()
+                .map(|m| m.files.len())
+                .ok_or_else(|| DriftError::InvalidArgument("metadata not loaded yet".into()))?;
+            if p_c.len() != expected_len {
+                return Err(DriftError::InvalidArgument(format!(
+                    "expected {expected_len} priorities, got {}",
+                    p_c.len()
+                )));
+            }
+            let prev_prios = entry_c.priorities.read().clone();
+            if prev_prios == p_c {
+                return Ok(false);
+            }
+            let unskipped_any = prev_prios.len() != p_c.len()
+                || prev_prios
+                    .iter()
+                    .zip(p_c.iter())
+                    .any(|(&old, &new)| old == FilePriority::Skip && new != FilePriority::Skip);
+            let storage_opt = entry_c.storage.read().clone();
             if let Some(storage) = storage_opt {
                 storage.update_priorities(&p_c)?;
             }
@@ -2261,15 +2309,19 @@ impl Session {
             if let Some(ref mut p) = *entry_c.picker.lock() {
                 p.recompute_priorities(&p_c);
             }
-            entry_c.priorities_version.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            if unskipped_any {
+                entry_c.priorities_version.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(true)
         })
         .await
         .map_err(|e| DriftError::Network(format!("update_priorities join error: {e}")))??;
-        for peer in entry.active_peers.lock().values() {
-            let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
+        if changed {
+            for peer in entry.active_peers.lock().values() {
+                let _ = peer.cmd_tx.send(PeerCmd::ReevaluateInterest);
+            }
+            self.save_resume(&entry);
         }
-        self.save_resume(&entry);
         Ok(())
     }
 
@@ -2683,9 +2735,18 @@ impl Session {
                     p.clear_stream_window();
                 }
             }),
-            ensure_unskipped_fn: Arc::new(move |file_idx| {
+            ensure_unskipped_fn: Arc::new(move |file_idx, deadline| {
+                if Instant::now() >= deadline {
+                    return Err("unskip timed out before acquiring lock".into());
+                }
                 let updated_opt = {
                     let _prio_guard = e_unskip.priority_update_lock.lock();
+                    if Instant::now() >= deadline {
+                        return Err("unskip timed out waiting for lock".into());
+                    }
+                    if e_unskip.removed.load(Ordering::Acquire) {
+                        return Err("torrent removed".into());
+                    }
                     let candidate = {
                         let pg = e_unskip.priorities.read();
                         if pg.get(file_idx) == Some(&FilePriority::Skip) {
@@ -2699,7 +2760,7 @@ impl Session {
                     if let Some(updated) = candidate {
                         if let Err(e) = st_unskip.update_priorities(&updated) {
                             log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
-                            return;
+                            return Err(e.to_string());
                         }
                         *e_unskip.priorities.write() = updated.clone();
                         if let Some(ref mut p) = *e_unskip.picker.lock() {
@@ -2731,6 +2792,7 @@ impl Session {
                         }
                     }
                 }
+                Ok(())
             }),
             piece_notify: entry.piece_notify.clone(),
             active_streams: AtomicUsize::new(0),
@@ -3046,7 +3108,7 @@ impl Session {
                 meta_assembly_per_ip: Arc::new(Mutex::new(HashMap::new())),
                 ram_commit_lock: Mutex::new(()),
                 priority_update_lock: Arc::new(Mutex::new(())),
-                priorities_version: Arc::new(AtomicU64::new(0)),
+                priorities_version: Arc::new(AtomicU64::new(rec.priorities_version)),
                 stop_tx,
             });
             if migrated_from_inline {
@@ -5085,6 +5147,7 @@ impl Session {
                                                                 // Atomic None-only install while holding meta write lock prevents sibling peers
                                                                 // from observing meta=Some with picker=None and dropping bitfields/haves.
                                                                 let installed = {
+                                                                    let _prio_guard = entry.priority_update_lock.lock();
                                                                     let mut mw = entry.meta.write();
                                                                     if mw.is_none() && !entry.removed.load(Ordering::Acquire) {
                                                                         *entry.display_name.write() = meta_arc.name.clone();
@@ -5473,6 +5536,45 @@ fn push_history(buf: &mut VecDeque<u64>, val: u64) {
     buf.push_back(val);
 }
 
+fn write_resume_bytes_checked(
+    dir: PathBuf,
+    ih_hex: String,
+    json: Vec<u8>,
+    seq: u64,
+    write_lock: Arc<Mutex<()>>,
+    written_seq: Arc<AtomicU64>,
+    removed: Arc<AtomicBool>,
+) -> Result<()> {
+    let _guard = write_lock.lock();
+    if removed.load(Ordering::SeqCst) {
+        return Err(DriftError::InvalidArgument("torrent removed".into()));
+    }
+    if seq <= written_seq.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{ih_hex}.json"));
+    let tmp = dir.join(format!("{ih_hex}.{seq}.{}.tmp", rand::random::<u32>()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    written_seq.store(seq, Ordering::SeqCst);
+    Ok(())
+}
+
 fn write_resume_bytes(
     dir: PathBuf,
     ih_hex: String,
@@ -5482,18 +5584,7 @@ fn write_resume_bytes(
     written_seq: Arc<AtomicU64>,
     removed: Arc<AtomicBool>,
 ) {
-    let _guard = write_lock.lock();
-    if removed.load(Ordering::SeqCst) || seq <= written_seq.load(Ordering::SeqCst) {
-        return;
-    }
-    let _ = fs::create_dir_all(&dir);
-    let path = dir.join(format!("{ih_hex}.json"));
-    let tmp = dir.join(format!("{ih_hex}.{seq}.tmp"));
-    if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, &path).is_ok() {
-        written_seq.store(seq, Ordering::SeqCst);
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = write_resume_bytes_checked(dir, ih_hex, json, seq, write_lock, written_seq, removed);
 }
 
 fn now_secs() -> u64 {
@@ -5820,11 +5911,64 @@ mod tests {
             .priorities_version;
         assert_eq!(v1, 1);
 
-        session.remove(&ih, false).await.unwrap();
-        assert!(session
+        // No-op and Normal -> High must NOT bump priorities_version.
+        session
+            .set_file_priorities(&ih, vec![FilePriority::Normal])
+            .await
+            .unwrap();
+        assert_eq!(
+            session.find_entry(&ih).unwrap().summary(false, false).priorities_version,
+            1
+        );
+        session
+            .set_file_priorities(&ih, vec![FilePriority::High])
+            .await
+            .unwrap();
+        assert_eq!(
+            session.find_entry(&ih).unwrap().summary(false, false).priorities_version,
+            1
+        );
+
+        // Pre-metadata magnet must reject empty priority list.
+        let mag_ih = session
+            .add_magnet(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(session.set_file_priorities(&mag_ih, vec![]).await.is_err());
+
+        // Persist and restart session to verify priorities_version survives restart.
+        let entry = session.find_entry(&ih).unwrap();
+        session.save_resume_sync(&entry);
+        let state_dir_reopen = session.config.read().state_dir.clone();
+        let save_dir_reopen = session.config.read().default_save_dir.clone();
+        session.shutdown();
+
+        let session2 = Session::start(SessionConfig {
+            default_save_dir: save_dir_reopen,
+            state_dir: state_dir_reopen,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_upnp: false,
+            enable_utp: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            session2.find_entry(&ih).unwrap().summary(false, false).priorities_version,
+            1,
+            "priorities_version must survive session restart"
+        );
+        session2.remove(&ih, false).await.unwrap();
+        assert!(session2
             .move_torrent_storage(&ih, move_dir.to_string_lossy().into_owned())
             .await
             .is_err());
-        session.shutdown();
+        session2.shutdown();
     }
 }

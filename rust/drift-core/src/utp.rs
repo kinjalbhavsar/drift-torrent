@@ -726,28 +726,58 @@ impl UtpConnection {
 
     pub async fn send_bytes(&self, data: &[u8]) -> Result<()> {
         self.check_egress_allowed()?;
-        for chunk in data.chunks(MAX_PACKET_PAYLOAD) {
-            // Pace sends against min(LEDBAT cwnd, peer advertised window).
+        let mut offset = 0usize;
+        while offset < data.len() {
+            // Pace sends against min(LEDBAT cwnd, peer advertised window) and probe zero window cleanly.
             let wait_deadline = Instant::now() + Duration::from_secs(10);
-            loop {
+            let mut last_probe = Instant::now() - Duration::from_millis(250);
+            let send_len = loop {
                 self.check_egress_allowed()?;
-                let (can_send, closed) = {
+                let (action, closed) = {
                     let st = self.state.lock();
-                    let inflight_bytes: usize = st.inflight.values().map(|p| p.payload_len).sum();
-                    let win = st.cc.cwnd.min(st.peer_wnd_size.max(MAX_PACKET_PAYLOAD));
-                    (inflight_bytes + chunk.len() <= win || inflight_bytes == 0, st.closed)
+                    if st.closed {
+                        (None, true)
+                    } else if st.peer_wnd_size == 0 {
+                        (Some(0usize), false)
+                    } else {
+                        let inflight_bytes: usize =
+                            st.inflight.values().map(|p| p.payload_len).sum();
+                        let eff_win = st.cc.cwnd.min(st.peer_wnd_size);
+                        let avail = eff_win.saturating_sub(inflight_bytes);
+                        if avail > 0 || inflight_bytes == 0 {
+                            let max_by_win = if avail > 0 {
+                                avail
+                            } else {
+                                st.peer_wnd_size
+                            };
+                            let n = (data.len() - offset)
+                                .min(MAX_PACKET_PAYLOAD)
+                                .min(max_by_win);
+                            (Some(n), false)
+                        } else {
+                            (None, false)
+                        }
+                    }
                 };
                 if closed {
                     return Err(DriftError::Network("uTP connection closed".into()));
                 }
-                if can_send {
-                    break;
+                match action {
+                    Some(0) => {
+                        if last_probe.elapsed() >= Duration::from_millis(250) {
+                            let _ = self.send_state_keep_diff().await;
+                            last_probe = Instant::now();
+                        }
+                    }
+                    Some(n) => break n,
+                    None => {}
                 }
                 if Instant::now() >= wait_deadline {
                     return Err(DriftError::Network("uTP send window stalled".into()));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            };
+            let chunk = &data[offset..offset + send_len];
             let (seq, ack, diff) = {
                 let mut st = self.state.lock();
                 if st.closed {
@@ -783,6 +813,7 @@ impl UtpConnection {
                 .socket
                 .send_to(&wire, self.remote_addr)
                 .await?;
+            offset += send_len;
         }
         Ok(())
     }
@@ -1003,7 +1034,9 @@ impl UtpConnection {
                         st.reorder_buf.clear();
                     } else if st.reorder_buf.is_empty() && pkt.seq_nr == st.last_ack_sent {
                         st.closed = true;
-                    } else if pkt.seq_nr.wrapping_sub(expected) < 32_768 {
+                    } else if pkt.seq_nr.wrapping_sub(expected) < 32_768
+                        && st.fin_seq.is_none()
+                    {
                         st.fin_seq = Some(pkt.seq_nr);
                         let fseq = pkt.seq_nr;
                         st.reorder_buf
@@ -1446,5 +1479,40 @@ mod tests {
         conn.state.lock().last_timestamp_diff_us = 12_345;
         conn.send_state_keep_diff().await.unwrap();
         assert_eq!(conn.state.lock().last_timestamp_diff_us, 12_345);
+    }
+
+    #[tokio::test]
+    async fn sender_respects_zero_window_and_probes_with_state() {
+        let gate = NetworkGate::new();
+        let ep = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate).await.unwrap();
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let (_tx, rx) = mpsc::channel(8);
+        let conn = Arc::new(UtpConnection::new(ep, peer_addr, 200, 201, 1, 1, rx));
+
+        conn.state.lock().peer_wnd_size = 0;
+        let conn_send = conn.clone();
+        let send_task = tokio::spawn(async move {
+            conn_send.send_bytes(b"blocked").await
+        });
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf))
+            .await
+            .expect("must send zero-window ST_STATE probe")
+            .unwrap();
+        let pkt = UtpPacket::decode(&buf[..n]).unwrap();
+        assert_eq!(pkt.packet_type, ST_STATE, "must NOT send ST_DATA when peer_wnd_size == 0");
+
+        // Reopen window and confirm DATA flows.
+        conn.state.lock().peer_wnd_size = MAX_PACKET_PAYLOAD;
+        let (n2, _) = tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf))
+            .await
+            .expect("must send ST_DATA after window reopens")
+            .unwrap();
+        let pkt2 = UtpPacket::decode(&buf[..n2]).unwrap();
+        assert_eq!(pkt2.packet_type, ST_DATA);
+        assert_eq!(pkt2.payload, b"blocked");
+        send_task.await.unwrap().unwrap();
     }
 }
