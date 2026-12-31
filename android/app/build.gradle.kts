@@ -103,6 +103,19 @@ android {
         }
     }
 
+    bundle {
+        language {
+            // Keep all 5 lightweight locales bundled so the in-app language switcher works without Play Core SplitCompat.
+            enableSplit = false
+        }
+        density {
+            enableSplit = true
+        }
+        abi {
+            enableSplit = true
+        }
+    }
+
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
