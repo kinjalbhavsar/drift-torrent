@@ -434,11 +434,14 @@ async fn handle_client(
     if method != "HEAD" {
         let cb = target.ensure_unskipped_fn.clone();
         let deadline = Instant::now() + Duration::from_secs(3);
-        let unskip_res = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || (cb)(file_idx, deadline)),
-        )
-        .await;
+        let unskip_res = tokio::select! {
+            biased;
+            _ = async { let _ = stop_rx.wait_for(|v| *v).await; } => return Ok(()),
+            r = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || (cb)(file_idx, deadline)),
+            ) => r,
+        };
         match unskip_res {
             Ok(Ok(Ok(()))) => {}
             _ => {

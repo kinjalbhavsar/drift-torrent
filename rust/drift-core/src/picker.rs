@@ -673,7 +673,7 @@ impl PiecePicker {
             };
             let ram_range = self.active_ram_range();
             let mut next_pid = if let Some((rs, re)) = ram_range {
-                (rs..re).find(|&p| {
+                (rs..re).rev().find(|&p| {
                     self.can_pick(p, peer_bits)
                         && !self.active.contains_key(&(p as u32))
                         && parole_fits(self.piece_size(p) as usize, parole_count)

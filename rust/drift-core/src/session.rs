@@ -2155,8 +2155,17 @@ impl Session {
         new_save_dir: String,
     ) -> Result<()> {
         let ih = parse_info_hash(info_hash_hex)?;
-        let _lifecycle = self.lock_torrent_lifecycle(ih).await;
-        let entry = self.find_entry(info_hash_hex)?;
+        let lifecycle = self.lock_torrent_lifecycle(ih).await;
+        let entry = match self.find_entry(info_hash_hex) {
+            Ok(e) => e,
+            Err(e) => {
+                drop(lifecycle);
+                self.torrent_lifecycle_locks
+                    .lock()
+                    .retain(|_, v| Arc::strong_count(v) > 1);
+                return Err(e);
+            }
+        };
         if entry.ephemeral_ram {
             return Err(DriftError::InvalidArgument(
                 "cannot move RAM Direct Play torrent".into(),
@@ -2181,25 +2190,21 @@ impl Session {
         disconnect_all_peers(&entry);
 
         let target = PathBuf::from(&new_save_dir);
-        let old_save_dir = entry.save_dir.read().clone();
         let resume_dir = self.config.read().state_dir.join("resume");
         let entry_c = entry.clone();
         let res = tokio::task::spawn_blocking(move || {
             storage.move_storage_with_commit(
                 target,
                 Box::new(move |new_canon| {
-                    *entry_c.save_dir.write() = new_canon.to_path_buf();
                     let seq = entry_c.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                    let json = match serde_json::to_vec(&entry_c.to_resume_record()) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            *entry_c.save_dir.write() = old_save_dir;
-                            return Err(DriftError::InvalidArgument(format!(
-                                "failed to serialize resume record before move commit: {e}"
-                            )));
-                        }
-                    };
-                    if let Err(e) = write_resume_bytes_checked(
+                    let mut rec = entry_c.to_resume_record();
+                    rec.save_dir = new_canon.to_string_lossy().to_string();
+                    let json = serde_json::to_vec(&rec).map_err(|e| {
+                        DriftError::InvalidArgument(format!(
+                            "failed to serialize resume record before move commit: {e}"
+                        ))
+                    })?;
+                    write_resume_bytes_checked(
                         resume_dir,
                         entry_c.info_hash_hex.clone(),
                         json,
@@ -2207,10 +2212,9 @@ impl Session {
                         entry_c.resume_write_lock.clone(),
                         entry_c.resume_written_seq.clone(),
                         entry_c.removed.clone(),
-                    ) {
-                        *entry_c.save_dir.write() = old_save_dir;
-                        return Err(e);
-                    }
+                    )?;
+                    // Only mutate live save_dir AFTER durable resume write+dir fsync succeed.
+                    *entry_c.save_dir.write() = new_canon.to_path_buf();
                     Ok(())
                 }),
             )
@@ -2736,14 +2740,23 @@ impl Session {
                 }
             }),
             ensure_unskipped_fn: Arc::new(move |file_idx, deadline| {
+                // Fast-path: never block streaming or return 503 for files that are already wanted.
+                if e_unskip
+                    .priorities
+                    .read()
+                    .get(file_idx)
+                    .is_some_and(|&p| p != FilePriority::Skip)
+                {
+                    return Ok(());
+                }
                 if Instant::now() >= deadline {
                     return Err("unskip timed out before acquiring lock".into());
                 }
                 let updated_opt = {
-                    let _prio_guard = e_unskip.priority_update_lock.lock();
-                    if Instant::now() >= deadline {
+                    let Some(_prio_guard) = e_unskip.priority_update_lock.try_lock_until(deadline)
+                    else {
                         return Err("unskip timed out waiting for lock".into());
-                    }
+                    };
                     if e_unskip.removed.load(Ordering::Acquire) {
                         return Err("torrent removed".into());
                     }
@@ -2758,7 +2771,7 @@ impl Session {
                         }
                     };
                     if let Some(updated) = candidate {
-                        if let Err(e) = st_unskip.update_priorities(&updated) {
+                        if let Err(e) = st_unskip.update_priorities_until(&updated, Some(deadline)) {
                             log::warn!("ensure_unskipped_fn update_priorities failed: {e}");
                             return Err(e.to_string());
                         }
@@ -2868,6 +2881,10 @@ impl Session {
         if entry.ephemeral_ram || entry.removed.load(Ordering::SeqCst) {
             return;
         }
+        if entry.moving.load(Ordering::Acquire) {
+            entry.mark_resume_dirty();
+            return;
+        }
         let seq = entry.resume_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(json) = serde_json::to_vec(&entry.to_resume_record()) else {
             return;
@@ -2886,6 +2903,10 @@ impl Session {
 
     fn save_resume(&self, entry: &TorrentEntry) {
         if entry.ephemeral_ram || entry.removed.load(Ordering::SeqCst) {
+            return;
+        }
+        if entry.moving.load(Ordering::Acquire) {
+            entry.mark_resume_dirty();
             return;
         }
         // Reserve sequence number BEFORE snapshotting so a preempted snapshot never overwrites a newer one.
@@ -5565,6 +5586,9 @@ fn write_resume_bytes_checked(
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, &path)?;
+        if let Ok(d) = fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     })();
     if let Err(e) = write_res {

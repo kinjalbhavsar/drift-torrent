@@ -434,6 +434,7 @@ impl UtpEndpoint {
                                         slot.our_init_seq,
                                         rx,
                                     );
+                                    conn.state.lock().peer_wnd_size = pkt.wnd_size as usize;
                                     let _ = tx.try_send(pkt);
                                     if accept_tx.try_send(conn).is_err() {
                                         conns.lock().remove(&(src, slot.send_id.wrapping_add(1)));
@@ -557,7 +558,7 @@ impl UtpEndpoint {
             return Err(DriftError::Network("uTP connect timed out".into()));
         };
         slot_guard.armed = false;
-        Ok(UtpConnection::new(
+        let conn = UtpConnection::new(
             self.clone(),
             addr,
             recv_id,
@@ -565,7 +566,9 @@ impl UtpEndpoint {
             ack.seq_nr.wrapping_sub(1),
             init_seq.wrapping_add(1),
             rx,
-        ))
+        );
+        conn.state.lock().peer_wnd_size = ack.wnd_size as usize;
+        Ok(conn)
     }
 
     pub fn stop(&self) {
@@ -728,49 +731,50 @@ impl UtpConnection {
         self.check_egress_allowed()?;
         let mut offset = 0usize;
         while offset < data.len() {
-            // Pace sends against min(LEDBAT cwnd, peer advertised window) and probe zero window cleanly.
+            // Pace sends against min(LEDBAT cwnd, peer advertised window) and send 1-byte ST_DATA zero-window probes.
             let wait_deadline = Instant::now() + Duration::from_secs(10);
-            let mut last_probe = Instant::now() - Duration::from_millis(250);
+            let mut zero_wnd_since: Option<Instant> = None;
             let send_len = loop {
                 self.check_egress_allowed()?;
                 let (action, closed) = {
                     let st = self.state.lock();
                     if st.closed {
                         (None, true)
-                    } else if st.peer_wnd_size == 0 {
-                        (Some(0usize), false)
                     } else {
                         let inflight_bytes: usize =
                             st.inflight.values().map(|p| p.payload_len).sum();
-                        let eff_win = st.cc.cwnd.min(st.peer_wnd_size);
-                        let avail = eff_win.saturating_sub(inflight_bytes);
-                        if avail > 0 || inflight_bytes == 0 {
-                            let max_by_win = if avail > 0 {
-                                avail
+                        if st.peer_wnd_size == 0 {
+                            if inflight_bytes == 0 {
+                                let since = *zero_wnd_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(500) {
+                                    zero_wnd_since = Some(Instant::now());
+                                    (Some(1usize), false)
+                                } else {
+                                    (None, false)
+                                }
                             } else {
-                                st.peer_wnd_size
-                            };
-                            let n = (data.len() - offset)
-                                .min(MAX_PACKET_PAYLOAD)
-                                .min(max_by_win);
-                            (Some(n), false)
+                                (None, false)
+                            }
                         } else {
-                            (None, false)
+                            zero_wnd_since = None;
+                            let want = (data.len() - offset).min(MAX_PACKET_PAYLOAD);
+                            let eff_win = st.cc.cwnd.min(st.peer_wnd_size);
+                            let avail = eff_win.saturating_sub(inflight_bytes);
+                            if avail >= want {
+                                (Some(want), false)
+                            } else if inflight_bytes == 0 {
+                                (Some(want.min(st.peer_wnd_size)), false)
+                            } else {
+                                (None, false)
+                            }
                         }
                     }
                 };
                 if closed {
                     return Err(DriftError::Network("uTP connection closed".into()));
                 }
-                match action {
-                    Some(0) => {
-                        if last_probe.elapsed() >= Duration::from_millis(250) {
-                            let _ = self.send_state_keep_diff().await;
-                            last_probe = Instant::now();
-                        }
-                    }
-                    Some(n) => break n,
-                    None => {}
+                if let Some(n) = action {
+                    break n;
                 }
                 if Instant::now() >= wait_deadline {
                     return Err(DriftError::Network("uTP send window stalled".into()));
@@ -1482,7 +1486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sender_respects_zero_window_and_probes_with_state() {
+    async fn sender_respects_zero_window_and_probes_with_one_byte_data() {
         let gate = NetworkGate::new();
         let ep = UtpEndpoint::bind("127.0.0.1:0".parse().unwrap(), gate).await.unwrap();
         let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1497,22 +1501,31 @@ mod tests {
         });
 
         let mut buf = [0u8; 2048];
-        let (n, _) = tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf))
+        // No immediate ST_DATA burst while peer_wnd_size == 0.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), peer_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "must pause before sending zero-window persist probe"
+        );
+
+        let (n, _) = tokio::time::timeout(Duration::from_millis(800), peer_sock.recv_from(&mut buf))
             .await
-            .expect("must send zero-window ST_STATE probe")
+            .expect("must send 1-byte ST_DATA zero-window probe after 500ms")
             .unwrap();
         let pkt = UtpPacket::decode(&buf[..n]).unwrap();
-        assert_eq!(pkt.packet_type, ST_STATE, "must NOT send ST_DATA when peer_wnd_size == 0");
+        assert_eq!(pkt.packet_type, ST_DATA, "persist probe must be ST_DATA so BEP 29 peers reply");
+        assert_eq!(pkt.payload, b"b", "persist probe must carry exactly 1 byte");
 
-        // Reopen window and confirm DATA flows.
+        // Reopen window and confirm remaining payload flows cleanly.
         conn.state.lock().peer_wnd_size = MAX_PACKET_PAYLOAD;
         let (n2, _) = tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf))
             .await
-            .expect("must send ST_DATA after window reopens")
+            .expect("must send remaining ST_DATA after window reopens")
             .unwrap();
         let pkt2 = UtpPacket::decode(&buf[..n2]).unwrap();
         assert_eq!(pkt2.packet_type, ST_DATA);
-        assert_eq!(pkt2.payload, b"blocked");
+        assert_eq!(pkt2.payload, b"locked");
         send_task.await.unwrap().unwrap();
     }
 }

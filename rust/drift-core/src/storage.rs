@@ -28,6 +28,13 @@ pub trait StorageBackend: Send + Sync {
     fn verify_piece(&self, piece_index: usize) -> Result<bool>;
     fn verify_all(&self) -> Vec<bool>;
     fn update_priorities(&self, priorities: &[FilePriority]) -> Result<()>;
+    fn update_priorities_until(
+        &self,
+        priorities: &[FilePriority],
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
+        self.update_priorities(priorities)
+    }
     fn delete_files(&self) -> Result<()>;
     fn move_storage_with_commit(
         &self,
@@ -304,9 +311,7 @@ fn copy_or_link_file_at(
         })();
         drop(dst_file);
         if let Err(e) = res {
-            unsafe {
-                libc::unlinkat(dst_dir_fd, dst_name.as_ptr(), 0);
-            }
+            retry_eintr(|| unsafe { libc::unlinkat(dst_dir_fd, dst_name.as_ptr(), 0) });
             return Err(e.into());
         }
         Ok(())
@@ -341,9 +346,7 @@ fn copy_or_link_file_at(
     })();
     drop(tmp_file);
     if let Err(e) = res {
-        unsafe {
-            libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
-        }
+        retry_eintr(|| unsafe { libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0) });
         return Err(e.into());
     }
 
@@ -351,15 +354,11 @@ fn copy_or_link_file_at(
         libc::linkat(dst_dir_fd, tmp_name.as_ptr(), dst_dir_fd, dst_name.as_ptr(), 0)
     });
     if lk == 0 {
-        unsafe {
-            libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
-        }
+        retry_eintr(|| unsafe { libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0) });
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
-    unsafe {
-        libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0);
-    }
+    retry_eintr(|| unsafe { libc::unlinkat(dst_dir_fd, tmp_name.as_ptr(), 0) });
     if is_link_unsupported_err(&err) {
         use std::io::Seek;
         *direct_only = true;
@@ -818,10 +817,8 @@ fn probe_hard_link_supported(dir: &Path) -> bool {
     } else {
         !is_link_unsupported_err(&std::io::Error::last_os_error())
     };
-    unsafe {
-        libc::unlinkat(dir_guard.0, a_c.as_ptr(), 0);
-        libc::unlinkat(dir_guard.0, b_c.as_ptr(), 0);
-    }
+    retry_eintr(|| unsafe { libc::unlinkat(dir_guard.0, a_c.as_ptr(), 0) });
+    retry_eintr(|| unsafe { libc::unlinkat(dir_guard.0, b_c.as_ptr(), 0) });
     supported
 }
 
@@ -1075,7 +1072,21 @@ impl StorageBackend for PosixStorage {
     }
 
     fn update_priorities(&self, priorities: &[FilePriority]) -> Result<()> {
-        let _io = self.io_lock.read();
+        self.update_priorities_until(priorities, None)
+    }
+
+    fn update_priorities_until(
+        &self,
+        priorities: &[FilePriority],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
+        let _io = match deadline {
+            Some(dl) => self
+                .io_lock
+                .try_read_until(dl)
+                .ok_or_else(|| DriftError::InvalidArgument("storage busy".into()))?,
+            None => self.io_lock.read(),
+        };
         if self.removed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(DriftError::InvalidArgument("storage removed".into()));
         }
@@ -1310,6 +1321,7 @@ impl StorageBackend for PosixStorage {
         // Phase 1: Probe hardlink support once via dir-FD and copy/link all files without TOCTOU.
         let mut direct_only = !probe_hard_link_supported(&new_canon);
         let mut to_remove: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut rollback = RollbackGuard {
             created: Vec::new(),
             committed: false,
@@ -1345,6 +1357,12 @@ impl StorageBackend for PosixStorage {
             copy_or_link_file_at(src_dir.0, &file_c, dst_dir.0, &file_c, &mut direct_only)?;
             rollback.created.push((new_canon.clone(), f.path.clone()));
             to_remove.push((old_base.clone(), f.path.clone()));
+            moved_dirs.insert(PathBuf::new());
+            let mut prefix = PathBuf::new();
+            for seg in &parent_segs {
+                prefix.push(seg);
+                moved_dirs.insert(prefix.clone());
+            }
         }
 
         let mut new_parts_opt: Option<PathBuf> = None;
@@ -1379,10 +1397,18 @@ impl StorageBackend for PosixStorage {
                             .created
                             .push((new_canon.clone(), PathBuf::from(&new_parts_name)));
                         to_remove.push((old_parent.to_path_buf(), PathBuf::from(old_name)));
+                        moved_dirs.insert(PathBuf::new());
                     }
                 }
             }
             new_parts_opt = Some(new_parts);
+        }
+
+        // Flush destination directory entries deepest-first before durable resume commit & source unlink.
+        let mut sorted_dirs: Vec<PathBuf> = moved_dirs.into_iter().collect();
+        sorted_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for rel_dir in sorted_dirs {
+            fsync_dir_best_effort(&new_canon, &rel_dir);
         }
 
         // Phase 2: Durably persist resume record pointing to new_canon BEFORE unlinking originals.
