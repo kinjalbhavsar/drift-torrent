@@ -7,20 +7,19 @@ This guide contains everything you need to publish **Drift** (`dev.drift.torrent
 ## 1. Important Pre-Checks (Do These First!)
 
 ### A. Public Privacy Policy URL
-> **Warning:** `kinjalbhavsar/drift-torrent` is currently a **private** repository. Google Play Console requires a **publicly accessible** (no-login) HTTPS URL for your privacy policy — a link to `PRIVACY.md` inside a private repo will be rejected.
+`kinjalbhavsar/drift-torrent` is now **public**, so you can paste the privacy policy URL directly into Google Play Console:
 
-Pick **one** of these options before submitting:
-1. Publish [`PRIVACY.md`](../../PRIVACY.md) to a **public GitHub Gist** and link the raw/rendered gist URL.
-2. Enable **GitHub Pages** on a public docs repo (or make `kinjalbhavsar/drift-torrent` public when ready).
-3. Publish a **Google Doc** to the web (`File → Share → Publish to web`) with the text of `PRIVACY.md`.
+- **Privacy Policy URL:** `https://github.com/kinjalbhavsar/drift-torrent/blob/main/PRIVACY.md`
+- *(Raw Markdown URL, if preferred: `https://raw.githubusercontent.com/kinjalbhavsar/drift-torrent/main/PRIVACY.md`)*
 
 ### B. Back Up Your Upload Keystore
 Google Play App Signing uses your release keystore as the permanent **upload key**:
-- **Current path:** `/home/antigravity/.drift-keys/drift-release.jks`
+- **Current VM path:** `/home/antigravity/.drift-keys/drift-release.jks`
+- **Private backup:** Google Drive folder `Drift Release Keystore (PRIVATE BACKUP)` (owner-only; never share or commit!)
 - **Signer DN:** `CN=Kinjal Bhavsar, OU=Drift, O=Drift Torrent, C=US`
 - **Certificate SHA-256:** `ee31b9ea926b6309c6621ebc9131bbb48524479180adb0affd56fc8c4387e449`
 
-Back up `drift-release.jks` and `android/keystore.properties` to an encrypted password manager / offline backup **outside** this VM.
+Consider also storing the passwords from `android/keystore.properties` in a dedicated password manager.
 
 ### C. Locked Package ID
 Once you upload the first `.aab`, Google Play **permanently locks** `applicationId`:
