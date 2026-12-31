@@ -10,3 +10,8 @@
 -dontwarn com.sun.jna.**
 -dontwarn java.awt.**
 -dontwarn javax.naming.**
+
+# Media3 PlayerControlView settings popup dismissal on biometric lock
+-keepclassmembers,allowshrinking class androidx.media3.ui.PlayerControlView {
+    android.widget.PopupWindow settingsWindow;
+}

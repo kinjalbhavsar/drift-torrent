@@ -91,11 +91,12 @@ fun DriftApp(viewModel: DriftViewModel) {
         }
     }
 
-    val pendingUnlockNotice by viewModel.pendingUnlockNotice.collectAsStateWithLifecycle()
-    LaunchedEffect(pendingUnlockNotice) {
-        if (pendingUnlockNotice != null) {
-            viewModel.consumePendingUnlockNotice()?.let { msg ->
-                snackbarHostState.showSnackbar(msg)
+    LaunchedEffect(Unit) {
+        viewModel.pendingUnlockNotice.collect { notice ->
+            if (notice != null) {
+                viewModel.consumePendingUnlockNotice()?.let { msg ->
+                    snackbarHostState.showSnackbar(msg)
+                }
             }
         }
     }

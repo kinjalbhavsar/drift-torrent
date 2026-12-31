@@ -220,7 +220,9 @@ class StorageHelperTest {
 
             override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
                 if (method == "android:deleteDocument" || method == "deleteDocument") {
-                    val target = extras?.getParcelable<android.net.Uri>("uri")?.toString()
+                    val target = extras?.let {
+                        androidx.core.os.BundleCompat.getParcelable(it, "uri", android.net.Uri::class.java)
+                    }?.toString()
                     if (target != null) deletedUris.add(target)
                     return android.os.Bundle()
                 }
@@ -307,11 +309,24 @@ class StorageHelperTest {
         dev.drift.torrent.platform.TransferCoordinator.stopBackgroundIfIdle(ctx)
         assertEquals(null, shadowApp.nextStoppedService)
 
-        // When DriftForegroundService completes startForeground(), markFgsForegrounded() returns true once.
+        // When DriftForegroundService completes startForeground(), markFgsForegrounded() returns true once
+        // and atomically resets flags so a subsequent stopBackgroundIfIdle() is a no-op.
         assertTrue(dev.drift.torrent.platform.TransferCoordinator.markFgsForegrounded())
-        assertFalse(dev.drift.torrent.platform.TransferCoordinator.markFgsForegrounded())
+        dev.drift.torrent.platform.TransferCoordinator.stopBackgroundIfIdle(ctx)
+        assertEquals(null, shadowApp.nextStoppedService)
 
-        // Once foregrounded, stopBackgroundIfIdle() now calls stopService directly.
+        // Restart and mark foregrounded normally: now stopBackgroundIfIdle() stops service directly.
+        assertTrue(
+            dev.drift.torrent.platform.TransferCoordinator.ensureBackgroundActive(
+                context = ctx,
+                estimatedRemainingBytes = 0L,
+                wifiOnly = false,
+                webUiRunning = true,
+                hasUserActiveTransfers = false,
+                allowUidtStart = false
+            )
+        )
+        assertFalse(dev.drift.torrent.platform.TransferCoordinator.markFgsForegrounded())
         dev.drift.torrent.platform.TransferCoordinator.stopBackgroundIfIdle(ctx)
         assertTrue(shadowApp.nextStoppedService != null)
         dev.drift.torrent.platform.TransferCoordinator.markFgsStopped()

@@ -60,8 +60,10 @@ class DriftForegroundService : Service() {
             stopSelfSafely(gen, startId)
             return START_NOT_STICKY
         }
-        val stopAlreadyRequested = TransferCoordinator.markFgsForegrounded()
-        if (stopAlreadyRequested && intent?.action == null) {
+        val stopAlreadyRequested = TransferCoordinator.markFgsForegrounded(
+            allowImmediateStop = intent?.action == null
+        )
+        if (stopAlreadyRequested) {
             stopSelfSafely(gen, startId)
             return START_NOT_STICKY
         }

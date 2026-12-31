@@ -433,6 +433,7 @@ class DriftViewModelTest {
         )
 
         val magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        vm.incomingAddRequest.value = dev.drift.torrent.ui.viewmodel.IncomingAddRequest.Magnet(magnet)
         vm.seedIncomingAddDraft(
             seedKey = "magnet-1",
             initialMagnet = magnet,
@@ -444,10 +445,16 @@ class DriftViewModelTest {
         // Cold-start saveDir must remain blank so AddTorrentSheet follows DataStore customSaveDir dynamically.
         assertEquals("", vm.addTorrentDraft.value.saveDir)
 
-        // Re-seeding on rotation with the same seedKey must NOT wipe user edits even when inspected == null && errorText == null.
-        vm.updateAddTorrentDraft { it.copy(magnetOrUrlInput = "https://example.com/edited.torrent", inspected = null, errorText = null) }
+        // Manual edit must clear incomingAddRequest so rotation/relock never reverts edits.
+        vm.onAddDraftManualInput("https://example.com/edited.torrent")
+        assertEquals(null, vm.incomingAddRequest.value)
+        assertTrue(vm.addTorrentDraft.value.seedKey?.startsWith("manual:") == true)
+        assertEquals("https://example.com/edited.torrent", vm.addTorrentDraft.value.magnetOrUrlInput)
+
+        // Re-seeding on rotation with the same seedKey must NOT wipe draft even when inspected == null && errorText == null.
+        val curKey = vm.addTorrentDraft.value.seedKey!!
         vm.seedIncomingAddDraft(
-            seedKey = "magnet-1",
+            seedKey = curKey,
             initialMagnet = magnet,
             initialTorrentBytes = null,
             defaultSaveDir = "/old-default"

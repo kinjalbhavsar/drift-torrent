@@ -310,7 +310,9 @@ class MainActivity : AppCompatActivity() {
             onError = { err ->
                 promptInFlight = false
                 lockError = err
-                viewModel.clearPendingPickerAction()
+                if (viewModel.clearPendingPickerAction()) {
+                    viewModel.showPendingUnlockNotice("Unlock cancelled — please pick again")
+                }
             }
         )
     }

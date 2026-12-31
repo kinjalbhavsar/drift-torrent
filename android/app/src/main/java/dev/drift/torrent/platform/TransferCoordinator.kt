@@ -232,33 +232,35 @@ object TransferCoordinator {
 
     /**
      * Marks that [DriftForegroundService] has completed `ServiceCompat.startForeground()`.
-     * Returns `true` if a stop was requested while foreground startup was still pending so the
-     * service can safely stop itself now without triggering API 31–33 FGS crash.
+     * Returns `true` if a stop was requested while foreground startup was still pending (and
+     * [allowImmediateStop] is true), atomically resetting flags so the service can safely stop itself.
      */
-    fun markFgsForegrounded(): Boolean = synchronized(fgsLock) {
-        fgsStarted = true
-        fgsForegrounded = true
-        val stopPending = fgsStopRequested
-        fgsStopRequested = false
-        stopPending
+    fun markFgsForegrounded(allowImmediateStop: Boolean = true): Boolean = synchronized(fgsLock) {
+        if (allowImmediateStop && fgsStopRequested) {
+            fgsStarted = false
+            fgsForegrounded = false
+            fgsStopRequested = false
+            true
+        } else {
+            fgsStarted = true
+            fgsForegrounded = true
+            fgsStopRequested = false
+            false
+        }
     }
 
     private fun stopFgsSafely(context: Context) {
-        val callStopService = synchronized(fgsLock) {
+        synchronized(fgsLock) {
             if (!fgsStarted) return
             if (fgsForegrounded) {
                 fgsStarted = false
                 fgsForegrounded = false
                 fgsStopRequested = false
-                true
+                runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
             } else {
                 // Defer stop until onStartCommand() calls startForeground() + markFgsForegrounded().
                 fgsStopRequested = true
-                false
             }
-        }
-        if (callStopService) {
-            runCatching { context.stopService(Intent(context, DriftForegroundService::class.java)) }
         }
     }
 

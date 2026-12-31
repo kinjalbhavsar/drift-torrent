@@ -122,13 +122,17 @@ fun DriftTvApp(viewModel: DriftViewModel) {
             }
         }
 
-        val pendingUnlockNotice by viewModel.pendingUnlockNotice.collectAsStateWithLifecycle()
-        LaunchedEffect(pendingUnlockNotice) {
-            if (pendingUnlockNotice != null) {
-                viewModel.consumePendingUnlockNotice()?.let { msg ->
-                    toastText = msg
-                    delay(3_000L)
-                    if (toastText == msg) toastText = null
+        LaunchedEffect(Unit) {
+            viewModel.pendingUnlockNotice.collect { notice ->
+                if (notice != null) {
+                    viewModel.consumePendingUnlockNotice()?.let { msg ->
+                        toastText = msg
+                        try {
+                            delay(3_000L)
+                        } finally {
+                            if (toastText == msg) toastText = null
+                        }
+                    }
                 }
             }
         }

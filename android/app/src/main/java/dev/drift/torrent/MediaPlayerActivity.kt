@@ -451,6 +451,7 @@ class MediaPlayerActivity : AppCompatActivity() {
         if (app.isLockedNow()) {
             lockedState = true
             player?.playWhenReady = false
+            dismissPlayerControllerNow()
         }
         setIntent(intent)
         val prevKey = targetKey()
@@ -592,6 +593,7 @@ class MediaPlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissPlayerControllerNow()
         player?.release()
         player = null
         super.onDestroy()

@@ -226,6 +226,10 @@ class DriftViewModel(
     private val _pendingUnlockNotice = MutableStateFlow<String?>(null)
     val pendingUnlockNotice: StateFlow<String?> = _pendingUnlockNotice.asStateFlow()
 
+    fun showPendingUnlockNotice(msg: String) {
+        _pendingUnlockNotice.value = msg
+    }
+
     fun consumePendingUnlockNotice(): String? {
         while (true) {
             val cur = _pendingUnlockNotice.value ?: return null
@@ -247,7 +251,7 @@ class DriftViewModel(
 
     private val pendingPickerActionRef = java.util.concurrent.atomic.AtomicReference<PendingPickerEnvelope?>(null)
     fun peekPendingPickerActionForTest(): PendingPickerAction? = pendingPickerActionRef.get()?.action
-    fun clearPendingPickerAction() { pendingPickerActionRef.set(null) }
+    fun clearPendingPickerAction(): Boolean = pendingPickerActionRef.getAndSet(null) != null
 
     fun dispatchPickerAction(context: Context, action: PendingPickerAction) {
         val app = context.applicationContext as? dev.drift.torrent.DriftApplication
@@ -339,6 +343,7 @@ class DriftViewModel(
         addDraftJob?.cancel()
         addDraftJob = null
         val myGen = addDraftGen.incrementAndGet()
+        incomingAddRequest.value = null
         addTorrentDraft.value = addTorrentDraft.value.copy(
             magnetOrUrlInput = input,
             fetchingUrl = false,
@@ -438,6 +443,7 @@ class DriftViewModel(
         val myGen = if (intoDraftOnly) {
             addDraftJob?.cancel()
             val gen = addDraftGen.incrementAndGet()
+            incomingAddRequest.value = null
             addTorrentDraft.value = addTorrentDraft.value.copy(
                 fetchingUrl = false,
                 errorText = null,
@@ -501,6 +507,7 @@ class DriftViewModel(
         if (trimmed.isEmpty()) return
         addDraftJob?.cancel()
         val myGen = addDraftGen.incrementAndGet()
+        incomingAddRequest.value = null
         addTorrentDraft.value = addTorrentDraft.value.copy(
             fetchingUrl = true,
             errorText = null,
@@ -559,6 +566,7 @@ class DriftViewModel(
         if (trimmed.isEmpty()) return
         addDraftJob?.cancel()
         val myGen = addDraftGen.incrementAndGet()
+        incomingAddRequest.value = null
         addTorrentDraft.value = addTorrentDraft.value.copy(
             fetchingUrl = true,
             errorText = null,
@@ -1425,10 +1433,23 @@ class DriftViewModel(
         }
     }
 
+    private fun launchDb(errorMsg: String = "Storage write failed", block: suspend () -> Unit) {
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                block()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                android.util.Log.e("DriftViewModel", errorMsg, t)
+                _messages.tryEmit(t.message ?: errorMsg)
+            }
+        }
+    }
+
     fun batchTag(hashes: Set<String>, tag: String) {
         val clean = tag.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to tag torrents") {
             hashes.forEach { database?.torrentTagDao()?.insert(TorrentTagEntity(it, clean)) }
             _messages.tryEmit("Tagged ${hashes.size} with '$clean'")
         }
@@ -1437,13 +1458,13 @@ class DriftViewModel(
     fun addTag(infoHash: String, tag: String) {
         val clean = tag.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to add tag") {
             database?.torrentTagDao()?.insert(TorrentTagEntity(infoHash, clean))
         }
     }
 
     fun removeTag(infoHash: String, tag: String) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to remove tag") {
             database?.torrentTagDao()?.delete(TorrentTagEntity(infoHash, tag))
         }
     }
@@ -1757,16 +1778,16 @@ class DriftViewModel(
     }
 
     fun addSearchIndexer(name: String, baseUrl: String, kind: String, apiKey: String) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to save search indexer") {
             val cleanUrl = baseUrl.trim()
             if (!cleanUrl.startsWith("https://", true) && !cleanUrl.startsWith("http://", true)) {
                 _messages.tryEmit("Indexer URL must use https:// or http://")
-                return@launch
+                return@launchDb
             }
             val enc = if (apiKey.isNotBlank()) {
                 KeystoreCrypto.encryptResult(apiKey, aad = "indexer_api_key").getOrElse { err ->
                     _messages.tryEmit("Keystore encryption failed: ${err.message}")
-                    return@launch
+                    return@launchDb
                 }
             } else {
                 ""
@@ -1779,21 +1800,21 @@ class DriftViewModel(
     }
 
     fun deleteSearchIndexer(indexer: SearchIndexerEntity) {
-        viewModelScope.launch(ioDispatcher) { database?.searchIndexerDao()?.delete(indexer) }
+        launchDb("Failed to delete search indexer") { database?.searchIndexerDao()?.delete(indexer) }
     }
 
     fun addRemoteProfile(name: String, baseUrl: String, username: String, password: String, flavor: String, pin: String) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to save remote server") {
             val cleanUrl = baseUrl.trim()
             val cleanPin = pin.trim()
             RemoteClient.validateBaseUrlSecurity(cleanUrl, cleanPin)?.let { err ->
                 _messages.tryEmit(err)
-                return@launch
+                return@launchDb
             }
             val enc = if (password.isNotBlank()) {
                 KeystoreCrypto.encryptResult(password, aad = "remote_profile_password").getOrElse { err ->
                     _messages.tryEmit("Keystore encryption failed: ${err.message}")
-                    return@launch
+                    return@launchDb
                 }
             } else {
                 ""
@@ -1813,7 +1834,7 @@ class DriftViewModel(
     }
 
     fun deleteRemoteProfile(profile: RemoteProfileEntity) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to delete remote server") {
             database?.remoteProfileDao()?.delete(profile)
             if (_activeRemoteProfileId.value == profile.id) {
                 remoteRefreshJob?.cancel()
@@ -1900,7 +1921,7 @@ class DriftViewModel(
     }
 
     fun clearLogs() {
-        viewModelScope.launch(ioDispatcher) { database?.transferLogDao()?.clear() }
+        launchDb("Failed to clear logs") { database?.transferLogDao()?.clear() }
     }
 
     suspend fun exportEncryptedBackup(passphrase: String): Result<ByteArray> = withContext(ioDispatcher) {
@@ -2349,7 +2370,7 @@ class DriftViewModel(
     }
 
     fun addRssFeed(feed: RssFeedEntity, syncNow: Boolean = true) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to save RSS feed") {
             val dao = database?.rssFeedDao()
             if (feed.id != 0L) dao?.update(feed) else dao?.insert(feed)
             if (syncNow) {
@@ -2359,14 +2380,14 @@ class DriftViewModel(
     }
 
     fun deleteRssFeed(feed: RssFeedEntity) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to delete RSS feed") {
             database?.rssItemDao()?.deleteForFeed(feed.id)
             database?.rssFeedDao()?.delete(feed)
         }
     }
 
     fun addWatchedFolder(folder: WatchedFolderEntity, scanNow: Boolean = true) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to save watch folder") {
             database?.watchedFolderDao()?.upsertPreservingId(folder)
             if (scanNow) {
                 appContext?.let { WatchFolderWorker.runNow(it) }
@@ -2375,7 +2396,7 @@ class DriftViewModel(
     }
 
     fun toggleWatchedFolder(folder: WatchedFolderEntity, enabled: Boolean) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to update watch folder") {
             database?.watchedFolderDao()?.update(folder.copy(enabled = enabled))
             if (enabled) {
                 appContext?.let { WatchFolderWorker.runNow(it) }
@@ -2384,7 +2405,7 @@ class DriftViewModel(
     }
 
     fun deleteWatchedFolder(folder: WatchedFolderEntity) {
-        viewModelScope.launch(ioDispatcher) {
+        launchDb("Failed to delete watch folder") {
             if (folder.isSafUri) {
                 runCatching {
                     appContext?.contentResolver?.releasePersistableUriPermission(
